@@ -43,6 +43,7 @@ import { onlinePanelSettingsTab } from './bootstrap/SpaceSiteLinks.ts';
 import { captureTutorialLevel, tutorialDestination, type TutorialLevel } from './bootstrap/TutorialLevel.ts';
 import { rememberSpacePlayerName } from './bootstrap/SpacePlayerName.ts';
 import { configureTutorialTerrain } from './bootstrap/TutorialTerrain.ts';
+import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import { preloadRapierPhysics } from '@entropydrop/space-engine/rapier/loadRapierPhysics.ts';
 
 logConsoleSecurityWarning();
@@ -456,9 +457,10 @@ class Game {
   }
 
   async preloadInitialDistantTerrain(reportProgress?: (value: number, message: string) => void,
-    framesAfter?: Promise<unknown>) {
+    framesAfter?: Promise<unknown>, allowPartialCoverage = false) {
     await preloadInitialDistantTerrain({
       framesAfter,
+      allowPartialCoverage,
       remote: this.surfaceSnapshotRemote,
       world: this.world,
       drawFrame: () => this.sceneRenderer.prepareInitialTerrainFrame(
@@ -830,7 +832,8 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       // Distant terrain manifests, cache reads and downloads overlap the near
       // AOI; its loading frames and shader preparation follow the near AOI.
       const nearTerrain = game.preloadInitialTerrain(reportProgress);
-      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain);
+      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain,
+        session.world.terrain_generator_version === TERRAIN_GENERATOR_SKYWEAVE);
       void distantTerrain.catch(() => {});
       await nearTerrain;
       await distantTerrain;
