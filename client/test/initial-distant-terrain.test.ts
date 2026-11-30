@@ -101,6 +101,28 @@ test('entry limits refinement but waits for overview coverage, publication and c
   assert.ok(progress.some(message => message.includes('128/128')));
 });
 
+test('an on-demand world can enter while its first distant zones are generating', async t => {
+  const { world, frame } = fixture(t);
+  let calls = 0, finalized = false;
+  const remote: SpaceSurfaceSnapshotRemote = {
+    async loadAll() {
+      calls++;
+      return { loaded: 0, complete: false };
+    },
+  };
+  world.distantSurface.hasPendingWork = false;
+  world.finalizeSurfaceConnections = async () => { finalized = true; };
+  const entering = preloadInitialDistantTerrain({
+    remote, world, allowPartialCoverage: true,
+    drawFrame() {}, async preparePipelines() {}, async waitForGpu() {},
+  });
+  await frame();
+  await frame();
+  await entering;
+  assert.equal(calls, 1);
+  assert.equal(finalized, true);
+});
+
 test('a partial manifest holds entry even when every currently available zone is downloaded', async t => {
   const { world, frame } = fixture(t);
   let complete = false, calls = 0, finalized = false, entered = false;
