@@ -205,6 +205,8 @@ class IsolationTests(SpaceTestCase):
                 self.assertEqual(command[command.index("--name") + 1], f"{settings['prefix']}-{role}")
                 self.assertIn(f"{data / 'objects'}:/var/lib/space/objects", command)
                 self.assertIn("sha256:image", command)
+                memory = "2g" if environment == "dev" and role == "api" else "1g"
+                self.assertEqual(command[command.index("--memory") + 1], memory)
                 self.assertFalse(any(".env.prod" in str(arg) for arg in command))
 
     def test_concurrent_deployment_is_rejected(self):
