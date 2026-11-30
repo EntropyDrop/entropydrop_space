@@ -15,7 +15,7 @@ interface InitialDistantTerrainOptions {
    * progress messages wait for this promise. A rejection cancels the preload.
    */
   framesAfter?: Promise<unknown>;
-  allowPartialCoverage?: boolean;
+  installMissingOverview?: () => void;
 }
 
 // Entry needs complete world coverage, but fine sources can stream during play.
@@ -68,7 +68,7 @@ function describeProgress(progress: SurfaceStreamProgress, pass: number): string
 
 /** Prepare overview coverage and bounded initial detail behind the entry gate. */
 export async function preloadInitialDistantTerrain({
-  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, allowPartialCoverage = false,
+  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, installMissingOverview,
 }: InitialDistantTerrainOptions): Promise<void> {
   if (!remote || !world.distantSurface.isEnabled()) return;
   // The overlapped stage owns the progress line until it finishes.
@@ -128,7 +128,11 @@ export async function preloadInitialDistantTerrain({
       if (stopped) return;
       // A partial manifest means the server is still building missing zones.
       if (!result.complete) {
-        if (allowPartialCoverage) break;
+        if (installMissingOverview) {
+          setStage(value, 'Preparing a whole-world terrain overview…');
+          installMissingOverview();
+          break;
+        }
         const available = latestProgress?.details?.availableZones ?? latestProgress?.loadedZones ?? 0;
         setStage(value, `Waiting for server terrain (${available}/${latestProgress?.totalZones ?? 0} zones available)…`);
         await new Promise(resolve => setTimeout(resolve, 1000));

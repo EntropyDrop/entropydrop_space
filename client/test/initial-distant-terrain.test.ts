@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as yieldTask, setTimeout as delay } from 'node:timers/promises';
 import { preloadInitialDistantTerrain } from '../src/bootstrap/InitialDistantTerrain.ts';
+import { installSkyweaveOverview } from '../src/bootstrap/SkyweaveSurfaceOverview.ts';
 import type { SpaceSurfaceSnapshotRemote, SurfaceStreamProgress } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
 
 function deferred<T = void>() {
@@ -101,7 +102,7 @@ test('entry limits refinement but waits for overview coverage, publication and c
   assert.ok(progress.some(message => message.includes('128/128')));
 });
 
-test('an on-demand world can enter while its first distant zones are generating', async t => {
+test('Skyweave fills missing distant zones before entry, leaving downloaded zones in place', async t => {
   const { world, frame } = fixture(t);
   let calls = 0, finalized = false;
   const remote: SpaceSurfaceSnapshotRemote = {
@@ -112,8 +113,18 @@ test('an on-demand world can enter while its first distant zones are generating'
   };
   world.distantSurface.hasPendingWork = false;
   world.finalizeSurfaceConnections = async () => { finalized = true; };
+  const resident = new Set(['16,2']);
   const entering = preloadInitialDistantTerrain({
-    remote, world, allowPartialCoverage: true,
+    remote, world,
+    installMissingOverview() {
+      installSkyweaveOverview(42, resident, zone => {
+        const key = `${zone.zoneX},${zone.zoneZ}`;
+        assert.ok(!resident.has(key));
+        assert.equal(zone.heightsMicro.length, 256);
+        assert.ok(zone.heightsMicro.every(height => height > 0));
+        resident.add(key);
+      });
+    },
     drawFrame() {}, async preparePipelines() {}, async waitForGpu() {},
   });
   await frame();
@@ -121,6 +132,8 @@ test('an on-demand world can enter while its first distant zones are generating'
   await entering;
   assert.equal(calls, 1);
   assert.equal(finalized, true);
+  assert.equal(resident.size, 128);
+  assert.ok(resident.has('0,0') && resident.has('31,3'));
 });
 
 test('a partial manifest holds entry even when every currently available zone is downloaded', async t => {

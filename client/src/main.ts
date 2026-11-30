@@ -37,6 +37,7 @@ import {
 import { logConsoleSecurityWarning } from './bootstrap/ConsoleSecurityWarning.ts';
 import { isMonitoringRoute } from './bootstrap/MonitoringRoute.ts';
 import { preloadInitialDistantTerrain } from './bootstrap/InitialDistantTerrain.ts';
+import { installSkyweaveOverview } from './bootstrap/SkyweaveSurfaceOverview.ts';
 import { LinkedWorldSnapshots } from './bootstrap/LinkedWorldSnapshots.ts';
 import { SPACE_OFFLINE_BUILD, SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from './bootstrap/SpaceFeatures.ts';
 import { onlinePanelSettingsTab } from './bootstrap/SpaceSiteLinks.ts';
@@ -457,10 +458,13 @@ class Game {
   }
 
   async preloadInitialDistantTerrain(reportProgress?: (value: number, message: string) => void,
-    framesAfter?: Promise<unknown>, allowPartialCoverage = false) {
+    framesAfter?: Promise<unknown>) {
+    const { seed, version } = this.world.terrainGen;
     await preloadInitialDistantTerrain({
       framesAfter,
-      allowPartialCoverage,
+      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE
+        ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone))
+        : undefined,
       remote: this.surfaceSnapshotRemote,
       world: this.world,
       drawFrame: () => this.sceneRenderer.prepareInitialTerrainFrame(
@@ -832,8 +836,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       // Distant terrain manifests, cache reads and downloads overlap the near
       // AOI; its loading frames and shader preparation follow the near AOI.
       const nearTerrain = game.preloadInitialTerrain(reportProgress);
-      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain,
-        session.world.terrain_generator_version === TERRAIN_GENERATOR_SKYWEAVE);
+      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain);
       void distantTerrain.catch(() => {});
       await nearTerrain;
       await distantTerrain;
