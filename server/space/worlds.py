@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from config import settings
 
+SKYWEAVE_TERRAIN_GENERATOR_VERSION = 14
+
 
 @dataclass(frozen=True)
 class WorldSpec:
@@ -29,6 +31,7 @@ def configured_worlds(*, include_unavailable=False) -> tuple[WorldSpec, ...]:
             ("astral-foundry", "ASTRAL_FOUNDRY", "Astral Foundry", 6),
             ("brutalist-dusk", "BRUTALIST_DUSK", "Brutalist Dusk", 7),
             ("mixed", "MIXED", "Mixed", 8),
+            ("skyweave", "SKYWEAVE", "Skyweave", SKYWEAVE_TERRAIN_GENERATOR_VERSION),
         )
     ))
     if not include_unavailable and settings.ENVIRONMENT.lower() not in {"dev", "development", "test", "testing"}:

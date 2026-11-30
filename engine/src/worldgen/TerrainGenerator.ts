@@ -9,7 +9,8 @@ import {
 import { generateCopperMetropolisChunk } from './CopperMetropolisGenerator.ts';
 import { generateAetherArchipelagoChunk } from './AetherArchipelagoGenerator.ts';
 import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './MixedBiomeGenerator.ts';
-export { TERRAIN_GENERATOR_MIXED };
+import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './SkyweaveGenerator.ts';
+export { TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
 import { generateTerrainLabChunk, TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON,
   TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './TerrainLabGenerator.ts';
 export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
@@ -49,14 +50,16 @@ export class TerrainGenerator {
   private permutation: Uint8Array;
   readonly seed: number;
   readonly version: number;
+  private readonly skyweaveGenerator?: SkyweaveGenerator;
 
   constructor(seed = 42, version = TERRAIN_GENERATOR_NATURE) {
     this.seed = Number.isFinite(Number(seed)) ? Math.floor(Number(seed)) : 42;
     this.version = [TERRAIN_GENERATOR_COPPER_METROPOLIS, TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
       TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
-      TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED].includes(version)
+      TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE].includes(version)
       ? version
       : TERRAIN_GENERATOR_NATURE;
+    if (this.version === TERRAIN_GENERATOR_SKYWEAVE) this.skyweaveGenerator = new SkyweaveGenerator(this.seed);
     let state = this.seed;
     const random = () => {
       state = (state * 9301 + 49297) % 233280;
@@ -111,6 +114,7 @@ export class TerrainGenerator {
 
   generateChunk(chunk: Chunk, includeDetails = true) {
     chunk.resetForTerrainGeneration();
+    if (this.skyweaveGenerator) return this.skyweaveGenerator.generateChunk(chunk, includeDetails);
     if (this.version === TERRAIN_GENERATOR_MIXED) {
       chunk.terrainDetails = generateMixedChunk(chunk, this.seed, includeDetails);
       return chunk.terrainDetails;

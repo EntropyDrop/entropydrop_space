@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, defer
 
 from space import auth
 from space import models
-from space.worlds import find_world_spec, world_identity
+from space.worlds import SKYWEAVE_TERRAIN_GENERATOR_VERSION, find_world_spec, world_identity
 import space_surface
 from config import settings
 from space.database import get_db
@@ -658,7 +658,7 @@ def _world_terrain_revision(db: Session, world: models.SpaceWorld) -> int:
 
 
 def _random_initial_position(world: models.SpaceWorld) -> dict[str, int]:
-    if int(world.terrain_generator_version or 1) in {4, 5, 6, 7, 8}:
+    if int(world.terrain_generator_version or 1) in {4, 5, 6, 7, 8, SKYWEAVE_TERRAIN_GENERATOR_VERSION}:
         # Shared generators align a surveyed landmark deck/plinth with this
         # column. Begin above its skyline while the solid spawn chunks stream.
         return {
