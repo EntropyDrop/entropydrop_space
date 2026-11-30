@@ -12,7 +12,8 @@ import { TERRAIN_GENERATOR_MATCHED, matchedHeight, MATCHED_ORIGIN_X, MATCHED_ORI
 import { generateAetherArchipelagoChunk } from './AetherArchipelagoGenerator.ts';
 import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './MixedBiomeGenerator.ts';
 import { generateTutorialChunk, TERRAIN_GENERATOR_TUTORIAL, TUTORIAL_GROUND_HEIGHT } from './TutorialGenerator.ts';
-export { TERRAIN_GENERATOR_MIXED };
+import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './SkyweaveGenerator.ts';
+export { TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
 import { generateTerrainLabChunk, TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON,
   TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './TerrainLabGenerator.ts';
 export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
@@ -52,17 +53,20 @@ export class TerrainGenerator {
   private permutation: Uint8Array;
   readonly seed: number;
   readonly version: number;
+  private readonly skyweaveGenerator?: SkyweaveGenerator;
   private readonly comparisonGenerator?: TerrainGenerator;
 
   constructor(seed = 42, version = TERRAIN_GENERATOR_NATURE) {
     this.seed = Number.isFinite(Number(seed)) ? Math.floor(Number(seed)) : 42;
     this.version = [TERRAIN_GENERATOR_COPPER_METROPOLIS, TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
       TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
-      TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_TUTORIAL, TERRAIN_GENERATOR_MATCHED, 11, 12, 13].includes(version)
+      TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_TUTORIAL, TERRAIN_GENERATOR_MATCHED,
+      TERRAIN_GENERATOR_SKYWEAVE, 11, 12, 13].includes(version)
       ? version
       : TERRAIN_GENERATOR_NATURE;
     // Versions 11–13 are bounded standard-cell fixtures for the native torus comparison.
     if (this.version >= 11 && this.version <= 13) this.comparisonGenerator = new TerrainGenerator(this.seed, this.version - 10);
+    if (this.version === TERRAIN_GENERATOR_SKYWEAVE) this.skyweaveGenerator = new SkyweaveGenerator(this.seed);
     let state = this.seed;
     const random = () => {
       state = (state * 9301 + 49297) % 233280;
@@ -119,6 +123,7 @@ export class TerrainGenerator {
 
   generateChunk(chunk: Chunk, includeDetails = true): Uint32Array {
     chunk.resetForTerrainGeneration();
+    if (this.skyweaveGenerator) return this.skyweaveGenerator.generateChunk(chunk, includeDetails);
     if (this.comparisonGenerator) {
       const origin = chunk.getWorldOrigin(), zoneX = Math.floor(origin.x / 512), zoneZ = Math.floor(origin.z / 512);
       if (![0, 15, 16, 31].includes(zoneX) || ![1, 2].includes(zoneZ)) return chunk.terrainDetails;
