@@ -5,6 +5,7 @@ import { MicroVoxelLayer } from '../src/voxel/MicroVoxelLayer.ts';
 import { MAX_MICRO_BATCH_VERTICES } from '../src/render/MicroRenderBatches.ts';
 import { World, terrainRenderDistanceZ } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
+import { VoxelMaterialIds } from '../src/voxel/VoxelMaterials.ts';
 import { TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
 
 /** Published draw meshes, whether in the layer group or its command bundle. */
@@ -131,6 +132,53 @@ test('dense chunks split into bounded batches and an edit rebuilds only its own 
   layer.setRenderBatchingEnabled(true);
   assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
   assert.equal(drawMeshCount(layer), layer.renderMeshes.size);
+});
+
+test('very dense chunks batch locally while keeping glass at its partition sort location', () => {
+  const layer = new MicroVoxelLayer();
+  for (const py of [0, 4]) for (let px = 0; px < 8; px++) for (let pz = 0; pz < 6; pz++) {
+    for (let x = 0; x < 16; x += 4) for (let y = 0; y < 16; y += 4) for (let z = 0; z < 16; z += 4) {
+      layer.set(px * 16 + x, py * 16 + y, pz * 16 + z, 0x3355aa);
+    }
+  }
+  layer.set(2, 2, 2, 0xabcdee, null, VoxelMaterialIds.TRANSLUCENT);
+  layer.set(5, 5, 5, 0xff1122, null, VoxelMaterialIds.EMISSIVE);
+  layer.updateMesh();
+  const sourceVertices = [...layer.meshChunks.values()].reduce((sum, mesh) => sum + mesh.geometry.getAttribute('position').count, 0);
+  assert.ok(sourceVertices > 131_072, 'exercise the old chunk-wide fallback');
+  assert.ok(layer.renderMeshes.size < layer.meshChunks.size / 4);
+  assert.equal(drawMeshCount(layer), layer.renderMeshes.size);
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+
+  const glass = layer.renderMeshes.get('0,0,0')!;
+  const source = layer.meshChunks.get('0,0,0')!;
+  assert.deepEqual(glass.geometry.groups.map(group => group.materialIndex), [2]);
+  assert.deepEqual(glass.position, source.position);
+  assert.deepEqual(glass.geometry.boundingSphere, source.geometry.boundingSphere);
+  assert.equal(glass.parent, layer.group);
+  const batches = [...layer.renderMeshes.values()].filter(mesh => mesh !== glass);
+  for (const mesh of batches) {
+    assert.ok(mesh.geometry.getAttribute('position').count <= MAX_MICRO_BATCH_VERTICES);
+    assert.ok(mesh.userData.bentSpan <= 8);
+    assert.ok(mesh.userData.occupiedMaxY - mesh.userData.occupiedMinY <= 8);
+    assert.equal(mesh.userData.standardChunkKey, '0,0');
+    assert.equal(mesh.parent?.userData.spaceOpaqueTerrain, true);
+  }
+
+  const before = new Set(batches);
+  layer.delete(4, 4, 4);
+  layer.updateMesh();
+  assert.equal([...layer.renderMeshes.values()].filter(mesh => before.has(mesh)).length, before.size - 1);
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+
+  layer.setRenderBatchingEnabled(false);
+  assert.equal(layer.renderMeshes.get('0,0,0'), layer.meshChunks.get('0,0,0'));
+  layer.setRenderBatchingEnabled(true);
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+  layer.clearChunk(0, 0);
+  layer.updateMesh();
+  assert.equal(layer.renderMeshes.size, 0);
+  assert.equal(drawMeshCount(layer), 0);
 });
 
 test('real Copper detail uses one draw mesh per standard chunk without removing triangles', () => {

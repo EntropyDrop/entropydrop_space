@@ -1,18 +1,20 @@
 import { alignedVertexAttribute } from './NodeMaterials.ts';
 import * as THREE from 'three';
+import { CHUNK_SIZE_X } from '../voxel/Chunk.ts';
 import { MICRO_SIZE } from '../voxel/MicroGrid.ts';
 import { computeChunkBentSphere, getWorldProjectionRevision } from '../torus/TorusWorld.ts';
 
 // Bound each synchronous copy. One merged batch never exceeds this many
 // vertices, so a small edit rebuilds at most one bounded batch.
 export const MAX_MICRO_BATCH_VERTICES = 32_768;
-// Dense authored chunks (Aether ornaments, castles) are split into several
-// bounded batches instead of falling back to dozens of partition draws. Only
-// chunks beyond this total keep their independent partition meshes.
-export const MAX_MICRO_CHUNK_MERGE_VERTICES = 131_072;
+// Sparse chunks keep the existing chunk-wide batches. At higher densities,
+// group nearby partitions so the batches can be culled with smaller bounds.
+const DENSE_MICRO_CHUNK_VERTICES = 131_072;
+const DENSE_BATCH_SPAN = CHUNK_SIZE_X / 2;
 
 interface MicroBatchBin {
   key: string;
+  region: string;
   parts: Map<string, THREE.Mesh>;
   vertices: number;
   /** Published render mesh: the merged batch, or the only partition mesh. */
@@ -35,6 +37,8 @@ export class MicroRenderBatches {
   private readonly published = new Map<string, string[]>();
   private readonly bins = new Map<string, MicroBatchBin[]>();
   private readonly dirty = new Set<string>();
+  private readonly denseChunks = new Set<string>();
+  private readonly splitPartitions = new WeakMap<THREE.Mesh, { opaque: THREE.Mesh; glass: THREE.Mesh }>();
   private enabled = true;
   private binSerial = 0;
 
@@ -68,17 +72,18 @@ export class MicroRenderBatches {
       const members = this.members.get(chunk);
       const next = new Map<string, THREE.Mesh>();
       if (members?.size) {
-        let vertices = 0;
-        for (const mesh of members.values()) vertices += vertexCount(mesh);
-        if (this.enabled && members.size > 1 && vertices <= MAX_MICRO_CHUNK_MERGE_VERTICES) {
-          for (const [key, mesh] of this.packBins(chunk, members)) next.set(key, mesh);
+        if (this.enabled) {
+          this.packChunk(chunk, members, next);
         } else {
           // Unbatched publication: the published-mesh diff below disposes
           // any merged batches that this chunk previously owned.
           this.bins.delete(chunk);
           for (const [key, mesh] of members) next.set(key, mesh);
         }
-      } else this.bins.delete(chunk);
+      } else {
+        this.bins.delete(chunk);
+        this.denseChunks.delete(chunk);
+      }
       // Retire only what changed; unchanged batches keep their GPU buffers,
       // pipelines and cached render bundles.
       for (const key of this.published.get(chunk) ?? []) {
@@ -105,11 +110,82 @@ export class MicroRenderBatches {
     return rebuilt;
   }
 
+  private packChunk(chunk: string, members: Map<string, THREE.Mesh>, next: Map<string, THREE.Mesh>) {
+    if (!this.denseChunks.has(chunk)) {
+      let vertices = 0;
+      for (const mesh of members.values()) vertices += vertexCount(mesh);
+      if (vertices <= DENSE_MICRO_CHUNK_VERTICES) {
+        this.packBins(chunk, members, next, false);
+        return;
+      }
+      // Keep the spatial layout for the rest of this chunk's residency so an
+      // edit near the threshold can't repeatedly tear down all its batches.
+      this.denseChunks.add(chunk);
+      this.bins.delete(chunk);
+    }
+
+    const opaque = new Map<string, THREE.Mesh>();
+    for (const [key, mesh] of members) {
+      const glassGroup = mesh.geometry.groups.find(group => this.materials[group.materialIndex!]?.transparent);
+      if (!glassGroup) opaque.set(key, mesh);
+      else if (glassGroup.start === 0) next.set(key, mesh);
+      else {
+        // Glass stays at its original partition size and depth-sort location.
+        // Only the opaque and emissive ranges enter the render bundles.
+        let split = this.splitPartitions.get(mesh);
+        if (!split) {
+          split = {
+            opaque: this.partitionDraw(mesh, 0, glassGroup.start),
+            glass: this.partitionDraw(mesh, glassGroup.start, glassGroup.count),
+          };
+          this.splitPartitions.set(mesh, split);
+        }
+        next.set(key, split.glass);
+        opaque.set(`${key}#opaque`, split.opaque);
+      }
+    }
+    this.packBins(chunk, opaque, next, true);
+  }
+
+  private partitionDraw(source: THREE.Mesh, start: number, count: number) {
+    const original = source.geometry;
+    const geometry = new THREE.BufferGeometry();
+    // Micro meshes store four consecutive vertices per quad, ordered by
+    // material along with the six indices. Keep immutable CPU array views,
+    // with separate attribute objects so Three owns each GPU buffer separately.
+    const firstVertex = start / 6 * 4, endVertex = (start + count) / 6 * 4;
+    for (const name of ['position', 'normal', 'color']) {
+      const attribute = original.getAttribute(name) as THREE.BufferAttribute;
+      const { array, itemSize, normalized } = attribute;
+      geometry.setAttribute(name, new THREE.BufferAttribute(
+        array.subarray(firstVertex * itemSize, endVertex * itemSize), itemSize, normalized,
+      ));
+    }
+    const indices = original.index!.array.subarray(start, start + count);
+    const rebased = firstVertex === 0 ? indices : indices.map(index => index - firstVertex);
+    geometry.setIndex(new THREE.BufferAttribute(rebased, 1));
+    for (const group of original.groups) {
+      if (group.start < start || group.start >= start + count) continue;
+      geometry.addGroup(group.start - start, group.count, group.materialIndex);
+    }
+    if (!original.boundingSphere) original.computeBoundingSphere();
+    geometry.boundingSphere = original.boundingSphere;
+    const draw = new THREE.Mesh(geometry, this.materials);
+    draw.name = source.name;
+    draw.position.copy(source.position);
+    draw.scale.copy(source.scale);
+    draw.frustumCulled = source.frustumCulled;
+    draw.castShadow = source.castShadow;
+    draw.receiveShadow = source.receiveShadow;
+    Object.assign(draw.userData, source.userData, { microRenderBatch: true });
+    return draw;
+  }
+
   /** Stable first-fit packing: unchanged partitions keep their previous batch,
    * so an edit rebuilds only the bounded batch that contains it. */
-  private packBins(chunk: string, members: Map<string, THREE.Mesh>): [string, THREE.Mesh][] {
+  private packBins(chunk: string, members: Map<string, THREE.Mesh>, next: Map<string, THREE.Mesh>, dense: boolean) {
     const previous = this.bins.get(chunk) ?? [];
-    const bins: MicroBatchBin[] = previous.map(bin => ({ key: bin.key, parts: new Map(), vertices: 0,
+    const bins: MicroBatchBin[] = previous.map(bin => ({ key: bin.key, region: bin.region, parts: new Map(), vertices: 0,
       output: bin.output, outputKey: bin.outputKey }));
     const placed = new Set<string>();
     previous.forEach((bin, index) => {
@@ -118,18 +194,20 @@ export class MicroRenderBatches {
         bins[index].parts.set(key, mesh); bins[index].vertices += vertexCount(mesh); placed.add(key);
       }
     });
-    const entries: [string, THREE.Mesh][] = [];
     for (const [key, mesh] of members) {
       if (placed.has(key)) continue;
       const vertices = vertexCount(mesh);
-      if (vertices > MAX_MICRO_BATCH_VERTICES) { entries.push([key, mesh]); continue; }
+      if (vertices > MAX_MICRO_BATCH_VERTICES) { next.set(key, mesh); continue; }
+      const region = dense
+        ? `${Math.floor(mesh.position.x / DENSE_BATCH_SPAN)},${Math.floor(mesh.userData.occupiedMinY / DENSE_BATCH_SPAN)},${Math.floor(mesh.position.z / DENSE_BATCH_SPAN)}`
+        : '';
       const home = previous.findIndex(bin => bin.parts.has(key));
-      let bin = home >= 0 && bins[home].vertices + vertices <= MAX_MICRO_BATCH_VERTICES ? bins[home]
-        : bins.find(candidate => candidate.vertices + vertices <= MAX_MICRO_BATCH_VERTICES);
+      let bin = home >= 0 && bins[home].region === region && bins[home].vertices + vertices <= MAX_MICRO_BATCH_VERTICES ? bins[home]
+        : bins.find(candidate => candidate.region === region && candidate.vertices + vertices <= MAX_MICRO_BATCH_VERTICES);
       if (!bin) {
         // The first batch keeps the chunk key; extra batches get unique keys.
         const key = bins.some(candidate => candidate.key === chunk) ? `${chunk}#${++this.binSerial}` : chunk;
-        bin = { key, parts: new Map(), vertices: 0, output: null, outputKey: '' };
+        bin = { key, region, parts: new Map(), vertices: 0, output: null, outputKey: '' };
         bins.push(bin);
       }
       bin.parts.set(key, mesh); bin.vertices += vertices;
@@ -144,16 +222,15 @@ export class MicroRenderBatches {
           const [key, mesh] = bin.parts.entries().next().value!;
           bin.output = mesh; bin.outputKey = key;
         } else if (bin.parts.size > 1) {
-          bin.output = this.merge(chunk, [...bin.parts.values()], bin.vertices); bin.outputKey = bin.key;
+          bin.output = this.merge(chunk, [...bin.parts.values()], bin.vertices, dense); bin.outputKey = bin.key;
         } else { bin.output = null; bin.outputKey = ''; }
       }
-      if (bin.output) { kept.push(bin); entries.push([bin.outputKey, bin.output]); }
+      if (bin.output) { kept.push(bin); next.set(bin.outputKey, bin.output); }
     });
     this.bins.set(chunk, kept);
-    return entries;
   }
 
-  private merge(chunk: string, members: THREE.Mesh[], vertexCount: number): THREE.Mesh {
+  private merge(chunk: string, members: THREE.Mesh[], vertexCount: number, dense: boolean): THREE.Mesh {
     const [cx, cz] = chunk.split(',').map(Number);
     const positions = new Uint16Array(vertexCount * 3);
     // Written directly in the padded 4-byte layout that alignedVertexAttribute
@@ -161,18 +238,25 @@ export class MicroRenderBatches {
     const normals = new Int8Array(vertexCount * 4);
     const colors = new Uint8Array(vertexCount * 4);
     let indexCount = 0, minY = Infinity, maxY = -Infinity;
+    let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
     for (const mesh of members) {
       indexCount += mesh.geometry.index!.count;
       minY = Math.min(minY, mesh.userData.occupiedMinY);
       maxY = Math.max(maxY, mesh.userData.occupiedMaxY);
+      if (dense) {
+        minX = Math.min(minX, mesh.position.x);
+        minZ = Math.min(minZ, mesh.position.z);
+        maxX = Math.max(maxX, mesh.position.x + mesh.userData.bentSpan);
+        maxZ = Math.max(maxZ, mesh.position.z + mesh.userData.bentSpan);
+      }
     }
     const indices = new Uint16Array(indexCount);
     let vertexOffset = 0;
     for (const mesh of members) {
       const geometry = mesh.geometry;
       const source = geometry.getAttribute('position').array;
-      const dx = (mesh.position.x - cx * 16) / MICRO_SIZE;
-      const dz = (mesh.position.z - cz * 16) / MICRO_SIZE;
+      const dx = (mesh.position.x - cx * CHUNK_SIZE_X) / MICRO_SIZE;
+      const dz = (mesh.position.z - cz * CHUNK_SIZE_X) / MICRO_SIZE;
       const base = vertexOffset * 3;
       for (let i = 0; i < source.length; i += 3) {
         positions[base + i] = source[i] + dx;
@@ -218,14 +302,17 @@ export class MicroRenderBatches {
     geometry.setIndex(new THREE.BufferAttribute(indices, 1));
     const mesh = new THREE.Mesh(geometry, this.materials);
     mesh.name = `MicroVoxelBatch:${chunk}`;
+    const projectionChunkCx = dense ? minX / CHUNK_SIZE_X : cx;
+    const projectionChunkCz = dense ? minZ / CHUNK_SIZE_X : cz;
+    const bentSpan = dense ? Math.max(maxX - minX, maxZ - minZ) : CHUNK_SIZE_X;
     Object.assign(mesh.userData, {
       microRenderBatch: true, standardChunkKey: chunk,
-      projectionChunkCx: cx, projectionChunkCz: cz, bentSpan: 16,
+      projectionChunkCx, projectionChunkCz, bentSpan,
       occupiedMinY: minY, occupiedMaxY: maxY,
-      bentSphere: computeChunkBentSphere(cx, cz, null, minY, maxY),
+      bentSphere: computeChunkBentSphere(projectionChunkCx, projectionChunkCz, null, minY, maxY, bentSpan),
       bentSphereRevision: getWorldProjectionRevision(),
     });
-    mesh.position.set(cx * 16, 0, cz * 16);
+    mesh.position.set(cx * CHUNK_SIZE_X, 0, cz * CHUNK_SIZE_X);
     mesh.scale.setScalar(MICRO_SIZE);
     mesh.frustumCulled = false;
     mesh.castShadow = mesh.receiveShadow = true;
