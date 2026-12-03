@@ -66,6 +66,45 @@ test('array cameras and override materials use ordinary submission without losin
   assert.equal(f.group.version, 0, 'shadow override passes must not invalidate the main-camera generation');
 });
 
+test('nested shadow passes during recording stay in frame totals without inflating replay counts', () => {
+  const f = fixture();
+  let shadowDraws = 1;
+  f.renderer._renderScene = function() {
+    this.info.render.drawCalls += 50;
+    this.info.render.triangles += 500;
+  };
+  const baseRenderBundle = f.renderer._renderBundle;
+  // Re-install with _renderScene present so nested renders are tracked.
+  const renderer: any = {
+    _currentRenderContext: f.context, _currentRenderBundle: null, _bundles: { get: () => f.renderer._bundles.get() },
+    backend: f.renderer.backend,
+    shadowMap: { enabled: true, type: 1 }, opaque: true, transparent: true, info: { render: { drawCalls: 0, triangles: 0 } },
+    _renderScene() {
+      this.info.render.drawCalls += 50;
+      this.info.render.triangles += 500;
+    },
+    _renderBundle() {
+      if (f.data.version !== f.group.version || !f.data.renderContexts?.has(f.context)) {
+        f.data.version = f.group.version;
+        f.data.renderContexts ??= new Set(); f.data.renderContexts.add(f.context);
+        if (shadowDraws-- > 0) this._renderScene();
+        this.info.render.drawCalls += 2; this.info.render.triangles += 20;
+      }
+      f.pass.renderBundles.push(f.renderer._bundles.get());
+    },
+    _renderObjects() {},
+    _renderTransparents() {},
+  };
+  assert.equal(typeof baseRenderBundle, 'function');
+  assert.equal(installOpaqueTerrainBundles(renderer), true);
+  f.data.version = undefined; f.data.spaceContextKey = undefined; f.data.spaceDraws = undefined;
+  renderer._renderBundle(f.bundle, {}, f.lights); renderer._renderTransparents();
+  assert.deepEqual(renderer.info.render, { drawCalls: 52, triangles: 520 }, 'recording frame includes the shadow pass');
+  renderer.info.render.drawCalls = renderer.info.render.triangles = 0;
+  renderer._renderBundle(f.bundle, {}, f.lights); renderer._renderTransparents();
+  assert.deepEqual(renderer.info.render, { drawCalls: 2, triangles: 20 }, 'replay frame counts only the bundle draws');
+});
+
 test('unsupported renderer contracts leave ordinary rendering available', () => {
   assert.equal(installOpaqueTerrainBundles({}), false);
 });

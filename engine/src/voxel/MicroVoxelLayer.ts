@@ -27,6 +27,7 @@ import {
 } from '../torus/TorusWorld.ts';
 
 import { MICRO_DIVISIONS, MICRO_SIZE } from './MicroGrid.ts';
+import { GeneratedMicroPartition, microPartitionOrigin } from './GeneratedMicroPartition.ts';
 import { EpochMap, EpochSet, type MutationEpoch } from './MutationEpoch.ts';
 import { NearTerrainBatches } from '../render/NearTerrainBatches.ts';
 export { MICRO_DIVISIONS, MICRO_SIZE } from './MicroGrid.ts';
@@ -101,7 +102,7 @@ type MicroMeshBuildJob = {
   halo: Uint32Array | null;
   haloIndex: number;
   interactive: boolean;
-  snapshotIterator: Iterator<number> | null;
+  snapshotIterator: Iterator<void> | null;
   snapshotCells: number[];
   colorManagementEnabled: boolean;
 };
@@ -140,15 +141,27 @@ function unpackMicroKey(value: number): [number, number, number] {
   return [mx, my, mz];
 }
 
-/**
- * The historical string-keyed ("mx,my,mz", wrapped) maps of cells and
- * materials, as read-only views over the numeric maps that are the actual
- * storage. Keys behave exactly as before: only the canonical string of a
- * stored cell matches.
- */
-class PackedCellMap<V> implements ReadonlyMap<string, V> {
-  private readonly packed: ReadonlyMap<number, V>;
-  constructor(packed: ReadonlyMap<number, V>) { this.packed = packed; }
+type GeneratedCells = { partitions: Map<number, GeneratedMicroPartition>; cells: number; materials: number };
+
+/** Keep canonical string-keyed reads over mutable cells and indexed terrain. */
+class PackedCellMap implements ReadonlyMap<string, number> {
+  private readonly packed: ReadonlyMap<number, number>;
+  private readonly generated: GeneratedCells;
+  private readonly material: boolean;
+
+  constructor(packed: ReadonlyMap<number, number>, generated: GeneratedCells, material = false) {
+    this.packed = packed;
+    this.generated = generated;
+    this.material = material;
+  }
+
+  getPacked(packed: number): number | undefined {
+    const edited = this.packed.get(packed);
+    if (edited !== undefined || !this.generated.partitions.size) return edited;
+    const value = this.generated.partitions.get(microPartitionOrigin(packed))?.valueAt(packed);
+    if (value === undefined) return undefined;
+    return this.material ? (value >>> 24) || undefined : value & 0xffffff;
+  }
   private static packedKeyOf(cellKey: string): number | undefined {
     if (typeof cellKey !== 'string') return undefined;
     const first = cellKey.indexOf(','), second = cellKey.indexOf(',', first + 1);
@@ -159,24 +172,32 @@ class PackedCellMap<V> implements ReadonlyMap<string, V> {
       || `${mx},${my},${mz}` !== cellKey) return undefined;
     return packedMicroKey(mx, my, mz);
   }
-  get size() { return this.packed.size; }
+  get size() { return this.packed.size + (this.material ? this.generated.materials : this.generated.cells); }
   get(cellKey: string) {
     const packed = PackedCellMap.packedKeyOf(cellKey);
-    return packed === undefined ? undefined : this.packed.get(packed);
+    return packed === undefined ? undefined : this.getPacked(packed);
   }
   has(cellKey: string) {
     const packed = PackedCellMap.packedKeyOf(cellKey);
-    return packed !== undefined && this.packed.has(packed);
+    return packed !== undefined && this.getPacked(packed) !== undefined;
   }
-  *entries(): MapIterator<[string, V]> {
-    for (const [packed, value] of this.packed) {
+  private *packedEntries(): IterableIterator<[number, number]> {
+    yield* this.packed;
+    for (const partition of this.generated.partitions.values()) for (const i of partition.offsets()) {
+      const token = partition.records[i + 3];
+      const value = this.material ? token >>> 24 : token & 0xffffff;
+      if (!this.material || value) yield [partition.packedKey(i), value];
+    }
+  }
+  *entries(): MapIterator<[string, number]> {
+    for (const [packed, value] of this.packedEntries()) {
       const [mx, my, mz] = unpackMicroKey(packed);
       yield [`${mx},${my},${mz}`, value];
     }
   }
   *keys(): MapIterator<string> { for (const [cellKey] of this.entries()) yield cellKey; }
-  *values(): MapIterator<V> { yield* this.packed.values(); }
-  forEach(visit: (value: V, key: string, map: ReadonlyMap<string, V>) => void, thisArg?: unknown) {
+  *values(): MapIterator<number> { for (const [, value] of this.packedEntries()) yield value; }
+  forEach(visit: (value: number, key: string, map: ReadonlyMap<string, number>) => void, thisArg?: unknown) {
     for (const [cellKey, value] of this.entries()) visit.call(thisArg, value, cellKey, this);
   }
   [Symbol.iterator]() { return this.entries(); }
@@ -236,16 +257,18 @@ function standardChunkKeyForMeshChunk(meshKey: string): string {
 export class MicroVoxelLayer {
   /** Advanced by every write that can change a published-collision read. */
   private readonly collisionReadEpoch: MutationEpoch = { value: 0 };
-  /** Read-only, string-keyed views of packedColors/packedMaterials. */
-  readonly cells: ReadonlyMap<string, number>;
+  private readonly cellValues: PackedCellMap;
+  private readonly materialValues: PackedCellMap;
+  get cells(): ReadonlyMap<string, number> { return this.cellValues; }
+  get materials(): ReadonlyMap<string, number> { return this.materialValues; }
   parts: Map<string, string>;
-  readonly materials: ReadonlyMap<string, number>;
   dirty: boolean;
   group: THREE.Group;
   /** Compatibility alias for callers that only need to know whether a mesh exists. */
   mesh: THREE.Mesh | null;
   meshChunks: Map<string, THREE.Mesh>;
-  private chunkCells: Map<string, Set<number>>;
+  private chunkCells: Map<string, Set<number> | GeneratedMicroPartition>;
+  private readonly generated: GeneratedCells = { partitions: new Map(), cells: 0, materials: 0 };
   private packedColors: Map<number, number>;
   private packedMaterials: Map<number, number>;
   private dirtyMeshChunks: Set<string>;
@@ -273,13 +296,13 @@ export class MicroVoxelLayer {
   private publishedCollisionRevisions = new Map<string, number>();
   // Fully enclosed solid partitions can have no visible mesh and still collide.
   private publishedCollisionPartitions: Set<string> = new EpochSet<string>(this.collisionReadEpoch);
-  private detachedCollisionCells = new Map<string, Set<number>>();
+  private detachedCollisionCells = new Map<string, Set<number> | GeneratedMicroPartition>();
   private standardChunkPartitions = new Map<string, Set<string>>();
   private chunkRevisions = new Map<string, number>();
   private horizontalColumnPartitions = new Map<string, Set<string>>();
   renderMaterials: [THREE.MeshStandardNodeMaterial, THREE.MeshBasicNodeMaterial, THREE.MeshStandardNodeMaterial];
   private renderBatches: MicroRenderBatches;
-  /** Opaque published micro meshes replay as one cached command bundle. */
+  /** Opaque published micro meshes replay from spatially cached command bundles. */
   private readonly renderCommands: NearTerrainBatches;
   /** Primary mesh worker; non-null whenever background meshing is available. */
   private meshWorker: Worker | null = null;
@@ -323,9 +346,9 @@ export class MicroVoxelLayer {
     this.meshChunks = new Map();
     this.chunkCells = new Map();
     this.packedColors = new EpochMap(this.collisionReadEpoch);
-    this.cells = new PackedCellMap(this.packedColors);
+    this.cellValues = new PackedCellMap(this.packedColors, this.generated);
     this.packedMaterials = new Map();
-    this.materials = new PackedCellMap(this.packedMaterials);
+    this.materialValues = new PackedCellMap(this.packedMaterials, this.generated, true);
     this.dirtyMeshChunks = new Set();
     this.meshChunkRevisions = new Map();
     this.publishedCollisionSnapshots = new EpochMap(this.collisionReadEpoch);
@@ -349,15 +372,15 @@ export class MicroVoxelLayer {
   }
 
   get(mx: number, my: number, mz: number) {
-    return this.packedColors.get(packedMicroKey(mx, my, mz)) ?? null;
+    return this.cellValues.getPacked(packedMicroKey(mx, my, mz)) ?? null;
   }
 
   getMaterial(mx: number, my: number, mz: number) {
-    return this.packedMaterials.get(packedMicroKey(mx, my, mz)) ?? VoxelMaterialIds.DEFAULT;
+    return this.materialValues.getPacked(packedMicroKey(mx, my, mz)) ?? VoxelMaterialIds.DEFAULT;
   }
 
   has(mx: number, my: number, mz: number) {
-    return this.packedColors.has(packedMicroKey(mx, my, mz));
+    return this.cellValues.getPacked(packedMicroKey(mx, my, mz)) !== undefined;
   }
 
   /** Parts are rare: skip building the string key while there are none. */
@@ -513,26 +536,49 @@ export class MicroVoxelLayer {
     if (!this.meshQueueNeedsSort || !this.meshFocus) return;
     if (!this.meshQueueFocusChanged && now - this.meshQueueSortedAt < MESH_QUEUE_RESORT_INTERVAL_MS) return;
     const { x, z } = this.meshFocus;
-    const keys = [...this.dirtyMeshChunks];
-    const distances = new Float64Array(keys.length);
-    const order = new Uint32Array(keys.length);
-    const span = MICRO_MESH_CHUNK_SIZE * MICRO_SIZE;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      order[i] = i;
-      if (this.interactiveMeshChunks.has(key)) { distances[i] = -1; continue; }
-      const column = meshChunkColumn(key);
-      const cx = Math.floor(column / 1048576);
-      const cz = column - cx * 1048576;
-      const dx = unwrapPeriodicNear((cx + 0.5) * span, x, TORUS_SIZE_X) - x;
-      const dz = unwrapPeriodicNear((cz + 0.5) * span, z, TORUS_SIZE_Z) - z;
-      distances[i] = dx * dx + dz * dz;
+    if (this.generated.partitions.size && this.dirtyMeshChunks.size > MAX_PENDING_MICRO_BUILDS) {
+      // The GPU mesh is merged per standard chunk. Finishing nearby chunks
+      // together avoids copying and uploading several partial batches per frame.
+      const groups = new Map<string, { keys: string[]; distance: number }>();
+      const sorted = new Set<string>();
+      for (const key of this.dirtyMeshChunks) {
+        if (this.interactiveMeshChunks.has(key)) { sorted.add(key); continue; }
+        const standard = standardChunkKeyForMeshChunk(key);
+        let group = groups.get(standard);
+        if (!group) {
+          const [cx, cz] = standard.split(',').map(Number);
+          const dx = unwrapPeriodicNear((cx + 0.5) * 16, x, TORUS_SIZE_X) - x;
+          const dz = unwrapPeriodicNear((cz + 0.5) * 16, z, TORUS_SIZE_Z) - z;
+          groups.set(standard, group = { keys: [], distance: dx * dx + dz * dz });
+        }
+        group.keys.push(key);
+      }
+      for (const group of [...groups.values()].sort((a, b) => a.distance - b.distance)) {
+        for (const key of group.keys) sorted.add(key);
+      }
+      this.dirtyMeshChunks = sorted;
+    } else {
+      const keys = [...this.dirtyMeshChunks];
+      const distances = new Float64Array(keys.length);
+      const order = new Uint32Array(keys.length);
+      const span = MICRO_MESH_CHUNK_SIZE * MICRO_SIZE;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        order[i] = i;
+        if (this.interactiveMeshChunks.has(key)) { distances[i] = -1; continue; }
+        const column = meshChunkColumn(key);
+        const cx = Math.floor(column / 1048576);
+        const cz = column - cx * 1048576;
+        const dx = unwrapPeriodicNear((cx + 0.5) * span, x, TORUS_SIZE_X) - x;
+        const dz = unwrapPeriodicNear((cz + 0.5) * span, z, TORUS_SIZE_Z) - z;
+        distances[i] = dx * dx + dz * dz;
+      }
+      // Stable on ties, like the previous Array.prototype.sort of records.
+      order.sort((a, b) => distances[a] - distances[b] || a - b);
+      const sorted = new Set<string>();
+      for (let i = 0; i < order.length; i++) sorted.add(keys[order[i]]);
+      this.dirtyMeshChunks = sorted;
     }
-    // Stable on ties, like the previous Array.prototype.sort of records.
-    order.sort((a, b) => distances[a] - distances[b] || a - b);
-    const sorted = new Set<string>();
-    for (let i = 0; i < order.length; i++) sorted.add(keys[order[i]]);
-    this.dirtyMeshChunks = sorted;
     this.meshQueueNeedsSort = false;
     this.meshQueueFocusChanged = false;
     this.meshQueueSortedAt = now;
@@ -552,12 +598,35 @@ export class MicroVoxelLayer {
     }
   }
 
+  private detachGenerated(partition: GeneratedMicroPartition) {
+    this.generated.partitions.delete(partition.origin);
+    this.generated.cells -= partition.size;
+    this.generated.materials -= partition.materialCount;
+    this.collisionReadEpoch.value++;
+  }
+
+  /** Copy only the clicked 2 m partition before its first authored change. */
+  private makePartitionMutable(chunkKey: string) {
+    const partition = this.chunkCells.get(chunkKey);
+    if (!(partition instanceof GeneratedMicroPartition)) return partition;
+    const cells = new Set<number>();
+    for (const i of partition.offsets()) {
+      const packed = partition.packedKey(i), value = partition.records[i + 3];
+      cells.add(packed);
+      this.packedColors.set(packed, value & 0xffffff);
+      if (value >>> 24) this.packedMaterials.set(packed, value >>> 24);
+    }
+    this.detachGenerated(partition);
+    this.chunkCells.set(chunkKey, cells);
+    return cells;
+  }
+
   private addChunkCell(packedKey: number, mx: number, my: number, mz: number) {
     this.addChunkCellAt(meshChunkKey(mx, my, mz), packedKey);
   }
 
   private addChunkCellAt(chunkKey: string, packedKey: number) {
-    let cells = this.chunkCells.get(chunkKey);
+    let cells = this.makePartitionMutable(chunkKey);
     if (!cells) {
       cells = new Set();
       this.chunkCells.set(chunkKey, cells);
@@ -568,7 +637,7 @@ export class MicroVoxelLayer {
 
   private removeChunkCell(packedKey: number, mx: number, my: number, mz: number) {
     const chunkKey = meshChunkKey(mx, my, mz);
-    const cells = this.chunkCells.get(chunkKey);
+    const cells = this.makePartitionMutable(chunkKey);
     cells?.delete(packedKey);
     if (cells?.size === 0) this.chunkCells.delete(chunkKey);
   }
@@ -581,7 +650,7 @@ export class MicroVoxelLayer {
   private preservePublishedCollisionCellAt(chunkKey: string, packedKey: number) {
     // Cells first become pickable when their partition publishes. The presence
     // set also includes completely enclosed solids that emit no visible mesh.
-    if (!this.publishedCollisionPartitions.has(chunkKey)) return;
+    if (!this.publishedCollisionPartitions.has(chunkKey) || this.detachedCollisionCells.get(chunkKey) instanceof GeneratedMicroPartition) return;
     let snapshot = this.publishedCollisionSnapshots.get(chunkKey);
     if (!snapshot) {
       snapshot = new EpochMap(this.collisionReadEpoch);
@@ -589,7 +658,7 @@ export class MicroVoxelLayer {
     }
 
     if (!snapshot.has(packedKey)) {
-      snapshot.set(packedKey, this.packedColors.get(packedKey) ?? null);
+      snapshot.set(packedKey, this.cellValues.getPacked(packedKey) ?? null);
     }
   }
 
@@ -599,11 +668,12 @@ export class MicroVoxelLayer {
     const normalized = normalizeColor(color);
     const packedKey = packedMicroKey(mx, my, mz);
     const normalizedMaterial = normalizeVoxelMaterialId(materialId);
-    const previous = this.packedColors.get(packedKey);
+    const previous = this.cellValues.getPacked(packedKey);
     const isNew = previous === undefined;
     const currentPart = this.partOf(mx, my, mz);
     if (previous === normalized && currentPart === part
-      && (this.packedMaterials.get(packedKey) ?? VoxelMaterialIds.DEFAULT) === normalizedMaterial) return false;
+      && (this.materialValues.getPacked(packedKey) ?? VoxelMaterialIds.DEFAULT) === normalizedMaterial) return false;
+    this.makePartitionMutable(meshChunkKey(mx, my, mz));
     this.preservePublishedCollisionCell(mx, my, mz);
     this.packedColors.set(packedKey, normalized);
     if (normalizedMaterial === VoxelMaterialIds.DEFAULT) this.packedMaterials.delete(packedKey);
@@ -618,17 +688,16 @@ export class MicroVoxelLayer {
     return true;
   }
 
-  /**
-   * Install packed chunk-local terrain cells with one invalidation per touched
-   * partition. This keeps worker-generated detail publication off the 8 ms
-   * per-cell path while preserving the exact maps used by editing and physics.
-   */
+  /** With a brick directory, include selects whole 1 m parents. Without a
+   * directory, include is evaluated for each packed cell as before. */
   setPackedTerrainCells(
     originMx: number,
     originMz: number,
     packed: Uint32Array,
     include: (localMx: number, my: number, localMz: number) => boolean,
-  ) {
+    bricks?: Uint32Array,
+  ): number {
+    if (bricks) return this.installGeneratedBricks(originMx, originMz, packed, bricks, include);
     // Bulk path (chunk streaming): identical effects to per-cell set(), but
     // mesh-chunk keys are built once per partition instead of several times
     // per cell. Partitions are tracked by a numeric id in first-seen order.
@@ -655,16 +724,17 @@ export class MicroVoxelLayer {
       const normalized = normalizeColor(packed[offset + 3] & 0xffffff);
       const material = normalizeVoxelMaterialId(packed[offset + 3] >>> 24);
       const packedKey = packedMicroKey(mx, my, mz);
-      const previous = this.packedColors.get(packedKey);
+      const previous = this.cellValues.getPacked(packedKey);
       const isNew = previous === undefined;
       // Parts and materials only ever hold keys of stored cells: every removal
       // path deletes from all of them. A new cell has neither to compare or clear.
       const cellKey = !isNew && this.parts.size ? `${mx},${my},${mz}` : null;
       if (!isNew && previous === normalized
         && !(cellKey !== null && this.parts.has(cellKey))
-        && (this.packedMaterials.get(packedKey) ?? VoxelMaterialIds.DEFAULT) === material) continue;
+        && (this.materialValues.getPacked(packedKey) ?? VoxelMaterialIds.DEFAULT) === material) continue;
       const cx = Math.floor(mx / size), cy = Math.floor(my / size), cz = Math.floor(mz / size);
       const id = partitionId(cx, cy, cz), chunkKey = keys.get(id)!;
+      this.makePartitionMutable(chunkKey);
       this.preservePublishedCollisionCellAt(chunkKey, packedKey);
       this.packedColors.set(packedKey, normalized);
       if (material !== VoxelMaterialIds.DEFAULT) this.packedMaterials.set(packedKey, material);
@@ -702,12 +772,64 @@ export class MicroVoxelLayer {
     return changed;
   }
 
+  /** Attach worker-owned immutable runs by partition, including when revisiting
+   * a cached chunk. Memory and publication work scale with bricks, not cells. */
+  private installGeneratedBricks(originMx: number, originMz: number, records: Uint32Array, bricks: Uint32Array,
+    include: (x: number, y: number, z: number) => boolean) {
+    const partitions = new Map<number, GeneratedMicroPartition>();
+    let start = 0;
+    for (let i = 0; i < bricks.length; i += 3) {
+      const parent = bricks[i], x = parent & 15, z = (parent >> 4) & 15, y = parent >> 8;
+      const end = bricks[i + 1];
+      if (include(x * 8, y * 8, z * 8)) {
+        const local = (x >> 1) + (z >> 1) * 8 + (y >> 1) * 64;
+        let partition = partitions.get(local);
+        if (!partition) {
+          partition = new GeneratedMicroPartition(originMx + (x >> 1) * 16, (y >> 1) * 16,
+            originMz + (z >> 1) * 16, originMx, originMz, records);
+          partitions.set(local, partition);
+        }
+        partition.addBrick(x, y, z, start, end, bricks[i + 2]);
+      }
+      start = end;
+    }
+    if (!partitions.size) return 0;
+    let count = 0;
+    const attached: string[] = [];
+    for (const partition of partitions.values()) {
+      // Compose the affected partition through the regular edit and collision
+      // journal when an overlay is already present. Its neighbors can still attach.
+      if (this.chunkCells.has(partition.key) || (this.publishedCollisionPartitions.has(partition.key)
+        && !(this.detachedCollisionCells.get(partition.key) instanceof GeneratedMicroPartition))) {
+        for (const run of partition.brickRuns()) count += this.setPackedTerrainCells(originMx, originMz, run, () => true);
+        continue;
+      }
+      attached.push(partition.key);
+      this.generated.partitions.set(partition.origin, partition);
+      this.chunkCells.set(partition.key, partition);
+      this.trackPartition(partition.key);
+      this.invalidateCollisionPartition(partition.key);
+      this.generated.materials += partition.materialCount;
+      this.generated.cells += partition.size;
+      count += partition.size;
+    }
+    if (!attached.length) return count;
+    this.collisionReadEpoch.value++;
+    const standard = standardChunkKeyForMeshChunk(attached[0]);
+    this.chunkRevisions.set(standard, (this.chunkRevisions.get(standard) ?? 0) + 1);
+    this.invalidatePartitionHalos(attached);
+    return count;
+  }
+
   delete(mx: number, my: number, mz: number) {
     mx = wrapMicroX(mx);
     mz = wrapMicroZ(mz);
     const packedKey = packedMicroKey(mx, my, mz);
-    const removed = this.packedColors.has(packedKey);
-    if (removed) this.preservePublishedCollisionCell(mx, my, mz);
+    const removed = this.cellValues.getPacked(packedKey) !== undefined;
+    if (removed) {
+      this.makePartitionMutable(meshChunkKey(mx, my, mz));
+      this.preservePublishedCollisionCell(mx, my, mz);
+    }
     if (this.parts.size) this.parts.delete(key(mx, my, mz));
     if (removed) {
       this.packedColors.delete(packedKey);
@@ -759,7 +881,7 @@ export class MicroVoxelLayer {
     for (let dx = 0; dx < MICRO_DIVISIONS; dx++) {
       for (let dy = 0; dy < MICRO_DIVISIONS; dy++) {
         for (let dz = 0; dz < MICRO_DIVISIONS; dz++) {
-          if (this.packedColors.has(packedMicroKey(baseX + dx, baseY + dy, baseZ + dz))) return true;
+          if (this.has(baseX + dx, baseY + dy, baseZ + dz)) return true;
         }
       }
     }
@@ -782,16 +904,22 @@ export class MicroVoxelLayer {
         || this.detachedCollisionCells.has(chunkKey));
     this.chunkRevisions.set(standardKey, (this.chunkRevisions.get(standardKey) ?? 0) + 1);
     const cellIterators: Iterator<number>[] = [], iteratorKeys: string[] = [];
+    let removed = 0;
     for (const targetKey of targetMeshChunks) {
       const cellKeys = this.chunkCells.get(targetKey);
       if (!cellKeys?.size) continue;
       // Keep the detached membership for cold published queries while removal
       // journals individual cells. Do not synchronously build every collider.
       if (this.publishedCollisionPartitions.has(targetKey)) {
-        this.detachedCollisionCells.set(targetKey, cellKeys);
+        if (!(this.detachedCollisionCells.get(targetKey) instanceof GeneratedMicroPartition)) this.detachedCollisionCells.set(targetKey, cellKeys);
       }
       this.invalidateCollisionPartition(targetKey);
-      cellIterators.push(cellKeys.values()); iteratorKeys.push(targetKey);
+      if (cellKeys instanceof GeneratedMicroPartition) {
+        this.detachGenerated(cellKeys);
+        removed += cellKeys.size;
+      } else {
+        cellIterators.push(cellKeys.values()); iteratorKeys.push(targetKey);
+      }
       this.chunkCells.delete(targetKey);
     }
     return {
@@ -799,7 +927,7 @@ export class MicroVoxelLayer {
       cellIterators,
       iteratorKeys,
       iteratorIndex: 0,
-      removed: 0,
+      removed,
       complete: false,
     };
   }
@@ -838,21 +966,26 @@ export class MicroVoxelLayer {
 
     // Rebuild the cleared subchunks plus their immediate neighbours so faces
     // exposed along the 16 m snapshot boundary appear immediately.
-    for (const targetKey of cursor.targetMeshChunks) {
+    this.invalidatePartitionHalos(cursor.targetMeshChunks);
+    cursor.complete = true;
+    return true;
+  }
+
+  private invalidatePartitionHalos(keys: string[]) {
+    const dirty = new Set<string>(keys);
+    for (const targetKey of keys) {
       const [meshCx, meshCz, meshCy] = targetKey.split(',').map(Number);
       const targetMx = meshCx * MICRO_MESH_CHUNK_SIZE;
       const targetMy = meshCy * MICRO_MESH_CHUNK_SIZE;
       const targetMz = meshCz * MICRO_MESH_CHUNK_SIZE;
-      this.invalidateMeshChunk(targetKey);
-      this.invalidateMeshChunk(meshChunkKey(targetMx - 1, targetMy, targetMz));
-      this.invalidateMeshChunk(meshChunkKey(targetMx + MICRO_MESH_CHUNK_SIZE, targetMy, targetMz));
-      this.invalidateMeshChunk(meshChunkKey(targetMx, targetMy - 1, targetMz));
-      this.invalidateMeshChunk(meshChunkKey(targetMx, targetMy + MICRO_MESH_CHUNK_SIZE, targetMz));
-      this.invalidateMeshChunk(meshChunkKey(targetMx, targetMy, targetMz - 1));
-      this.invalidateMeshChunk(meshChunkKey(targetMx, targetMy, targetMz + MICRO_MESH_CHUNK_SIZE));
+      dirty.add(meshChunkKey(targetMx - 1, targetMy, targetMz));
+      dirty.add(meshChunkKey(targetMx + MICRO_MESH_CHUNK_SIZE, targetMy, targetMz));
+      dirty.add(meshChunkKey(targetMx, targetMy - 1, targetMz));
+      dirty.add(meshChunkKey(targetMx, targetMy + MICRO_MESH_CHUNK_SIZE, targetMz));
+      dirty.add(meshChunkKey(targetMx, targetMy, targetMz - 1));
+      dirty.add(meshChunkKey(targetMx, targetMy, targetMz + MICRO_MESH_CHUNK_SIZE));
     }
-    cursor.complete = true;
-    return true;
+    for (const key of dirty) this.invalidateMeshChunk(key);
   }
 
   extractRegion(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number) {
@@ -872,14 +1005,7 @@ export class MicroVoxelLayer {
         || extractedMz < minMz || extractedMz > maxMz) continue;
       extracted.push({ mx: extractedMx, my, mz: extractedMz, color,
         part: this.parts.get(cellKey) ?? null, materialId: this.getMaterial(mx, my, mz) });
-      this.preservePublishedCollisionCell(mx, my, mz);
-      const packedKey = packedMicroKey(mx, my, mz);
-      this.packedColors.delete(packedKey);
-      this.packedMaterials.delete(packedKey);
-      this.removeChunkCell(packedKey, mx, my, mz);
-      this.invalidateCollisionPartition(meshChunkKey(mx, my, mz));
-      this.parts.delete(cellKey);
-      this.markMeshChunkDirty(mx, my, mz);
+      this.delete(mx, my, mz);
     }
 
     return extracted;
@@ -901,7 +1027,7 @@ export class MicroVoxelLayer {
     let candidates: Iterable<[string, number]> = this.cells;
     if (minMx === maxMx && minMy === maxMy && minMz === maxMz) {
       if (![minMx, minMy, minMz].every(Number.isSafeInteger)) return extracted;
-      const color = this.packedColors.get(packedMicroKey(minMx, minMy, minMz));
+      const color = this.cellValues.getPacked(packedMicroKey(minMx, minMy, minMz));
       candidates = color === undefined ? [] : [[key(minMx, minMy, minMz), color]];
     }
     for (const [cellKey, color] of candidates === this.cells ? [...this.cells] : candidates) {
@@ -912,14 +1038,7 @@ export class MicroVoxelLayer {
         || extractedMz < minMz || extractedMz > maxMz) continue;
       extracted.push({ mx: extractedMx, my, mz: extractedMz, color,
         part: this.parts.get(cellKey) ?? null, materialId: this.getMaterial(mx, my, mz) });
-      this.preservePublishedCollisionCell(mx, my, mz);
-      const packedKey = packedMicroKey(mx, my, mz);
-      this.packedColors.delete(packedKey);
-      this.packedMaterials.delete(packedKey);
-      this.removeChunkCell(packedKey, mx, my, mz);
-      this.invalidateCollisionPartition(meshChunkKey(mx, my, mz));
-      this.parts.delete(cellKey);
-      this.markMeshChunkDirty(mx, my, mz);
+      this.delete(mx, my, mz);
     }
     return extracted;
   }
@@ -991,11 +1110,13 @@ export class MicroVoxelLayer {
     if (cached) return cached;
     const snapshot = published ? this.publishedCollisionSnapshots.get(chunkKey) : null;
     const keys = new Set(this.chunkCells.get(chunkKey));
-    if (published) for (const packed of this.detachedCollisionCells.get(chunkKey) ?? []) keys.add(packed);
+    const detached = published ? this.detachedCollisionCells.get(chunkKey) : undefined;
+    if (detached) for (const packed of detached) keys.add(packed);
     for (const packed of snapshot?.keys() ?? []) keys.add(packed);
     const cells = [];
     for (const packed of keys) {
-      const value = snapshot?.has(packed) ? snapshot.get(packed) : this.packedColors.get(packed);
+      const value = snapshot?.has(packed) ? snapshot.get(packed)
+        : detached instanceof GeneratedMicroPartition ? detached.valueAt(packed) : this.cellValues.getPacked(packed);
       if (value === null || value === undefined) continue;
       const [x, y, z] = unpackMicroKey(packed);
       cells.push({ x, y, z, span: 1, entityId: 'terrain' });
@@ -1073,9 +1194,20 @@ export class MicroVoxelLayer {
     chunkZ: number,
     visit: (mx: number, my: number, mz: number, color: number, materialId?: number) => void,
   ) {
-    const standardKey = `${Math.floor(wrapMicroX(chunkX * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE)},${Math.floor(wrapMicroZ(chunkZ * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE)}`;
+    const cx = Math.floor(wrapMicroX(chunkX * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE);
+    const cz = Math.floor(wrapMicroZ(chunkZ * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE);
+    const standardKey = `${cx},${cz}`;
+    const baseX = cx * STANDARD_CHUNK_MICRO_SIZE, baseZ = cz * STANDARD_CHUNK_MICRO_SIZE;
     for (const chunkKey of this.standardChunkPartitions.get(standardKey) ?? []) {
-      for (const packed of this.chunkCells.get(chunkKey) ?? []) {
+      const cells = this.chunkCells.get(chunkKey);
+      if (!cells) continue;
+      if (cells instanceof GeneratedMicroPartition) {
+        for (const run of cells.brickRuns()) for (let i = 0; i < run.length; i += 4) {
+          visit(baseX + run[i], run[i + 1], baseZ + run[i + 2], run[i + 3] & 0xffffff, run[i + 3] >>> 24);
+        }
+        continue;
+      }
+      for (const packed of cells) {
         const color = this.packedColors.get(packed);
         if (color === undefined) continue;
         const [mx, my, mz] = unpackMicroKey(packed);
@@ -1092,6 +1224,7 @@ export class MicroVoxelLayer {
   private readChunkEpoch = -1;
   private readChunkSnapshot: Map<number, number | null> | undefined;
   private readChunkPublished = false;
+  private readDetachedPartition?: GeneratedMicroPartition;
 
   /**
    * Unchanged while no cell, published snapshot or published partition has
@@ -1111,17 +1244,18 @@ export class MicroVoxelLayer {
       this.readChunkEpoch = this.collisionReadEpoch.value;
       this.readChunkSnapshot = this.publishedCollisionSnapshots.get(chunkKey);
       this.readChunkPublished = this.publishedCollisionPartitions.has(chunkKey);
+      const detached = this.detachedCollisionCells.get(chunkKey);
+      this.readDetachedPartition = detached instanceof GeneratedMicroPartition ? detached : undefined;
     }
     const snapshot = this.readChunkSnapshot;
-    if (!snapshot) {
-      if (!this.readChunkPublished) return null;
-      // packedColors mirrors `cells` with numeric keys (same as get()).
-      return this.packedColors.get(packedMicroKey(mx, my, mz)) ?? null;
-    }
+    if (!this.readChunkPublished && !snapshot) return null;
     const packedKey = packedMicroKey(mx, my, mz);
-    return snapshot.has(packedKey)
-      ? (snapshot.get(packedKey) ?? null)
-      : (this.packedColors.get(packedKey) ?? null);
+    if (snapshot?.has(packedKey)) return snapshot.get(packedKey) ?? null;
+    if (this.readDetachedPartition) {
+      const value = this.readDetachedPartition.valueAt(packedKey);
+      return value === undefined ? null : value & 0xffffff;
+    }
+    return this.cellValues.getPacked(packedKey) ?? null;
   }
 
   /** Drop empty no-op snapshots; dirty ones retire when their mesh publishes. */
@@ -1130,7 +1264,7 @@ export class MicroVoxelLayer {
       if (this.dirtyMeshChunks.has(chunkKey)) continue;
       if (this.activeMeshBuild?.chunkKey === chunkKey) continue;
       this.publishedCollisionSnapshots.delete(chunkKey);
-      this.detachedCollisionCells.delete(chunkKey);
+      if (this.detachedCollisionCells.delete(chunkKey)) this.collisionReadEpoch.value++;
     }
   }
 
@@ -1301,15 +1435,47 @@ export class MicroVoxelLayer {
     console.warn(`Micro mesh worker disabled; using budgeted local meshing: ${message}`);
   }
 
-  private *meshSnapshotCells(job: MicroMeshBuildJob): Generator<number> {
-    const cy = Number(job.chunkKey.split(',')[2]);
-    // Face meshing only reads the partition and its six immediate neighbors;
-    // diagonal halo cells cannot affect an axis-aligned exposed face.
+  private *packMeshSnapshot(job: MicroMeshBuildJob): Generator<void> {
+    const cy = Math.floor(job.minMicroY / MICRO_MESH_CHUNK_SIZE);
+    const maxY = job.dimensions![1];
+    let visited = 0;
+    // Only the six face neighbors contribute to the mesher's halo.
     for (const [dx, dy, dz] of [[0, 0, 0], [-1, 0, 0], [1, 0, 0],
       [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]]) {
-      const chunkKey = meshChunkKey(job.originMx + dx * MICRO_MESH_CHUNK_SIZE,
-        (cy + dy) * MICRO_MESH_CHUNK_SIZE, job.originMz + dz * MICRO_MESH_CHUNK_SIZE);
-      yield* this.chunkCells.get(chunkKey) ?? [];
+      const mx = wrapMicroX(job.originMx + dx * MICRO_MESH_CHUNK_SIZE);
+      const mz = wrapMicroZ(job.originMz + dz * MICRO_MESH_CHUNK_SIZE);
+      const cells = this.chunkCells.get(meshChunkKey(mx, (cy + dy) * MICRO_MESH_CHUNK_SIZE, mz));
+      if (!cells) continue;
+      if (cells instanceof GeneratedMicroPartition) {
+        const offsetX = dx * MICRO_MESH_CHUNK_SIZE - mx % STANDARD_CHUNK_MICRO_SIZE;
+        const offsetZ = dz * MICRO_MESH_CHUNK_SIZE - mz % STANDARD_CHUNK_MICRO_SIZE;
+        for (const run of cells.brickRuns()) {
+          // Reject entire 1 m bricks outside the one-cell halo. Within a brick
+          // the original records are contiguous and ordered by height.
+          const left = (run[0] & ~7) + offsetX, front = (run[2] & ~7) + offsetZ;
+          if (left > 16 || left + 7 < -1 || front > 16 || front + 7 < -1
+            || run[1] - job.minMicroY > maxY || run[run.length - 3] - job.minMicroY < -1) continue;
+          for (let i = 0; i < run.length; i += 4) {
+            const x = run[i] + offsetX, y = run[i + 1] - job.minMicroY, z = run[i + 2] + offsetZ;
+            if (x >= -1 && x <= 16 && y >= -1 && y <= maxY && z >= -1 && z <= 16) {
+              job.snapshotCells.push((y + 1) * 324 + (z + 1) * 18 + x + 1, run[i + 3] + 1);
+            }
+            if (++visited % MESH_TIME_CHECK_INTERVAL === 0) yield;
+          }
+        }
+        continue;
+      }
+      for (const packed of cells) {
+        const [wx, my, wz] = unpackMicroKey(packed), y = my - job.minMicroY;
+        const x = unwrapPeriodicNear(wx, job.originMx, MICRO_WORLD_SIZE_X) - job.originMx;
+        const z = unwrapPeriodicNear(wz, job.originMz, MICRO_WORLD_SIZE_Z) - job.originMz;
+        const color = this.packedColors.get(packed);
+        if (x >= -1 && x <= 16 && z >= -1 && z <= 16 && y >= -1 && y <= maxY && color !== undefined) {
+          job.snapshotCells.push((y + 1) * 324 + (z + 1) * 18 + x + 1,
+            color + (this.packedMaterials.get(packed) ?? 0) * 0x1000000 + 1);
+        }
+        if (++visited % MESH_TIME_CHECK_INTERVAL === 0) yield;
+      }
     }
   }
 
@@ -1438,9 +1604,9 @@ export class MicroVoxelLayer {
       originMx: chunkCx * MICRO_MESH_CHUNK_SIZE,
       originMz: chunkCz * MICRO_MESH_CHUNK_SIZE,
       phase: 'scan',
-      cellIterator: (cellKeys ?? new Set<number>()).values(),
-      minMicroY: Infinity,
-      maxMicroY: -Infinity,
+      cellIterator: cellKeys instanceof Set ? cellKeys.values() : [][Symbol.iterator](),
+      minMicroY: cellKeys instanceof GeneratedMicroPartition ? cellKeys.minY : Infinity,
+      maxMicroY: cellKeys instanceof GeneratedMicroPartition ? cellKeys.maxY : -Infinity,
       dimensions: null,
       axis: 0,
       slice: -1,
@@ -1504,7 +1670,7 @@ export class MicroVoxelLayer {
       ];
       if (getTerrainKernels() && THREE.ColorManagement.workingColorSpace === THREE.LinearSRGBColorSpace) {
         if (this.meshWorker && !job.interactive) {
-          job.snapshotIterator = this.meshSnapshotCells(job);
+          job.snapshotIterator = this.packMeshSnapshot(job);
           job.phase = 'worker-pack';
         } else {
           job.halo = new Uint32Array(18 * 18 * (job.dimensions[1] + 2));
@@ -1520,21 +1686,8 @@ export class MicroVoxelLayer {
         job.halo = new Uint32Array(18 * 18 * (job.dimensions![1] + 2));
         job.phase = 'wasm-pack';
       } else {
-        let visited = 0;
-        while (true) {
-          const next = job.snapshotIterator!.next();
-          if (next.done) break;
-          const [mx, my, mz] = unpackMicroKey(next.value);
-          const x = unwrapPeriodicNear(mx, job.originMx, MICRO_WORLD_SIZE_X) - job.originMx;
-          const z = unwrapPeriodicNear(mz, job.originMz, MICRO_WORLD_SIZE_Z) - job.originMz;
-          const y = my - job.minMicroY;
-          const color = this.packedColors.get(next.value);
-          if (x >= -1 && x <= 16 && z >= -1 && z <= 16
-            && y >= -1 && y <= job.dimensions![1] && color !== undefined) {
-            job.snapshotCells.push((y + 1) * 324 + (z + 1) * 18 + x + 1,
-              color + (this.packedMaterials.get(next.value) ?? 0) * 0x1000000 + 1);
-          }
-          if (++visited % MESH_TIME_CHECK_INTERVAL === 0 && performance.now() >= deadline) return 'pending';
+        while (!job.snapshotIterator!.next().done) {
+          if (performance.now() >= deadline) return 'pending';
         }
         const requestId = this.nextMeshRequestId++;
         const request: MicroMeshSnapshot = { requestId, height: job.dimensions![1], minY: job.minMicroY,
@@ -1732,9 +1885,9 @@ export class MicroVoxelLayer {
       job.minMicroY + ly,
       job.originMz + lz,
     );
-    const color = this.packedColors.get(packed);
+    const color = this.cellValues.getPacked(packed);
     if (color === undefined) return undefined;
-    return color + (this.packedMaterials.get(packed) ?? VoxelMaterialIds.DEFAULT) * 0x1000000;
+    return color + (this.materialValues.getPacked(packed) ?? VoxelMaterialIds.DEFAULT) * 0x1000000;
   }
 
   private prepareMeshOutput(job: MicroMeshBuildJob) {
@@ -1936,7 +2089,7 @@ export class MicroVoxelLayer {
     // Mesh publication and collision publication share the same synchronous
     // commit point, including empty -> filled and empty -> empty partitions.
     this.publishedCollisionSnapshots.delete(job.chunkKey);
-    this.detachedCollisionCells.delete(job.chunkKey);
+    if (this.detachedCollisionCells.delete(job.chunkKey)) this.collisionReadEpoch.value++;
     if (Number.isFinite(job.minMicroY)) this.publishedCollisionPartitions.add(job.chunkKey);
     else this.publishedCollisionPartitions.delete(job.chunkKey);
     if ((this.publishedCollisionRevisions.get(job.chunkKey) ?? 0) !== job.collisionRevision) {

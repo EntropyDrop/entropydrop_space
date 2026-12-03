@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { TERRAIN_GENERATOR_SKYWEAVE, TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
 import { World } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
 import { MicroVoxelLayer, MESH_QUEUE_RESORT_INTERVAL_MS, defaultMicroMeshWorkerCount } from '../src/voxel/MicroVoxelLayer.ts';
@@ -66,6 +67,67 @@ test('worker micro meshes match local geometry, materials, vertical boundaries a
   drain(remote, worker);
   assert.deepEqual(meshData(remote), meshData(local));
   assert.equal(remote.getPublishedCollisionColor(15, 15, 15), local.getPublishedCollisionColor(15, 15, 15));
+});
+
+test('indexed Skyweave detail matches editable cells and worker meshes at the wrapped world edge', () => {
+  const chunk = new Chunk(512, 64, null);
+  new TerrainGenerator(42, TERRAIN_GENERATOR_SKYWEAVE).generateChunk(chunk);
+  const records = chunk.terrainDetails, bricks = chunk.terrainDetailBricks!;
+  assert.ok(bricks.length && records.length > 4096);
+  const indexed = new MicroVoxelLayer(), reference = new MicroVoxelLayer();
+  const mx = 131072 - 128, mz = 16384 - 128;
+  const suppressed = bricks[0];
+  const include = (x: number, y: number, z: number) => Chunk.getIndex(x >> 3, y >> 3, z >> 3) !== suppressed;
+  const count = indexed.setPackedTerrainCells(mx, mz, records, include, bricks);
+  assert.equal(count, reference.setPackedTerrainCells(mx, mz, records, include));
+  assert.equal(indexed.cells.size, count);
+  assert.equal(indexed.materials.size, reference.materials.size);
+  for (let i = 0; i < records.length; i += 4) {
+    const x = mx + records[i], y = records[i + 1], z = mz + records[i + 2];
+    assert.equal(indexed.get(x, y, z), reference.get(x, y, z));
+    assert.equal(indexed.getMaterial(x, y, z), reference.getMaterial(x, y, z));
+  }
+  assert.deepEqual(new Map(indexed.cells), new Map(reference.cells));
+  assert.deepEqual(new Map(indexed.materials), new Map(reference.materials));
+
+  // Mix mutable edits, a generated partition, and a halo across the torus seam.
+  const i = bricks[1], x = mx + records[i], y = records[i + 1], z = mz + records[i + 2];
+  for (const layer of [indexed, reference]) {
+    assert.ok(layer.set(x, y, z, 0xabcdef, 'road', 2));
+    layer.set(0, y, z, 0x101010);
+  }
+  const worker = attachWorker(indexed);
+  drain(indexed, worker);
+  reference.updateMesh();
+  assert.deepEqual(meshData(indexed), meshData(reference));
+  assert.deepEqual(indexed.extractCellsInBox(x, y, z, x, y, z), reference.extractCellsInBox(x, y, z, x, y, z));
+  assert.equal(indexed.get(x, y, z), null);
+  assert.equal(indexed.getPublishedCollisionColor(x, y, z), 0xabcdef);
+});
+
+test('unloading and replacing generated bricks keeps collision on the last published geometry', () => {
+  const layer = new MicroVoxelLayer();
+  const brick = new Uint32Array([0, 8, 1]);
+  const original = new Uint32Array([0, 0, 0, 0, 2, 0, 0, 0x97010203]);
+  layer.setPackedTerrainCells(0, 0, original, () => true, brick);
+  const worker = attachWorker(layer);
+  drain(layer, worker);
+  assert.equal(layer.clearChunk(0, 0), 2);
+  const replacement = new Uint32Array([1, 0, 0, 0xabcdef, 3, 0, 0, 0x97010203]);
+  layer.setPackedTerrainCells(0, 0, replacement, () => true, brick);
+  assert.equal(layer.get(0, 0, 0), null);
+  assert.equal(layer.get(1, 0, 0), 0xabcdef);
+  assert.equal(layer.getPublishedCollisionColor(0, 0, 0), 0);
+  assert.equal(layer.getPublishedCollisionColor(1, 0, 0), null);
+  const bounds = { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 };
+  const published = () => layer.getCollisionBoxesInAABB(bounds, true).map(b => b.minX).sort();
+  assert.deepEqual(published(), [0, 0.25]);
+  layer.delete(3, 0, 0);
+  assert.equal(layer.getPublishedCollisionColor(2, 0, 0), 0x010203);
+  drain(layer, worker);
+  assert.deepEqual(published(), [0.125]);
+  assert.equal(layer.getPublishedCollisionColor(1, 0, 0), 0xabcdef);
+  assert.equal(layer.materials.size, 0);
 });
 
 test('micro background queue follows wrapped player distance while direct edits keep priority', () => {

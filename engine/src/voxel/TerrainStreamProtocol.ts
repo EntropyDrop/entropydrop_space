@@ -40,10 +40,10 @@ type ResultIdentity = { requestId: number; cx: number; cz: number };
 export type TerrainWorkerSuccess = ResultIdentity & (
   | { ok: true; type: 'generate'; hasUserEdits: boolean; blocks: Uint8Array;
       terrainColors: Uint32Array; terrainMaterials?: Uint8Array;
-      terrainDetails?: Uint32Array; mesh: ChunkMeshData; dataVersion?: never }
+      terrainDetailBricks?: Uint32Array; terrainDetails?: Uint32Array; mesh: ChunkMeshData; dataVersion?: never }
   | { ok: true; type: 'remesh'; dataVersion: number; mesh: ChunkMeshData;
       hasUserEdits?: never; blocks?: never; terrainColors?: never;
-      terrainMaterials?: never; terrainDetails?: never }
+      terrainMaterials?: never; terrainDetails?: never; terrainDetailBricks?: never }
 );
 export type TerrainWorkerResult = TerrainWorkerSuccess | {
   ok: false; type: TerrainWorkerRequest['type']; requestId: number; error: string;

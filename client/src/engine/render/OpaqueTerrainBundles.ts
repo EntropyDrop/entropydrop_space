@@ -5,8 +5,26 @@ import { REVISION } from 'three/webgpu';
  * Keep the terrain before transparency and report executed, not encoded, work. */
 export function installOpaqueTerrainBundles(renderer: any) {
   const renderBundle = renderer._renderBundle, renderTransparents = renderer._renderTransparents;
+  const renderScene = renderer._renderScene;
   if (REVISION !== '183' || typeof renderBundle !== 'function' || typeof renderTransparents !== 'function'
     || typeof renderer.backend?.addBundle !== 'function') return false;
+  let activeRecord: { nestedCalls: number; nestedTriangles: number } | null = null;
+  if (typeof renderScene === 'function') {
+    renderer._renderScene = function(...args: any[]) {
+      const parent = activeRecord;
+      if (!parent) return renderScene.apply(this, args);
+      // Shadow updates run recursively during the first bundle's updateBefore.
+      // Keep them in this frame's totals without baking them into replay counts.
+      const stats = this.info.render, calls = stats.drawCalls, triangles = stats.triangles;
+      activeRecord = null;
+      try { return renderScene.apply(this, args); }
+      finally {
+        parent.nestedCalls += stats.drawCalls - calls;
+        parent.nestedTriangles += stats.triangles - triangles;
+        activeRecord = parent;
+      }
+    };
+  }
   renderer._renderBundle = function(bundle: any, scene: any, lights: any) {
     if (!bundle.bundleGroup.userData.spaceOpaqueTerrain) return renderBundle.call(this, bundle, scene, lights);
     const group = bundle.bundleGroup, context = this._currentRenderContext;
@@ -36,9 +54,20 @@ export function installOpaqueTerrainBundles(renderer: any) {
     const record = data.version !== group.version || !data.renderContexts?.has(context);
     if (record) bundle.renderList.sort(this._opaqueSort, this._transparentSort);
     const stats = this.info.render, calls = stats.drawCalls, triangles = stats.triangles;
-    renderBundle.call(this, bundle, scene, lights);
-    if (record) data.spaceDraws = { calls: stats.drawCalls - calls, triangles: stats.triangles - triangles };
-    else if (data.spaceDraws) {
+    const nested = record ? { nestedCalls: 0, nestedTriangles: 0 } : null;
+    const previousRecord = activeRecord;
+    if (nested) activeRecord = nested;
+    try {
+      renderBundle.call(this, bundle, scene, lights);
+    } finally {
+      if (nested) activeRecord = previousRecord;
+    }
+    if (nested) {
+      data.spaceDraws = {
+        calls: stats.drawCalls - calls - nested.nestedCalls,
+        triangles: stats.triangles - triangles - nested.nestedTriangles,
+      };
+    } else if (data.spaceDraws) {
       stats.drawCalls += data.spaceDraws.calls; stats.triangles += data.spaceDraws.triangles;
     }
     group.userData.commandCacheStats ??= { recordings: 0, replays: 0 };

@@ -83,6 +83,8 @@ const MAX_MICRO_MESH_CHUNKS_PER_FRAME = 64;
 const INTERACTIVE_MICRO_WORK_BUDGET_MS = 1.25;
 const MAX_CHUNK_EVICTIONS_PER_FRAME = 8;
 const MAX_RECYCLED_PROCEDURAL_CHUNKS = 64;
+const MAX_CACHED_NEAR_CHUNKS = 96;
+const PREFETCH_PRIORITY = 1e6;
 export const DEFAULT_RENDER_DISTANCE = 8;
 export const MAX_RENDER_DISTANCE = 16;
 export const MAX_RENDER_DISTANCE_Z = 6;
@@ -258,6 +260,8 @@ export class World {
   private nearCacheEnabled = true;
   private readonly nearCachedChunks = new Map<string, number>();
   private nearCacheBytes = 0;
+  private estimatedNearChunkBytes = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z * 6;
+  private lastStreamCenterTime = 0;
   private nearCacheLimitBytes = 64 * 1024 * 1024;
   private readonly streamCandidateKeys = new Set<string>();
   private readonly nearStreamStats = { generated: 0, prefetched: 0, cacheHits: 0, evicted: 0, dispatched: 0 };
@@ -607,6 +611,7 @@ export class World {
           if (lastIncluded) activeParents.add(parentKey);
           return lastIncluded;
         },
+        chunk.terrainDetailBricks,
       );
     }
 
@@ -712,7 +717,7 @@ export class World {
         || result.blocks![parent] !== BlockTypes.AIR);
       if (lastIncluded) activeParents.add(parentKey);
       return lastIncluded;
-    });
+    }, result.terrainDetailBricks);
     for (const edit of overlay) {
       this.microVoxels.set(edit.mx, edit.my, edit.mz, edit.color, edit.part, edit.material);
     }
@@ -1812,8 +1817,26 @@ export class World {
         }
       }
 
-      if (this.nearCacheEnabled && !this.fixedTerrainCenter) {
-        for (let dx = -r - 1; dx <= r + 1; dx++) for (let dz = -rz - 1; dz <= rz + 1; dz++) {
+      const now = performance.now();
+      if (this.nearCacheEnabled && !this.fixedTerrainCenter && this.nearCacheLimitBytes > 0) {
+        const [oldX, oldZ] = hadPreviousStreamCenter
+          ? this.lastStreamCenterKey!.split(',').map(Number) : [centerCx, centerCz];
+        const stepX = World._wrappedDelta(oldX, centerCx, TORUS_SIZE_X / CHUNK_SIZE_X);
+        const stepZ = World._wrappedDelta(oldZ, centerCz, TORUS_SIZE_Z / CHUNK_SIZE_Z);
+        const steps = Math.max(Math.abs(stepX), Math.abs(stepZ));
+        // A teleport or a freshly synchronized window has no reliable heading.
+        const moving = steps > 0 && steps <= 2;
+        const lead = moving && now - this.lastStreamCenterTime < 800 * steps ? 2 : 1;
+        const dirX = moving ? Math.sign(stepX) : 0, dirZ = moving ? Math.sign(stepZ) : 0;
+        const padX = moving ? Math.abs(dirX) * lead : 1, padZ = moving ? Math.abs(dirZ) * lead : 1;
+        for (let dx = -r - padX; dx <= r + padX; dx++) for (let dz = -rz - padZ; dz <= rz + padZ; dz++) {
+          // Include the swept window on diagonal travel. Complete the first
+          // entering strip before preparing the next one at flight speed.
+          let strip = 1;
+          if (moving) {
+            while (strip <= lead && (Math.abs(dx - strip * dirX) > r || Math.abs(dz - strip * dirZ) > rz)) strip++;
+            if (strip > lead) continue;
+          }
           const cx = wrapChunkX(centerCx + dx), cz = wrapChunkZ(centerCz + dz);
           const key = World.getChunkKey(cx, cz);
           if (nextActive.has(key)) continue;
@@ -1821,7 +1844,7 @@ export class World {
           if (area && (Math.abs(World._wrappedDelta(area.centerChunkX, cx, TORUS_SIZE_X / CHUNK_SIZE_X)) > area.radiusChunks
             || Math.abs(World._wrappedDelta(area.centerChunkZ, cz, TORUS_SIZE_Z / CHUNK_SIZE_Z)) > area.radiusChunksZ)) continue;
           this.streamCandidateKeys.add(key);
-          if (!this.chunks.has(key)) pending.push({ cx, cz, distanceSq: 1e6 + dx * dx + dz * dz });
+          if (!this.chunks.has(key)) pending.push({ cx, cz, distanceSq: PREFETCH_PRIORITY * strip + dx * dx + dz * dz });
         }
       }
 
@@ -1836,6 +1859,7 @@ export class World {
         this.pendingChunkEvictions.set(key, chunk);
       }
 
+      this.lastStreamCenterTime = now;
       this.activeChunkKeys = nextActive;
       this.pendingStreamChunks = pending.sort((a, b) => a.distanceSq - b.distanceSq);
       this.lastStreamCenterKey = streamCenterKey;
@@ -2045,11 +2069,11 @@ export class World {
     // Publish first, then retire the previous mesh. The far-surface ownership
     // mask remains set throughout an edit, so rendering and collision never
     // observe an empty transition state.
+    const active = this.activeChunkKeys.has(World.getChunkKey(chunk.cx, chunk.cz));
+    nextMesh.visible = active;
     this.nearTerrainBatches.add(nextMesh);
     chunk.mesh = nextMesh;
     chunk.publishedDataVersion = dataVersion;
-    const active = this.activeChunkKeys.has(World.getChunkKey(chunk.cx, chunk.cz));
-    nextMesh.visible = active;
     let geometryBytes = 0;
     nextMesh.traverse(child => {
       const geometry = (child as THREE.Mesh).geometry;
@@ -2058,7 +2082,8 @@ export class World {
       geometryBytes += geometry.index?.array.byteLength ?? 0;
     });
     nextMesh.userData.terrainResidentBytes = chunk.blocks.byteLength + chunk.colors.byteLength
-      + chunk.materials.byteLength + chunk.terrainDetails.byteLength + 2 * geometryBytes;
+      + chunk.materials.byteLength + chunk.terrainDetails.byteLength + (chunk.terrainDetailBricks?.byteLength ?? 0) + 2 * geometryBytes;
+    this.estimatedNearChunkBytes += (nextMesh.userData.terrainResidentBytes - this.estimatedNearChunkBytes) / 8;
     this.distantSurface.setDetailChunkReady(chunk.cx, chunk.cz, active);
     if (previousMesh) this.disposeDetachedChunkMesh(previousMesh);
   }
@@ -2250,7 +2275,7 @@ export class World {
         result.mesh.occupiedMinY,
         result.mesh.occupiedMaxY - 1,
         result.hasUserEdits === true,
-        result.terrainDetails ?? new Uint32Array(0),
+        result.terrainDetails ?? new Uint32Array(0), result.terrainDetailBricks,
       );
       if (!replacingChunk) this.chunks.set(job.key, chunk);
       this.publishChunkMesh(chunk, result.mesh, chunk.dataVersion);
@@ -2289,7 +2314,7 @@ export class World {
       result.mesh.occupiedMinY,
       result.mesh.occupiedMaxY - 1,
       result.hasUserEdits === true,
-      result.terrainDetails ?? new Uint32Array(0),
+      result.terrainDetails ?? new Uint32Array(0), result.terrainDetailBricks,
     );
     this.chunks.set(job.key, chunk);
     const active = this.activeChunkKeys.has(job.key);
@@ -2312,6 +2337,7 @@ export class World {
     chunk.colors = result.terrainColors;
     chunk.materials = result.terrainMaterials;
     chunk.terrainDetails = result.terrainDetails ?? new Uint32Array(0);
+    chunk.terrainDetailBricks = result.terrainDetailBricks;
     if (this.recycledProceduralChunks.length < MAX_RECYCLED_PROCEDURAL_CHUNKS) {
       this.recycledProceduralChunks.push(chunk);
     }
@@ -2417,26 +2443,34 @@ export class World {
       return this.dispatchChunkRemesh(worker, chunk);
     }
 
-    let candidates = this.pendingStreamChunks.length;
-    while (candidates-- > 0 && this.pendingStreamChunks.length > 0) {
-      // Reserve the second core for visible demand and edits. Speculative
-      // generation must not keep both cores busy once the near window is ready.
-      if (worker !== this.terrainWorker && !this.parallelTerrainPrefetch
-        && this.pendingStreamChunks[0].distanceSq >= 1e6) return false;
-      const next = this.pendingStreamChunks.shift();
-      if (!next) break;
+    let index = 0;
+    while (index < this.pendingStreamChunks.length) {
+      const next = this.pendingStreamChunks[index];
       const key = World.getChunkKey(next.cx, next.cz);
-      if (awaitingPublication.has(key)) continue;
-      if (!this.streamCandidateKeys.has(key) || this.chunks.has(key)) continue;
-      if (
-        this.pendingRemoteChunkUpdates.has(key)
-        || this.pendingRemoteChunkApply?.key === key
-        || this.pendingTerrainSnapshots.has(key)
-      ) {
-        this.pendingStreamChunks.push(next);
+      if (awaitingPublication.has(key) || !this.streamCandidateKeys.has(key) || this.chunks.has(key)) {
+        this.pendingStreamChunks.splice(index, 1);
+        continue;
+      }
+      if (this.pendingRemoteChunkUpdates.has(key) || this.pendingRemoteChunkApply?.key === key
+        || this.pendingTerrainSnapshots.has(key)) {
+        // Preserve visible-first ordering while an authoritative update blocks
+        // this job. Cache pressure can pause the speculative tail indefinitely.
+        index++;
         continue;
       }
 
+      if (!this.activeChunkKeys.has(key)) {
+        if (!this.nearCacheEnabled || (worker !== this.terrainWorker && !this.parallelTerrainPrefetch)) return false;
+        let reserved = 1;
+        for (const pendingKey of awaitingPublication) if (!this.activeChunkKeys.has(pendingKey)) reserved++;
+        if (this.nearCachedChunks.size + reserved > MAX_CACHED_NEAR_CHUNKS
+          || this.nearCacheBytes + reserved * this.estimatedNearChunkBytes > this.nearCacheLimitBytes) {
+          this.evictTrailingCacheForPrefetch(reserved);
+          if (this.nearCachedChunks.size + reserved > MAX_CACHED_NEAR_CHUNKS
+            || this.nearCacheBytes + reserved * this.estimatedNearChunkBytes > this.nearCacheLimitBytes) return false;
+        }
+      }
+      this.pendingStreamChunks.splice(index, 1);
       const standardEdits = [...(this.editPersistence?.getStandardEditsForChunk(next.cx, next.cz)
         ?? [])].map(edit => packStandardEdit(
         edit.x,
@@ -2677,6 +2711,35 @@ export class World {
     chunk.mesh = null;
   }
 
+  private evictChunk(key: string, chunk: Chunk) {
+    this.pendingChunkEvictions.delete(key);
+    this.releaseNearCacheKey(key);
+    this.nearStreamStats.evicted++;
+    if (chunk.mesh) this.disposeChunkMesh(chunk);
+    this.unloadProceduralMicroChunk(chunk);
+    this.dirtyChunks.delete(chunk);
+    this.interactiveDirtyChunks.delete(chunk);
+    if (!chunk.hasUserEdits) {
+      this.chunks.delete(key);
+      if (this.recycledProceduralChunks.length < MAX_RECYCLED_PROCEDURAL_CHUNKS) {
+        this.recycledProceduralChunks.push(chunk);
+      }
+    }
+  }
+
+  /** Reclaim cached chunks behind the player so forward flight prefetch is not starved. */
+  private evictTrailingCacheForPrefetch(reserved: number) {
+    for (const cachedKey of [...this.nearCachedChunks.keys()]) {
+      if (this.nearCachedChunks.size + reserved <= MAX_CACHED_NEAR_CHUNKS
+        && this.nearCacheBytes + reserved * this.estimatedNearChunkBytes <= this.nearCacheLimitBytes) break;
+      if (this.streamCandidateKeys.has(cachedKey)) continue;
+      const chunk = this.chunks.get(cachedKey);
+      if (!chunk) { this.releaseNearCacheKey(cachedKey); continue; }
+      if (this.distantSurface.retainsDetailChunk(chunk.cx, chunk.cz)) continue;
+      this.evictChunk(cachedKey, chunk);
+    }
+  }
+
   private processPendingChunkEvictions(frameWorkStartedAt: number, workBudgetMs: number) {
     let processed = 0;
     const [cx, cz] = (this.lastStreamCenterKey || '0,0').split(',').map(Number);
@@ -2685,15 +2748,21 @@ export class World {
       if (performance.now() - frameWorkStartedAt >= workBudgetMs) break;
       if (this.distantSurface.retainsDetailChunk(chunk.cx, chunk.cz)) continue;
       if (this.activeChunkKeys.has(key)) { this.pendingChunkEvictions.delete(key); this.releaseNearCacheKey(key); continue; }
-      const nearby = Math.abs(World._wrappedDelta(cx, chunk.cx, TORUS_SIZE_X / CHUNK_SIZE_X)) <= this.renderDistance + 2
-        && Math.abs(World._wrappedDelta(cz, chunk.cz, TORUS_SIZE_Z / CHUNK_SIZE_Z)) <= this.renderDistanceZ + 2;
+      // Keep a one-chunk margin for reversals, plus the forward flight strip.
+      const inForwardStrip = this.streamCandidateKeys.has(key);
+      const nearby = inForwardStrip
+        || (Math.abs(World._wrappedDelta(cx, chunk.cx, TORUS_SIZE_X / CHUNK_SIZE_X)) <= this.renderDistance + 1
+          && Math.abs(World._wrappedDelta(cz, chunk.cz, TORUS_SIZE_Z / CHUNK_SIZE_Z)) <= this.renderDistanceZ + 1);
       const bytes = Number(chunk.mesh?.userData.terrainResidentBytes ?? Infinity);
       const cacheable = this.nearCacheEnabled && nearby && !this.fixedTerrainCenter && chunk.mesh
         && !chunk.isDirty && !chunk.hasUserEdits && !this.pendingRemoteChunkUpdates.has(key)
         && !this.pendingTerrainSnapshots.has(key) && this.pendingRemoteChunkApply?.key !== key
         && !this.suspendedCrossLayerPublicationChunks.has(key);
-      if (cacheable && ((this.nearCachedChunks.has(key) && this.nearCacheBytes <= this.nearCacheLimitBytes)
-        || (this.nearCachedChunks.size < 96 && this.nearCacheBytes + bytes <= this.nearCacheLimitBytes))) {
+      const byteCap = inForwardStrip || !this.pendingStreamChunks.length
+        ? this.nearCacheLimitBytes
+        : this.nearCacheLimitBytes * 0.75;
+      if (cacheable && ((this.nearCachedChunks.has(key) && this.nearCacheBytes <= byteCap)
+        || (this.nearCachedChunks.size < MAX_CACHED_NEAR_CHUNKS && this.nearCacheBytes + bytes <= byteCap))) {
         chunk.mesh!.visible = false;
         if (!this.nearCachedChunks.has(key)) {
           this.nearCachedChunks.set(key, bytes); this.nearCacheBytes += bytes;
@@ -2701,19 +2770,7 @@ export class World {
         }
         continue;
       }
-      this.pendingChunkEvictions.delete(key);
-      this.releaseNearCacheKey(key);
-      this.nearStreamStats.evicted++;
-      if (chunk.mesh) this.disposeChunkMesh(chunk);
-      this.unloadProceduralMicroChunk(chunk);
-      this.dirtyChunks.delete(chunk);
-      this.interactiveDirtyChunks.delete(chunk);
-      if (!chunk.hasUserEdits) {
-        this.chunks.delete(key);
-        if (this.recycledProceduralChunks.length < MAX_RECYCLED_PROCEDURAL_CHUNKS) {
-          this.recycledProceduralChunks.push(chunk);
-        }
-      }
+      this.evictChunk(key, chunk);
       processed++;
     }
   }

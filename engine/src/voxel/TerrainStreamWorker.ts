@@ -86,6 +86,7 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
         terrainColors: chunk.colors,
         terrainMaterials: chunk.materials,
         terrainDetails,
+        terrainDetailBricks: chunk.terrainDetailBricks,
         mesh,
       };
       workerScope.postMessage(response, [
@@ -93,6 +94,7 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
         chunk.colors.buffer,
         chunk.materials.buffer,
         terrainDetails.buffer,
+        ...(chunk.terrainDetailBricks ? [chunk.terrainDetailBricks.buffer] : []),
         ...transferableMeshBuffers(mesh),
       ]);
       return;

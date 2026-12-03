@@ -227,7 +227,7 @@ test('near AOI never publishes unsynchronized edge chunks, including torus seams
   assert.equal(world.activeChunkKeys.size, 33 * 13);
 });
 
-test('opaque micro draw meshes replay from one command bundle that re-records only on change', () => {
+test('neighboring opaque micro draw meshes share a command bundle that re-records only on change', () => {
   const layer = new MicroVoxelLayer();
   for (const x of [1, 20, 129, 148]) layer.set(x, 1, 1, 0xabcdef);
   layer.updateMesh();
@@ -250,4 +250,84 @@ test('opaque micro draw meshes replay from one command bundle that re-records on
   layer.setRenderCommandCachingEnabled(true);
   layer.delete(129, 1, 1); layer.delete(148, 1, 1); layer.updateMesh();
   assert.equal(drawMeshCount(layer), layer.renderMeshes.size, 'retired batches leave the bundle');
+});
+
+test('stable edits update only their vertex slots and retain pending writes until upload', () => {
+  const layer = new MicroVoxelLayer();
+  for (const x of [1, 20, 36]) layer.set(x, 1, 1, 0xabcdef);
+  layer.updateMesh();
+  const mesh = layer.renderMeshes.get('0,0')!;
+  const color = mesh.geometry.getAttribute('color') as THREE.BufferAttribute;
+  const index = mesh.geometry.index;
+  const firstSlot = color.array.slice(0, 24 * 4);
+  const region = mesh.parent as THREE.Group & { version: number };
+  const version = region.version;
+  for (const rgb of [0xbbccdd, 0x998877]) {
+    layer.set(20, 1, 1, rgb);
+    layer.updateMesh();
+    assert.equal(layer.renderMeshes.get('0,0'), mesh);
+    assert.deepEqual(color.updateRanges, [{ start: 24 * 4, count: 24 * 4 }]);
+    assert.deepEqual(triangles([mesh]), triangles(layer.meshChunks.values()));
+  }
+  assert.ok(region.version > version, 'the renderer will upload dirty attributes');
+  layer.delete(36, 1, 1); layer.set(37, 1, 1, 0xaabbcc);
+  layer.updateMesh();
+  assert.equal(layer.renderMeshes.get('0,0'), mesh);
+  assert.equal(mesh.geometry.index, index);
+  assert.deepEqual(color.array.slice(0, 24 * 4), firstSlot);
+  assert.equal(color.updateRanges.length, 2);
+  assert.deepEqual(triangles([mesh]), triangles(layer.meshChunks.values()));
+  layer.set(20, 1, 1, 0x998877, null, VoxelMaterialIds.EMISSIVE);
+  layer.updateMesh();
+  assert.notEqual(layer.renderMeshes.get('0,0'), mesh, 'material regrouping rebuilds indices');
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+});
+
+test('dense multi-partition glass batches locally with 3D center sorting and safe split disposal', () => {
+  const layer = new MicroVoxelLayer();
+  for (const py of [0, 4]) for (let px = 0; px < 8; px++) for (let pz = 0; pz < 6; pz++) {
+    for (let x = 0; x < 16; x += 4) for (let y = 0; y < 16; y += 4) for (let z = 0; z < 16; z += 4) {
+      layer.set(px * 16 + x, py * 16 + y, pz * 16 + z, 0x3355aa);
+    }
+  }
+  for (let px = 0; px < 4; px++) for (let py = 0; py < 4; py++) {
+    layer.set(px * 16 + 2, py * 16 + 2, 2, 0x88ccff, null, VoxelMaterialIds.TRANSLUCENT);
+  }
+  layer.updateMesh();
+  const glassMeshes = [...layer.renderMeshes.values()].filter(mesh =>
+    mesh.geometry.groups.some(group => group.materialIndex === 2));
+  assert.equal(glassMeshes.length, 1, 'all 16 glass partitions in one 8m region merge into one glass batch');
+  assert.equal(glassMeshes[0].parent, layer.group, 'glass batches stay in the transparent pass');
+  assert.ok(glassMeshes[0].position.y > 0, 'merged glass uses its 3D cluster center for depth sorting');
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+
+  // Toggling batching off and back on must not reuse disposed split geometries.
+  const firstGlass = glassMeshes[0];
+  let disposed = 0;
+  firstGlass.geometry.addEventListener('dispose', () => disposed++);
+  layer.setRenderBatchingEnabled(false);
+  assert.equal(disposed, 1);
+  layer.setRenderBatchingEnabled(true);
+  const rebuiltGlass = [...layer.renderMeshes.values()].filter(mesh =>
+    mesh.geometry.groups.some(group => group.materialIndex === 2));
+  assert.equal(rebuiltGlass.length, 1);
+  assert.notEqual(rebuiltGlass[0].geometry, firstGlass.geometry);
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
+});
+
+test('sparse chunks separate glass so opaque micro geometry stays in the command bundle', () => {
+  const layer = new MicroVoxelLayer();
+  layer.set(1, 1, 1, 0x336699);
+  layer.set(20, 1, 1, 0x336699);
+  layer.set(2, 2, 2, 0x88ccff, null, VoxelMaterialIds.TRANSLUCENT);
+  layer.updateMesh();
+  const opaque = [...layer.renderMeshes.values()].filter(mesh =>
+    mesh.geometry.groups.every(group => group.materialIndex !== 2));
+  const glass = [...layer.renderMeshes.values()].filter(mesh =>
+    mesh.geometry.groups.some(group => group.materialIndex === 2));
+  assert.equal(opaque.length, 1);
+  assert.equal(glass.length, 1);
+  assert.equal(opaque[0].parent?.userData.spaceOpaqueTerrain, true);
+  assert.equal(glass[0].parent, layer.group);
+  assert.deepEqual(triangles(layer.renderMeshes.values()), triangles(layer.meshChunks.values()));
 });

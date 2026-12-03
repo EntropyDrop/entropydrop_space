@@ -1,13 +1,24 @@
 import * as THREE from 'three';
 import { StaticTerrainGroup } from './StaticTerrainGroup.ts';
 
+type Region = { key: string; group: StaticTerrainGroup; members: number };
+type Leaf = {
+  mesh: THREE.Mesh;
+  visible: boolean;
+  castShadow: boolean;
+  geometry: THREE.BufferGeometry;
+  materials: { material: THREE.Material; version: number; visible: boolean }[];
+};
+
 /** Reuse near opaque commands in their original global material/depth order.
  * Geometry, per-chunk culling, collision and ownership remain unchanged.
  * Transparent chunks remain in the ordinary globally sorted render list. */
 export class NearTerrainBatches {
   private enabled = true;
-  private readonly regions = new Map<string, StaticTerrainGroup>();
-  private readonly members = new Map<THREE.Object3D, { region: StaticTerrainGroup; visible: boolean; leaves: { mesh: THREE.Mesh; visible: boolean; castShadow: boolean; geometry: THREE.BufferGeometry; materials: { material: THREE.Material; version: number; visible: boolean }[] }[] }>();
+  private readonly regions = new Map<string, Region>();
+  private readonly members = new Map<THREE.Object3D, { region: Region; visible: boolean; leaves: Leaf[] }>();
+  private retiredRecordings = 0;
+  private retiredReplays = 0;
   private readonly root: THREE.Group;
   private readonly label: string;
   /** The region is kept right after this sibling (or first when absent). */
@@ -18,21 +29,26 @@ export class NearTerrainBatches {
   }
 
   add(mesh: THREE.Object3D) {
+    if (this.members.has(mesh)) return;
+    // Keep one opaque bundle per layer so WebGPU executes a single sorted
+    // command stream without resetting pipeline state across spatial regions.
     const key = 'opaque';
     let region = this.regions.get(key);
     if (!region) {
-      region = new StaticTerrainGroup();
-      region.name = `${this.label}:${key}`;
-      region.userData.spaceOpaqueTerrain = true;
-      this.regions.set(key, region);
-      this.root.add(region);
+      const group = new StaticTerrainGroup();
+      group.name = `${this.label}:${key}`;
+      group.userData.spaceOpaqueTerrain = true;
+      this.root.add(group);
       // Ordinary near meshes precede far terrain bundles. Preserve that depth
       // tie order when near draws become bundles as well.
-      this.root.children.splice(this.root.children.indexOf(region), 1);
+      this.root.children.splice(this.root.children.indexOf(group), 1);
       const anchor = this.after ? this.root.children.indexOf(this.after) : -1;
-      this.root.children.splice(anchor + 1, 0, region);
+      this.root.children.splice(anchor + 1, 0, group);
+      region = { key, group, members: 0 };
+      this.regions.set(key, region);
     }
-    const leaves: { mesh: THREE.Mesh; visible: boolean; castShadow: boolean; geometry: THREE.BufferGeometry; materials: { material: THREE.Material; version: number; visible: boolean }[] }[] = [];
+    region.members++;
+    const leaves: Leaf[] = [];
     mesh.traverse(child => {
       const leaf = child as THREE.Mesh;
       if (!leaf.isMesh) return;
@@ -41,19 +57,26 @@ export class NearTerrainBatches {
         materials: materials.map(material => ({ material, version: material.version, visible: material.visible })) });
     });
     this.members.set(mesh, { region, visible: mesh.visible, leaves });
-    (this.enabled && this.isOpaque(mesh) ? region : this.root).add(mesh);
-    region.needsUpdate = true;
+    if (this.enabled && leaves.every(leaf => this.isOpaque(leaf.mesh))) {
+      region.group.add(mesh);
+      if (mesh.visible) { region.group.visible = true; region.group.needsUpdate = true; }
+    } else this.root.add(mesh);
   }
 
   remove(mesh: THREE.Object3D) {
     const member = this.members.get(mesh);
+    const parent = mesh.parent;
     mesh.removeFromParent();
     if (!member) return;
     this.members.delete(mesh);
-    member.region.needsUpdate = true;
-    if (![...this.members.values()].some(value => value.region === member.region)) {
-      member.region.removeFromParent();
-      for (const [key, region] of this.regions) if (region === member.region) this.regions.delete(key);
+    const region = member.region;
+    if (parent === region.group && (mesh.visible || member.visible)) region.group.needsUpdate = true;
+    if (--region.members === 0) {
+      const stats = region.group.userData.commandCacheStats;
+      this.retiredRecordings += stats?.recordings ?? 0;
+      this.retiredReplays += stats?.replays ?? 0;
+      region.group.removeFromParent();
+      this.regions.delete(region.key);
     }
   }
 
@@ -61,33 +84,31 @@ export class NearTerrainBatches {
     if (enabled === this.enabled) return;
     this.enabled = enabled;
     for (const [mesh, member] of this.members) {
-      (enabled && this.isOpaque(mesh) ? member.region : this.root).add(mesh);
-      member.region.needsUpdate = true;
+      member.region.group.visible = enabled;
+      (enabled && member.leaves.every(leaf => this.isOpaque(leaf.mesh)) ? member.region.group : this.root).add(mesh);
+      member.region.group.needsUpdate = true;
     }
   }
 
-  private isOpaque(mesh: THREE.Object3D) {
-    let opaque = true;
-    mesh.traverse(child => {
-      const leaf = child as THREE.Mesh;
-      if (!leaf.isMesh) return;
-      if (Array.isArray(leaf.material)) {
-        for (const group of leaf.geometry.groups) if (group.count && leaf.material[group.materialIndex ?? 0]?.transparent) opaque = false;
-      } else if (leaf.material.transparent) opaque = false;
-    });
-    return opaque;
+  private isOpaque(leaf: THREE.Mesh) {
+    if (!Array.isArray(leaf.material)) return !leaf.material.transparent;
+    for (const group of leaf.geometry.groups) {
+      if (group.count && leaf.material[group.materialIndex ?? 0]?.transparent) return false;
+    }
+    return true;
   }
 
   /** Call after bent culling for each camera, before Three builds its lists. */
   sync() {
     if (!this.enabled) return;
+    for (const { group } of this.regions.values()) group.visible = false;
     for (const [mesh, member] of this.members) {
-      const parent = this.isOpaque(mesh) ? member.region : this.root;
-      if (mesh.parent !== parent) { parent.add(mesh); member.region.needsUpdate = true; }
+      let opaque = true;
       let changed = mesh.visible !== member.visible;
       member.visible = mesh.visible;
       for (const state of member.leaves) {
         const leaf = state.mesh;
+        opaque &&= this.isOpaque(leaf);
         changed ||= leaf.visible !== state.visible || leaf.castShadow !== state.castShadow || leaf.geometry !== state.geometry;
         state.visible = leaf.visible; state.castShadow = leaf.castShadow; state.geometry = leaf.geometry;
         const count = Array.isArray(leaf.material) ? leaf.material.length : 1;
@@ -101,15 +122,27 @@ export class NearTerrainBatches {
           }
         }
       }
-      if (changed) member.region.needsUpdate = true;
+      const parent = opaque ? member.region.group : this.root;
+      if (mesh.parent !== parent) {
+        parent.add(mesh);
+        member.region.group.needsUpdate = true;
+      }
+      if (opaque && mesh.visible) member.region.group.visible = true;
+      if (changed && parent === member.region.group) member.region.group.needsUpdate = true;
     }
   }
 
+  // Three r183 uploads changed vertex attributes when recording a bundle.
+  geometryUpdated(mesh: THREE.Mesh) {
+    const region = this.members.get(mesh)?.region;
+    if (region && mesh.parent === region.group) region.group.needsUpdate = true;
+  }
+
   getStats() {
-    let recordings = 0, replays = 0;
-    for (const region of this.regions.values()) {
-      recordings += region.userData.commandCacheStats?.recordings ?? 0;
-      replays += region.userData.commandCacheStats?.replays ?? 0;
+    let recordings = this.retiredRecordings, replays = this.retiredReplays;
+    for (const { group } of this.regions.values()) {
+      recordings += group.userData.commandCacheStats?.recordings ?? 0;
+      replays += group.userData.commandCacheStats?.replays ?? 0;
     }
     return { enabled: this.enabled, regions: this.regions.size, recordings, replays };
   }

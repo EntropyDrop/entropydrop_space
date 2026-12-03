@@ -142,3 +142,86 @@ test('second worker stays available for near demand while the first preloads', t
   assert.equal(workers[1].requests[0].cx, 3);
   assert.equal(world.pendingStreamChunks.length, 1);
 });
+
+test('movement prefetch follows a torus crossing, reverses, and keeps near demand first', () => {
+  const world = new World(new THREE.Scene()) as any;
+  world.setRenderDistance(3, 3);
+  world.updateChunksAround(-16, 0, false);
+  world.updateChunksAround(0, 0, false);
+  const queued = () => world.pendingStreamChunks.map((c: any) => `${c.cx},${c.cz}`) as string[];
+  let keys = queued();
+  assert.ok(keys.includes('4,0') && keys.includes('4,127'));
+  assert.ok(!keys.includes('1020,0') && !keys.includes('0,4'));
+  assert.ok(keys.indexOf('4,0') > keys.indexOf('3,3'));
+  world.updateChunksAround(-16, 0, false);
+  keys = queued();
+  assert.ok(keys.includes('1019,0'));
+  assert.ok(!keys.includes('3,0'));
+  world.updateChunksAround(102 * 16, 0, false);
+  keys = queued();
+  assert.ok(keys.includes('98,0') && keys.includes('106,0'), 'teleports resume undirected prefetch');
+});
+
+test('speculative dispatch reserves cache bytes, visible demand bypasses this limit', t => {
+  const { world, workers } = pool(t);
+  world.terrainWorkerJob = null; world.extraTerrainWorkers[0].job = null;
+  world.nearCacheLimitBytes = world.estimatedNearChunkBytes;
+  world.nearCacheBytes = 1;
+  world.pendingStreamChunks = [{ cx: 4, cz: 0, distanceSq: 1e6 + 16 }];
+  assert.equal(world.dispatchTerrainWorkerJob(), false);
+  assert.equal(world.pendingStreamChunks.length, 1);
+  world.pendingStreamChunks.unshift({ cx: 3, cz: 0, distanceSq: 9 });
+  world.pendingRemoteChunkUpdates.set('3,0', { revision: 1 });
+  assert.equal(world.dispatchTerrainWorkerJob(), false);
+  assert.equal(world.pendingStreamChunks[0].cx, 3, 'a temporarily blocked near job keeps its priority');
+  world.pendingRemoteChunkUpdates.delete('3,0');
+  assert.equal(world.dispatchTerrainWorkerJob(), true);
+  assert.equal(world.getTerrainWorkerJob(workers[0]).key, '3,0');
+  world.nearCacheBytes = 0;
+  world.parallelTerrainPrefetch = true;
+  world.dispatchTerrainWorkerJob();
+  assert.equal(world.getTerrainWorkerJob(workers[1]).key, '4,0');
+});
+
+test('single opaque bundle ignores transparent visibility churn, hides when empty, and keeps retired stats', () => {
+  const root = new THREE.Group(), caches = new NearTerrainBatches(root);
+  const a = new THREE.Mesh(), b = new THREE.Mesh(), glass = new THREE.Mesh(undefined, new THREE.MeshBasicMaterial({ transparent: true }));
+  b.position.x = 128;
+  for (const mesh of [a, b, glass]) caches.add(mesh);
+  const bundle = a.parent as any;
+  assert.equal(b.parent, bundle, 'distant opaque meshes share one command bundle');
+  assert.equal(glass.parent, root);
+  caches.sync();
+  const version = bundle.version;
+  glass.visible = false;
+  caches.sync();
+  assert.equal(bundle.version, version, 'transparent visibility changes do not invalidate the opaque bundle');
+  assert.equal(bundle.visible, true);
+  a.visible = false; b.visible = false;
+  caches.sync();
+  assert.equal(bundle.visible, false);
+  bundle.userData.commandCacheStats = { recordings: 1, replays: 3 };
+  caches.remove(a); caches.remove(b); caches.remove(glass);
+  assert.equal(bundle.parent, null);
+  assert.deepEqual(caches.getStats(), { enabled: true, regions: 0, recordings: 1, replays: 3 });
+});
+
+test('trailing cached chunks behind the player are evicted to make room for forward prefetch', t => {
+  const { world, workers } = pool(t);
+  world.terrainWorkerJob = null; world.extraTerrainWorkers[0].job = null;
+  for (const worker of workers) worker.requests.length = 0;
+  const trailing = new Chunk(1020, 0, world);
+  trailing.mesh = new THREE.Group();
+  trailing.mesh.userData.terrainResidentBytes = world.estimatedNearChunkBytes;
+  world.chunks.set('1020,0', trailing);
+  world.nearCachedChunks.set('1020,0', world.estimatedNearChunkBytes);
+  world.nearCacheBytes = world.estimatedNearChunkBytes;
+  world.nearCacheLimitBytes = world.estimatedNearChunkBytes;
+  world.activeChunkKeys = new Set(['0,0', '3,0']);
+  world.streamCandidateKeys = new Set(['0,0', '3,0', '4,0']);
+  world.pendingStreamChunks = [{ cx: 4, cz: 0, distanceSq: 1e6 + 16 }];
+  assert.equal(world.dispatchTerrainWorkerJob(), true);
+  assert.equal(world.getTerrainWorkerJob(workers[0]).key, '4,0');
+  assert.equal(world.chunks.has('1020,0'), false);
+  assert.equal(world.nearCachedChunks.size, 0);
+});

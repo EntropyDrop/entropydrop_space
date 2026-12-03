@@ -75,20 +75,27 @@ export class SkyweaveGenerator {
     }
 
     const details: number[] = [];
+    const bricks: number[] = [];
     for (const [key, brick] of mBricks) {
       if (cells[key]) continue;
       const x = key % width - x0, z = Math.floor(key / width) % depth - z0;
       if (x < 0 || x >= CHUNK_SIZE_X || z < 0 || z >= CHUNK_SIZE_Z) continue;
       const y = Math.floor(key / layer);
+      const start = details.length;
+      let materials = 0;
       for (let slot = 0; slot < brick.length; slot++) {
         const value = brick[slot];
         if (!value) continue;
+        const material = skyweaveMaterialId((value & 255) - 1);
+        if (material) materials++;
         details.push(
           x * MICRO_DIVISIONS + (slot & 7), y * MICRO_DIVISIONS + (slot >> 6),
-          z * MICRO_DIVISIONS + ((slot >> 3) & 7), (value >>> 8) | (skyweaveMaterialId((value & 255) - 1) << 24),
+          z * MICRO_DIVISIONS + ((slot >> 3) & 7), (value >>> 8) | (material << 24),
         );
       }
+      if (details.length > start) bricks.push(Chunk.getIndex(x, y, z), details.length, materials);
     }
+    chunk.terrainDetailBricks = new Uint32Array(bricks);
     chunk.setGeneratedOccupiedYRange(minY, maxY);
     chunk.hasGenerated = true;
     chunk.terrainDetails = new Uint32Array(details);

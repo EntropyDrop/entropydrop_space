@@ -701,11 +701,12 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
   if (!microMeshes) return;
   for (const [chunkKey, mesh] of microMeshes) {
     const standardChunkKey = mesh.userData?.standardChunkKey ?? chunkKey;
-    const [standardCx, standardCz] = String(standardChunkKey).split(',').map(Number);
-    if (world.activeChunkKeys && !world.activeChunkKeys.has(standardChunkKey)
-      && !world.distantSurface?.retainsDetailChunk(standardCx, standardCz)) {
-      mesh.visible = false;
-      continue;
+    if (world.activeChunkKeys && !world.activeChunkKeys.has(standardChunkKey)) {
+      const [cx, cz] = String(standardChunkKey).split(',').map(Number);
+      if (!world.distantSurface?.retainsDetailChunk(cx, cz)) {
+        mesh.visible = false;
+        continue;
+      }
     }
     world.distantSurface?.handoff.hook(mesh);
     let bs = mesh.userData?.bentSphere;

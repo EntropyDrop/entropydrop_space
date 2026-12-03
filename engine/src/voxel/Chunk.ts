@@ -24,6 +24,8 @@ export class Chunk {
   materials: Uint8Array;
   /** Deterministic 0.125 m cells: local mx,my,mz, RGB | material << 24. */
   terrainDetails: Uint32Array;
+  /** Optional sorted 8x8x8 brick runs: local parent index, end offset in terrainDetails, material cell count. */
+  terrainDetailBricks?: Uint32Array;
   mesh: Group | null;
   isDirty: boolean;
   hasGenerated: boolean;
@@ -74,6 +76,7 @@ export class Chunk {
     this.dataVersion++;
     this.publishedDataVersion = -1;
     this.hasUserEdits = false;
+    this.terrainDetailBricks = undefined;
     this.terrainDetails = new Uint32Array(0);
     this.minOccupiedY = CHUNK_SIZE_Y;
     this.maxOccupiedY = -1;
@@ -153,6 +156,7 @@ export class Chunk {
     this.occupiedYBoundsDirty = false;
     this.hasGenerated = false;
     this.isDirty = true;
+    this.terrainDetailBricks = undefined;
     this.terrainDetails = new Uint32Array(0);
   }
 
@@ -172,6 +176,7 @@ export class Chunk {
     maxOccupiedY: number,
     hasUserEdits = false,
     terrainDetails: Uint32Array = new Uint32Array(0),
+    terrainDetailBricks?: Uint32Array,
   ) {
     this.blocks = blocks;
     this.colors = colors;
@@ -182,6 +187,7 @@ export class Chunk {
     this.hasGenerated = true;
     this.hasUserEdits = hasUserEdits;
     this.terrainDetails = terrainDetails;
+    this.terrainDetailBricks = terrainDetailBricks;
     this.isDirty = false;
     this.dataVersion++;
   }
