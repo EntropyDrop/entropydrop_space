@@ -27,6 +27,18 @@ export interface AetherIsland {
   biome: number; role: 'citadel' | 'woodland' | 'village' | 'ruins' | 'sanctuary';
   style: number; rotation: number; landform: 'spire' | 'mesa' | 'ridge' | 'cleft';
 }
+type AetherPlanner = (config: AetherConfig, margin: number) => AetherIsland[];
+type AetherPlanning = { islands?: AetherPlanner; shore?: typeof aetherBridgeShore };
+
+export function aetherPlanBounds(config: AetherConfig, margin: number, major: boolean) {
+  const pitch = (major ? 168 : 52) * clamp(config.aetherScale, 0.75, 1.35);
+  return {
+    x0: Math.floor((config.offsetX - config.sizeX / 2 - margin) / pitch) - 1,
+    x1: Math.ceil((config.offsetX + config.sizeX / 2 + margin) / pitch) + 1,
+    z0: Math.floor((config.offsetZ - config.sizeZ / 2 - margin) / pitch) - 1,
+    z1: Math.ceil((config.offsetZ + config.sizeZ / 2 + margin) / pitch) + 1,
+  };
+}
 const M = 0.125;
 const C = {
   stone: 0x73777c, strata: 0x555c68, deep: 0x3b4350, soil: 0x61523b,
@@ -114,11 +126,7 @@ export function planAetherWorld(config: AetherConfig, margin = 160): AetherIslan
   };
   const islands: AetherIsland[] = [];
   for (const major of [true, false]) {
-    const pitch = major ? majorPitch : minorPitch;
-    const x0 = Math.floor((config.offsetX - config.sizeX / 2 - margin) / pitch) - 1;
-    const x1 = Math.ceil((config.offsetX + config.sizeX / 2 + margin) / pitch) + 1;
-    const z0 = Math.floor((config.offsetZ - config.sizeZ / 2 - margin) / pitch) - 1;
-    const z1 = Math.ceil((config.offsetZ + config.sizeZ / 2 + margin) / pitch) + 1;
+    const { x0, x1, z0, z1 } = aetherPlanBounds(config, margin, major);
     for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
       if ((major ? majorPresent : minorPresent)(x, z)) islands.push(make(x, z, major));
     }
@@ -152,14 +160,26 @@ export function sampleAetherIsland(island: AetherIsland, x: number, z: number, s
   return { surface, bottom, radial };
 }
 
-export function generateAetherRegion(config: AetherConfig, includeDetails = true) {
+export function aetherBridgeShore(a: AetherIsland, b: AetherIsland, seed: number) {
+  const length = Math.hypot(b.x - a.x, b.z - a.z), dx = (b.x - a.x) / length, dz = (b.z - a.z) / length;
+  let result = { x: a.x, z: a.z, y: a.altitude };
+  for (let t = 0; t < a.radius * 1.3; t++) {
+    const x = Math.round(a.x + dx * t), z = Math.round(a.z + dz * t);
+    if (!sampleAetherIsland(a, x + dx * 3, z + dz * 3, seed)) break;
+    result = { x, z, y: sampleAetherIsland(a, x, z, seed)?.surface ?? a.altitude };
+  }
+  return result;
+}
+
+export function generateAetherRegion(config: AetherConfig, includeDetails = true, planning?: AetherPlanning) {
   const width = Math.max(1, Math.floor(config.sizeX)), depth = Math.max(1, Math.floor(config.sizeZ));
   const ceiling = Math.max(1, Math.floor(Math.min(config.sizeY, config.yCutoff)));
   const ox = Math.floor(config.offsetX - width / 2), oz = Math.floor(config.offsetZ - depth / 2), seed = Math.floor(config.seed);
   const layer = width * depth, cells = new Uint16Array(layer * ceiling);
   const palette = [{ color: 0, emission: 0 }], ids = new Map<string, number>();
   const micros = new Map<number, number>();
-  const islands = planAetherWorld(config, 170).filter(i => acceptsTerrainFeature(config, i.x, i.z, i.radius * 1.4 + 12));
+  const islands = (planning?.islands ?? planAetherWorld)(config, 170)
+    .filter(i => acceptsTerrainFeature(config, i.x, i.z, i.radius * 1.4 + 12));
   const bridges: { from: string; to: string; start: { x: number; y: number; z: number }; end: { x: number; y: number; z: number } }[] = [];
   const waterfalls: { island: string; x: number; z: number; top: number; bottom: number }[] = [];
   const castles: { island: string; style: number; towers: number; rotation: number }[] = [];
@@ -486,16 +506,7 @@ export function generateAetherRegion(config: AetherConfig, includeDetails = true
     }
   }
 
-  const shore = (a: AetherIsland, b: AetherIsland) => {
-    const length = Math.hypot(b.x - a.x, b.z - a.z), dx = (b.x - a.x) / length, dz = (b.z - a.z) / length;
-    let result = { x: a.x, z: a.z, y: a.altitude };
-    for (let t = 0; t < a.radius * 1.3; t++) {
-      const x = Math.round(a.x + dx * t), z = Math.round(a.z + dz * t), s = sampleAetherIsland(a, x + dx * 3, z + dz * 3, seed);
-      if (!s) break;
-      result = { x, z, y: sampleAetherIsland(a, x, z, seed)?.surface ?? a.altitude };
-    }
-    return result;
-  };
+  const shore = planning?.shore ?? aetherBridgeShore;
   // At most two locally selected links per island; no global spanning-tree state
   // that would change already loaded chunks when more of the world is explored.
   const edgeIds = new Set<string>();
@@ -507,7 +518,7 @@ export function generateAetherRegion(config: AetherConfig, includeDetails = true
       edgeIds.add(key);
       const first = a.id < b.id ? a : b, second = first === a ? b : a;
       if (hash(first.x, second.z, 850, seed) > config.aetherBridges) continue;
-      const start = shore(first, second), end = shore(second, first);
+      const start = shore(first, second, seed), end = shore(second, first, seed);
       if (!near(Math.min(start.x, end.x) - 2, Math.min(start.z, end.z) - 2, Math.abs(end.x - start.x) + 4, Math.abs(end.z - start.z) + 4)) continue;
       const length = Math.hypot(end.x - start.x, end.z - start.z);
       if (length < 4 || length > 65 || !acceptsTerrainFeature(config, (start.x + end.x) / 2, (start.z + end.z) / 2, length / 2 + 5)) continue;
@@ -581,7 +592,7 @@ export function aetherSpawnAnchor(seed: number) {
   return anchor;
 }
 
-export function generateAetherArchipelagoChunk(chunk: Chunk, seed: number, includeDetails = true) {
+export function generateAetherArchipelagoChunk(chunk: Chunk, seed: number, includeDetails = true, planning?: AetherPlanning) {
   const anchor = aetherSpawnAnchor(seed);
   const origin = chunk.getWorldOrigin();
   const centered = (value: number, spawn: number, period: number) =>
@@ -590,7 +601,7 @@ export function generateAetherArchipelagoChunk(chunk: Chunk, seed: number, inclu
     sizeX: CHUNK_SIZE_X, sizeZ: CHUNK_SIZE_Z, sizeY: CHUNK_SIZE_Y, yCutoff: CHUNK_SIZE_Y,
     offsetX: centered(origin.x, TORUS_SPAWN_X, TORUS_SIZE_X) + anchor.x + CHUNK_SIZE_X / 2,
     offsetZ: centered(origin.z, TORUS_SPAWN_Z, TORUS_SIZE_Z) + anchor.z + CHUNK_SIZE_Z / 2,
-  }, includeDetails);
+  }, includeDetails, planning);
   let minY = CHUNK_SIZE_Y, maxY = -1;
   for (let index = 0; index < region.cells.length; index++) {
     const id = region.cells[index];

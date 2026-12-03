@@ -5,6 +5,7 @@ import { readResponseBytes } from '../bootstrap/NetworkSafety.ts';
 import { networkTraffic } from '../bootstrap/NetworkTraffic.ts';
 import { installFrameDiagnostics } from './FrameDiagnostics.ts';
 import { MATCHED_SEED, TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/MatchedTerrainSpec.ts';
+import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/SkyweaveGenerator.ts';
 import type { PhysicsTrialGame } from './PhysicsVehicleTrial.ts';
 
 interface OfflineGame extends PhysicsTrialGame {
@@ -45,12 +46,13 @@ export function offlineSession(world = 'copper-metropolis'): ReadySpaceSession {
     'astral-foundry': { name: 'Astral Foundry', version: 6 },
     'brutalist-dusk': { name: 'Brutalist Dusk', version: 7 },
     'mixed': { name: 'Mixed', version: 8 },
+    'skyweave': { name: 'Skyweave', version: TERRAIN_GENERATOR_SKYWEAVE },
   };
   const lab = labWorlds[world];
   if (lab) {
     session.world = { ...session.world, id: `dev-offline-${world}`, slug: world, name: `Offline ${lab.name} (development only)`,
       seed: 42, terrain_generator_version: lab.version };
-    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: 22000, start_z_cm: 102450 });
+    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: world === 'skyweave' ? 4800 : 22000, start_z_cm: 102450 });
   }
   if (world === 'matched-blocks') {
     session.world = { ...session.world, id: 'dev-matched-blocks', slug: world, name: 'Matched unit blocks (development only)',
@@ -117,7 +119,11 @@ export async function startOfflineSpace(create: (session: ReadySpaceSession, sto
   game.sceneRenderer.setResolutionScale(1);
   game.sceneRenderer.setShadowsEnabled(false);
   game.playerPhysics.isFlying = true;
-  game.controller.pitch = -0.85;
+  const captureYaw = parameters.get('dev_yaw');
+  if (captureYaw !== null && Number.isFinite(Number(captureYaw))) game.controller.yaw = Number(captureYaw);
+  const capturePitch = parameters.get('dev_pitch');
+  game.controller.pitch = capturePitch !== null && Number.isFinite(Number(capturePitch))
+    ? Math.max(-1.5, Math.min(1.5, Number(capturePitch))) : -0.85;
   const gate = document.getElementById('space-entry-gate');
   const status = document.getElementById('space-entry-status');
   try {

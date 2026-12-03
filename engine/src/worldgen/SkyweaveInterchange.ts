@@ -455,8 +455,21 @@ interface ProfileOpts {
   waterMin: number;
 }
 
+/** C1-smooth symmetric parabolic vertical curve (zero slope at t=0 and t=1,
+ * constant grade 1/(1-b) across the middle). */
+function verticalCurve(t: number, b = 0.25): number {
+  t = clamp(t);
+  if (t <= b) return 0.5 * t * t / (b * (1 - b));
+  if (t >= 1 - b) {
+    const u = 1 - t;
+    return 1 - 0.5 * u * u / (b * (1 - b));
+  }
+  return (t - 0.5 * b) / (1 - b);
+}
+
 /** Grade-limited vertical profile: smoothed terrain + lift, pinned to fixed end levels,
- * raised (never lowered) to satisfy clearance pins and water crossings. */
+ * raised (never lowered) to satisfy clearance pins and water crossings, with C1 vertical
+ * curves and boundary-respecting smoothing so no kinks form at fixed junctions. */
 function solveProfile(pts: WeaveRoadPoint[], terr: Float32Array, o: ProfileOpts): Float32Array {
   const n = pts.length;
   const d = new Float32Array(n);
@@ -465,46 +478,101 @@ function solveProfile(pts: WeaveRoadPoint[], terr: Float32Array, o: ProfileOpts)
   const pre = new Float64Array(n + 1);
   for (let k = 0; k < n; k++) pre[k + 1] = pre[k] + terr[k];
   const wn = Math.max(1, Math.round(o.window / ds));
+  const span = Math.max(1, o.fixed1 - o.fixed0);
+  const taperLoss = Math.min(span * 0.25, 4.5);
+  const effGrade = Math.max(o.grade, Math.abs(o.level1 - o.level0) / Math.max(1, span - taperLoss) * 1.05);
   const mins = new Float32Array(n).fill(-1e9);
   for (let k = 0; k < n; k++) if (terr[k] < WATER + 1) mins[k] = o.waterMin;
   for (const pin of o.pins ?? []) {
-    // Clearance pins taper off at just under the grade limit, so they never leave a kink.
+    // Clearance pins taper off gently under the grade limit so they never leave a sharp crest.
     for (let k = 0; k < n; k++) {
-      const m = pin.min - Math.max(0, Math.abs(pts[k].s - pin.s) - pin.r) * o.grade * 0.85;
+      const m = pin.min - Math.max(0, Math.abs(pts[k].s - pin.s) - pin.r) * effGrade * 0.82;
       if (m > mins[k]) mins[k] = m;
     }
   }
-  const span = Math.max(1, o.fixed1 - o.fixed0);
-  const free = (k: number) => pts[k].s > o.fixed0 && pts[k].s < o.fixed1;
-  // Never higher than what the fixed ends can reach at the grade limit (pins still win).
-  const hiEnv = (s: number) => Math.min(o.level0 + o.grade * (s - o.fixed0), o.level1 + o.grade * (o.fixed1 - s));
+  let kFixed0 = 0;
+  let kFixed1 = n - 1;
+  for (let k = 0; k < n; k++) {
+    if (pts[k].s <= o.fixed0) kFixed0 = k;
+    else break;
+  }
+  for (let k = n - 1; k >= 0; k--) {
+    if (pts[k].s >= o.fixed1) kFixed1 = k;
+    else break;
+  }
+  const hiEnv = (s: number) => Math.min(o.level0 + effGrade * (s - o.fixed0), o.level1 + effGrade * (o.fixed1 - s));
+  const blendLen = Math.min(72, span * 0.45);
   for (let k = 0; k < n; k++) {
     const s = pts[k].s;
-    if (s <= o.fixed0) { d[k] = o.level0; continue; }
-    if (s >= o.fixed1) { d[k] = o.level1; continue; }
+    if (k <= kFixed0) { d[k] = o.level0; continue; }
+    if (k >= kFixed1) { d[k] = o.level1; continue; }
     const lo = Math.max(0, k - wn), hi = Math.min(n - 1, k + wn);
     let target = (pre[hi + 1] - pre[lo]) / (hi - lo + 1) + o.lift;
-    const lin = lerp(o.level0, o.level1, (s - o.fixed0) / span);
+    const u = (s - o.fixed0) / span;
+    const lin = lerp(o.level0, o.level1, verticalCurve(u, 0.28));
     if (o.band !== undefined) target = clamp(target, lin - o.band, lin + o.band);
-    const w = smooth(Math.min(s - o.fixed0, o.fixed1 - s) / 60);
-    d[k] = lerp(lin, target, w);
+    const w = smooth(Math.min(s - o.fixed0, o.fixed1 - s) / Math.max(1, blendLen));
+    d[k] = lerp(lin, target, w * w);
     if (o.cap) d[k] = Math.min(d[k], o.cap(s));
     d[k] = Math.max(Math.min(d[k], hiEnv(s)), mins[k]);
   }
-  const g = o.grade * ds;
-  for (let pass = 0; pass < 2; pass++) {
-    for (let k = 1; k < n; k++) if (free(k)) d[k] = Math.max(d[k], d[k - 1] - g);
-    for (let k = n - 2; k >= 0; k--) if (free(k)) d[k] = Math.max(d[k], d[k + 1] - g);
-    // Light smoothing keeps 1 m voxel steps evenly spaced along the grade.
-    const sm = Float32Array.from(d);
-    const r = Math.max(1, Math.round(6 / ds));
-    for (let k = 0; k < n; k++) {
-      if (!free(k)) continue;
-      let sum = 0, cnt = 0;
-      for (let q = Math.max(0, k - r); q <= Math.min(n - 1, k + r); q++) { sum += d[q]; cnt++; }
-      sm[k] = Math.min(sum / cnt, hiEnv(pts[k].s));
-      if (o.cap) sm[k] = Math.min(sm[k], o.cap(pts[k].s));
-      sm[k] = Math.max(sm[k], mins[k]);
+  if (kFixed1 <= kFixed0 + 1) return d;
+
+  const g = effGrade * ds;
+  const useTaper = span > 20 && Math.abs(o.level1 - o.level0) <= effGrade * (span - taperLoss);
+  const localG = (k: number) => {
+    if (!useTaper) return g;
+    const edge = Math.min(k - kFixed0, kFixed1 - k);
+    return g * clamp(0.22 + 0.14 * edge, 0.22, 1);
+  };
+  const rMax = Math.max(2, Math.round((o.window >= 30 ? 15 : 10) / ds));
+  const sm = new Float32Array(n);
+  for (let pass = 0; pass < 4; pass++) {
+    // Enforce bidirectional climb and descent grade limits while honoring clearance pins.
+    for (let k = kFixed0 + 1; k < kFixed1; k++) {
+      const gk = localG(k);
+      d[k] = Math.max(clamp(d[k], d[k - 1] - gk, d[k - 1] + gk), mins[k]);
+    }
+    for (let k = kFixed1 - 1; k > kFixed0; k--) {
+      const gk = localG(k);
+      d[k] = Math.max(clamp(d[k], d[k + 1] - gk, d[k + 1] + gk), mins[k]);
+    }
+    // Symmetric triangular kernel tapered to zero at the fixed junction boundaries so
+    // smoothing never pulls the first free sample away from the locked junction level.
+    sm.set(d);
+    for (let k = kFixed0 + 1; k < kFixed1; k++) {
+      const rk = Math.min(rMax, k - kFixed0, kFixed1 - k);
+      let sum = 0, wsum = 0;
+      for (let q = k - rk; q <= k + rk; q++) {
+        const wt = rk + 1 - Math.abs(q - k);
+        sum += d[q] * wt;
+        wsum += wt;
+      }
+      let v = Math.min(sum / wsum, hiEnv(pts[k].s));
+      if (o.cap) v = Math.min(v, o.cap(pts[k].s));
+      sm[k] = Math.max(v, mins[k]);
+    }
+    d.set(sm);
+  }
+  // Final grade enforcement pass guarantees no step exceeds effGrade, including at junctions.
+  for (let k = kFixed0 + 1; k < kFixed1; k++) {
+    d[k] = Math.max(clamp(d[k], d[k - 1] - g, d[k - 1] + g), mins[k]);
+  }
+  for (let k = kFixed1 - 1; k > kFixed0; k--) {
+    d[k] = Math.max(clamp(d[k], d[k + 1] - g, d[k + 1] + g), mins[k]);
+  }
+  // One final micro-blend at the immediate junction edges to soften any remaining corner.
+  if (kFixed1 - kFixed0 > 6) {
+    sm.set(d);
+    for (let k = kFixed0 + 1; k < kFixed1; k++) {
+      const rk = Math.min(4, k - kFixed0, kFixed1 - k);
+      let sum = 0, wsum = 0;
+      for (let q = k - rk; q <= k + rk; q++) {
+        const wt = rk + 1 - Math.abs(q - k);
+        sum += d[q] * wt;
+        wsum += wt;
+      }
+      sm[k] = Math.max(Math.min(sum / wsum, o.cap ? Math.min(hiEnv(pts[k].s), o.cap(pts[k].s)) : hiEnv(pts[k].s)), mins[k]);
     }
     d.set(sm);
   }
@@ -539,13 +607,15 @@ function intersectPolylines(
 
 function rampHeights(pts: WeaveRoadPoint[], h0: number, h1: number, hold0: number, hold1: number) {
   const L = pts[pts.length - 1].s;
-  const span = Math.max(1, L - hold0 - hold1);
+  const hStart = Math.max(0, hold0 - 3);
+  const hEnd = Math.max(0, hold1 - 3);
+  const span = Math.max(1, L - hStart - hEnd);
   for (const p of pts) {
-    if (p.s <= hold0) p.h = h0;
-    else if (p.s >= L - hold1) p.h = h1;
+    if (p.s <= hStart) p.h = h0;
+    else if (p.s >= L - hEnd) p.h = h1;
     else {
-      const t = (p.s - hold0) / span;
-      p.h = h0 + (h1 - h0) * (t * 0.45 + smooth(t) * 0.55);
+      const t = (p.s - hStart) / span;
+      p.h = h0 + (h1 - h0) * verticalCurve(t, 0.25);
     }
   }
 }
@@ -881,7 +951,7 @@ class WeaveWorld {
     const p = this.artPos(a, b);
     // Intersection level: smoothed ground, relaxed (several Jacobi rounds) towards the four
     // neighbouring intersections so no avenue between them has to exceed its grade limit.
-    const h = this.artRelaxed(a, b, 4);
+    const h = this.artRelaxed(a, b, 6);
     const n = { a, b, x: p.x, z: p.z, h: Math.max(WATER + 2.5, Math.round(h)) };
     this.artNodes.set(k, n);
     return n;
@@ -898,7 +968,8 @@ class WeaveWorld {
     let lo = -Infinity, hi = Infinity;
     for (const [da, db] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const q = this.artPos(a + da, b + db);
-      const reach = Math.max(3, (Math.hypot(q.x - p.x, q.z - p.z) - 30) * 0.08);
+      const usable = Math.max(4, Math.hypot(q.x - p.x, q.z - p.z) - 28);
+      const reach = usable * 0.068;
       const hn = this.artRelaxed(a + da, b + db, round - 1);
       lo = Math.max(lo, hn - reach);
       hi = Math.min(hi, hn + reach);
@@ -915,11 +986,11 @@ class WeaveWorld {
     if (old !== undefined) return old;
     const p = this.artPos(a, b);
     let sum = this.terrain(p.x, p.z) * 2;
-    for (let q = 0; q < 6; q++) {
-      const ang = q * Math.PI / 3;
-      sum += Math.max(WATER + 2.5, this.terrain(p.x + Math.cos(ang) * 28, p.z + Math.sin(ang) * 28));
+    for (let q = 0; q < 8; q++) {
+      const ang = q * Math.PI / 4;
+      sum += Math.max(WATER + 2.5, this.terrain(p.x + Math.cos(ang) * 34, p.z + Math.sin(ang) * 34));
     }
-    const h = Math.max(WATER + 2.5, sum / 8);
+    const h = Math.max(WATER + 2.5, sum / 10);
     this.artBaseMemo.set(k, h);
     return h;
   }
@@ -946,9 +1017,12 @@ class WeaveWorld {
       const pts = resample(raw, 1);
       const terr = this.sampleTerrain(pts);
       const L = pts[pts.length - 1].s;
+      const pad = Math.min(14.5, Math.max(4, (L - 12) * 0.35));
       const h = solveProfile(pts, terr, {
-        fixed0: 12, fixed1: L - 12, level0: n0.h, level1: n1.h,
-        lift: 0, window: 16, band: 7, grade: clamp(Math.abs(n1.h - n0.h) / Math.max(10, L - 24) + 0.012, 0.1, 0.125), waterMin: WATER + 2.5,
+        fixed0: pad, fixed1: L - pad, level0: n0.h, level1: n1.h,
+        lift: 0, window: 26, band: 5.5,
+        grade: clamp(Math.abs(n1.h - n0.h) / Math.max(10, L - 2 * pad) * 1.35 + 0.015, 0.075, 0.095),
+        waterMin: WATER + 2.5,
       });
       for (let q = 0; q < pts.length; q++) pts[q].h = h[q];
       deck = makeDeck(`a${dir}:${a}:${b}`, 'art', ART_HW, pts, terr, { trim0: 17, trim1: L - 17, tunnelOk: true });
@@ -1065,7 +1139,7 @@ class WeaveWorld {
     const terr = this.sampleTerrain(pts);
     const crossings = this.findArtCrossings(pts);
     const base: ProfileOpts = {
-      fixed0, fixed1, level0: lv0, level1: lv1, lift: 8, window: 45, grade: 0.065, waterMin: WATER + 6,
+      fixed0, fixed1, level0: lv0, level1: lv1, lift: 8, window: 56, grade: 0.06, waterMin: WATER + 6,
     };
     const h0 = solveProfile(pts, terr, base);
     const pins = crossings
@@ -1251,7 +1325,7 @@ class WeaveWorld {
         p.h = raw[Math.min(raw.length - 1, Math.round(p.s))].main;
       } else {
         const t = clamp((p.s - 30) / span);
-        p.h = lerp(hTaper, gTerm, t * 0.3 + smooth(t) * 0.7);
+        p.h = lerp(hTaper, gTerm, verticalCurve(t, 0.25));
       }
     }
     // On-ramps run from the avenue up to the merge: store them in travel order.
@@ -1388,7 +1462,7 @@ class WeaveWorld {
     if (L < 60) return null;
     const terr = this.sampleTerrain(pts);
     const h = solveProfile(pts, terr, {
-      fixed0: 3, fixed1: L - 3, level0: pa.h, level1: pb.h, lift: 0, window: 10, band: 4, grade: 0.12, waterMin: -1e9,
+      fixed0: 4, fixed1: L - 4, level0: pa.h, level1: pb.h, lift: 0, window: 16, band: 3.5, grade: 0.09, waterMin: -1e9,
     });
     for (let k = 0; k < pts.length; k++) {
       pts[k].h = h[k];
@@ -1413,6 +1487,25 @@ class WeaveWorld {
     return deck;
   }
 
+  private undergroundNodeMemo = new Map<number, boolean>();
+  /** True when the entire avenue intersection box sits deep enough beneath a mountain
+   * to form a roofed underground cavern rather than an open-air sunken junction. */
+  isUndergroundArtNode(a: number, b: number): boolean {
+    const k = key2(a, b);
+    const old = this.undergroundNodeMemo.get(k);
+    if (old !== undefined) return old;
+    const n = this.artNode(a, b);
+    const y = Math.round(n.h);
+    let ok = this.terrain(n.x, n.z) - y >= 8.5;
+    for (let q = 0; q < 8 && ok; q++) {
+      const ang = q * Math.PI / 4;
+      const px = n.x + Math.cos(ang) * (ART_HW + 3), pz = n.z + Math.sin(ang) * (ART_HW + 3);
+      if (this.terrain(px, pz) - y < 8.5) ok = false;
+    }
+    this.undergroundNodeMemo.set(k, ok);
+    return ok;
+  }
+
   /** Per-sample construction mode, smoothed so tunnels and cuts have sensible lengths. */
   deckMode(d: WeaveDeck): Uint8Array {
     if (d.mode) return d.mode;
@@ -1431,7 +1524,23 @@ class WeaveWorld {
       else if (hi - y > 0.5) m[k] = MODE_CUT;
       else m[k] = y - lo > 3.5 ? MODE_ELEV : MODE_GRADE;
     }
-    // Remove stub tunnels, then bridge short daylight gaps between tunnel bores.
+    let ug0 = false, ug1 = false;
+    if (d.kind === 'art') {
+      const [kindStr, aStr, bStr] = d.id.split(':');
+      const dir = kindStr === 'a0' ? 0 : 1;
+      const a = Number(aStr), b = Number(bStr);
+      ug0 = this.isUndergroundArtNode(a, b);
+      ug1 = this.isUndergroundArtNode(a + (dir === 0 ? 1 : 0), b + (dir === 1 ? 1 : 0));
+      const L = d.pts[n - 1].s;
+      for (let k = 0; k < n; k++) {
+        const s = d.pts[k].s;
+        if (ug0 && s <= 14.5) m[k] = MODE_TUNNEL;
+        else if (!ug0 && s < 16 && m[k] === MODE_TUNNEL) m[k] = MODE_CUT;
+        if (ug1 && s >= L - 14.5) m[k] = MODE_TUNNEL;
+        else if (!ug1 && s > L - 16 && m[k] === MODE_TUNNEL) m[k] = MODE_CUT;
+      }
+    }
+    // Remove stub tunnels (preserving true underground junctions), then bridge short daylight gaps.
     const runs = (pred: (v: number) => boolean, fn: (a: number, b: number) => void) => {
       let k = 0;
       while (k < n) {
@@ -1442,7 +1551,11 @@ class WeaveWorld {
         k = e + 1;
       }
     };
-    runs(v => v === MODE_TUNNEL, (a, b) => { if (b - a < 14) for (let k = a; k <= b; k++) m[k] = MODE_CUT; });
+    runs(v => v === MODE_TUNNEL, (a, b) => {
+      if (b - a < 14 && !(a === 0 && ug0) && !(b === n - 1 && ug1)) {
+        for (let k = a; k <= b; k++) m[k] = MODE_CUT;
+      }
+    });
     runs(v => v !== MODE_TUNNEL, (a, b) => {
       if (a > 0 && b < n - 1 && b - a < 10) for (let k = a; k <= b; k++) m[k] = MODE_TUNNEL;
     });
@@ -1781,7 +1894,7 @@ const TOWER_PALETTES = [
 function walkDeck(
   d: WeaveDeck, halfW: number, step: number,
   x0: number, x1: number, z0: number, z1: number,
-  cb: (x: number, z: number, k: number, w: number) => void,
+  cb: (x: number, z: number, k: number, w: number, h: number) => void,
 ) {
   const pts = d.pts;
   const n = pts.length;
@@ -1790,12 +1903,13 @@ function walkDeck(
     const p = pts[k];
     if (p.x < x0 - pad || p.x > x1 + pad || p.z < z0 - pad || p.z > z1 + pad) continue;
     for (let sub = 0; sub < 2; sub++) {
-      let x = p.x, z = p.z, tx = p.tx, tz = p.tz;
+      let x = p.x, z = p.z, tx = p.tx, tz = p.tz, h = p.h;
       if (sub === 1) {
         if (k === n - 1) break;
         const q = pts[k + 1];
         x = (p.x + q.x) / 2;
         z = (p.z + q.z) / 2;
+        h = (p.h + q.h) / 2;
         tx = p.tx + q.tx;
         tz = p.tz + q.tz;
         const l = Math.hypot(tx, tz) || 1;
@@ -1803,7 +1917,7 @@ function walkDeck(
         tz /= l;
       }
       const rx = -tz, rz = tx;
-      for (let w = -halfW; w <= halfW + 1e-6; w += step) cb(x + rx * w, z + rz * w, k, w);
+      for (let w = -halfW; w <= halfW + 1e-6; w += step) cb(x + rx * w, z + rz * w, k, w, h);
     }
   }
 }
@@ -2159,8 +2273,9 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           if ((family === 1 || family === 2 || family === 3 || family === 6) && height < 34) family = height >= 16 ? 0 : 7;
           const radius = family === 4 ? Math.min(R, 15 + r(246) * 9)
             : family === 7 ? Math.min(R, 11 + r(246) * 8)
-            : family === 5 ? Math.min(R, 11 + r(246) * 7)
+            : family === 5 ? Math.min(R / 1.28, 11 + r(246) * 7)
             : family === 6 ? R
+            : family === 1 ? Math.min(R / 1.35, 9.5 + r(246) * 4.5)
             : Math.min(R, 9.5 + r(246) * 4.5);
           buildings.push({
             id, x: cx, z: cz, base, height, family, radius,
@@ -2261,20 +2376,18 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   const portalGrassId = normalMat(C.grassB, true);
   const isAsphalt = (id: number) => id === asphaltExp || id === asphaltArt || id === asphaltLane;
   const deckGrid = new Uint8Array(layer * ceiling);
+  const BORE_BIT = 64;
   const KIND_CODE: Record<WeaveDeckKind, number> = { exp: 0, ramp: 1, art: 2, lane: 3 };
   const clearH = (d: WeaveDeck) => (d.kind === 'exp' || d.kind === 'ramp' ? 7 : 6);
-
-  /** Continuous 1/8 m road surface height:
-   * - Expressways, interchange ramps & lanes follow exact Math.round(h * 8) everywhere.
-   * - Wide avenues stay pure 1 m slabs on level stretches and transition smoothly at 0.125 m
-   *   steps across every grade change (pure monotonic function of h -> 100% crop-independent). */
-  const slopeH8 = (h: number, kind: WeaveDeckKind): number => {
-    if (kind !== 'art') return Math.round(h * 8);
-    const fl = Math.floor(h);
-    const f = h - fl;
-    if (f <= 0.58) return fl * 8;
-    return fl * 8 + Math.round(((f - 0.58) / 0.42) * 8);
+  const nearTunnel = (mode: Uint8Array, k: number, margin = 5): boolean => {
+    const lo = Math.max(0, k - margin), hi = Math.min(mode.length - 1, k + margin);
+    for (let j = lo; j <= hi; j++) if (mode[j] === MODE_TUNNEL) return true;
+    return false;
   };
+
+  /** Continuous 1/8 m road surface height: uniform 0.125 m steps across every slope while
+   * level integer intersections stay pure 1 m slabs (100% crop-independent). */
+  const slopeH8 = (h: number, _kind: WeaveDeckKind): number => Math.round(h * 8);
   const deckY = (h: number, kind: WeaveDeckKind) => Math.floor(slopeH8(h, kind) / 8);
 
   // Precompute spatially overlapping neighbor decks (for crop-independent merge/junction detection).
@@ -2301,24 +2414,99 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     return false;
   };
 
-  // 4a. Earthworks: open cuts, tunnel bores and embankment fills.
+  // Collect avenue/expressway endpoints so true underground intersections (where every
+  // meeting road is in MODE_TUNNEL) form a roofed cavern, while open-air intersections
+  // stay cleanly unroofed with finished portals on any tunnel approach.
+  const tunnelJunctions: { x: number; z: number; y: number; r: number; ch: number }[] = [];
+  const deckEndConnected: [boolean, boolean][] = decks.map(() => [false, false]);
+  {
+    const endMap = new Map<string, { x: number; z: number; y: number; r: number; ch: number; count: number; allTunnel: boolean; refs: [number, 0 | 1][] }>();
+    decks.forEach((d, di) => {
+      if (d.kind !== 'art' && d.kind !== 'exp') return;
+      const mode = modes[di];
+      const n = d.pts.length;
+      for (const end of [0, 1] as const) {
+        const idx = end === 0 ? 0 : n - 1;
+        const p = d.pts[idx];
+        const key = `${d.kind}:${Math.round(p.x / 2)}:${Math.round(p.z / 2)}:${Math.round(p.h / 2)}`;
+        let entry = endMap.get(key);
+        if (!entry) {
+          entry = { x: p.x, z: p.z, y: deckY(p.h, d.kind), r: d.hw, ch: clearH(d), count: 0, allTunnel: true, refs: [] };
+          endMap.set(key, entry);
+        }
+        entry.count++;
+        if (mode[idx] !== MODE_TUNNEL) entry.allTunnel = false;
+        entry.refs.push([di, end]);
+      }
+    });
+    for (const entry of endMap.values()) {
+      if (entry.count >= 2) {
+        for (const [di, end] of entry.refs) deckEndConnected[di][end] = true;
+      }
+      if (entry.allTunnel && entry.count >= 2) {
+        tunnelJunctions.push({ x: entry.x, z: entry.z, y: entry.y, r: entry.r, ch: entry.ch });
+      }
+    }
+  }
+
+  // 4a. Earthworks: open cuts, tunnel bores, underground junction caverns, then embankment fills.
+  const markBore = (lx: number, y0: number, y1: number, lz: number) => {
+    const a = Math.max(0, y0), b = Math.min(ceiling - 1, y1);
+    for (let yy = a; yy <= b; yy++) deckGrid[lx + lz * width + yy * layer] |= BORE_BIT;
+  };
   decks.forEach((d, di) => {
     const mode = modes[di];
     const ch = clearH(d);
-    walkDeck(d, d.hw, 0.5, ox, X1, oz, Z1, (x, z, k, w) => {
+    const n = d.pts.length;
+    walkDeck(d, d.hw + 0.5, 0.5, ox, X1, oz, Z1, (x, z, k, w, h) => {
       if (!inCrop(x, z)) return;
       const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
       const t = tmap[lx + lz * width];
-      const y = deckY(d.pts[k].h, d.kind);
+      const y = deckY(h, d.kind);
+      const y0 = deckY(d.pts[k].h, d.kind);
+      const y1 = k + 1 < n ? deckY(d.pts[k + 1].h, d.kind) : y0;
+      const yLo = Math.min(y, y0, y1), yHi = Math.max(y, y0, y1);
       const m = mode[k];
+      markBore(lx, yLo, yHi + ch, lz);
       if (m === MODE_TUNNEL) {
-        for (let yy = y + 1; yy <= y + ch + 1; yy++) carve(lx, yy, lz);
+        for (let yy = yLo + 1; yy <= yHi + ch + 1; yy++) carve(lx, yy, lz);
         return;
       }
-      if (t > y) for (let yy = y + 1; yy <= Math.min(t, ceiling - 1); yy++) carve(lx, yy, lz);
-      if (m !== MODE_ELEV && Math.abs(w) <= d.hw && t < y - 1) {
+      if (Math.abs(w) <= d.hw + 0.15 && t > yLo) {
+        for (let yy = yLo + 1; yy <= Math.min(t, ceiling - 1); yy++) carve(lx, yy, lz);
+      }
+    });
+  });
+  for (const jn of tunnelJunctions) {
+    if (!near(jn.x, jn.z, jn.r + 4)) continue;
+    const rr = Math.ceil(jn.r + 1.5);
+    const rCarve = jn.r + 1.0;
+    const rBore = jn.r + 0.5;
+    for (let dz = -rr; dz <= rr; dz++) {
+      for (let dx = -rr; dx <= rr; dx++) {
+        const dist = Math.hypot(dx, dz);
+        if (dist > rCarve) continue;
+        const wx = Math.floor(jn.x) + dx, wz = Math.floor(jn.z) + dz;
+        if (!inCrop(wx, wz)) continue;
+        const lx = wx - ox, lz = wz - oz;
+        if (dist <= rBore) markBore(lx, jn.y, jn.y + jn.ch, lz);
+        for (let yy = jn.y + 1; yy <= jn.y + jn.ch + 1; yy++) carve(lx, yy, lz);
+      }
+    }
+  }
+  decks.forEach((d, di) => {
+    const mode = modes[di];
+    walkDeck(d, d.hw, 0.5, ox, X1, oz, Z1, (x, z, k, w, h) => {
+      if (!inCrop(x, z)) return;
+      const m = mode[k];
+      if (m === MODE_TUNNEL || m === MODE_ELEV || Math.abs(w) > d.hw) return;
+      const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
+      const t = tmap[lx + lz * width];
+      const y = deckY(h, d.kind);
+      if (t < y - 1) {
         for (let yy = Math.max(0, t + 1); yy < y; yy++) {
           const i = lx + lz * width + yy * layer;
+          if (deckGrid[i] & BORE_BIT) continue;
           if (!cells[i] || palette[cells[i]].material === 'translucent') cells[i] = embankId;
         }
       }
@@ -2330,7 +2518,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     const mode = modes[di];
     const code = KIND_CODE[d.kind];
     const isHighway = d.kind === 'exp' || d.kind === 'ramp';
-    walkDeck(d, d.hw, 0.5, ox, X1, oz, Z1, (x, z, k, w) => {
+    walkDeck(d, d.hw, 0.5, ox, X1, oz, Z1, (x, z, k, w, h) => {
       if (!inCrop(x, z)) return;
       const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
       const m = mode[k];
@@ -2339,26 +2527,26 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       // 0.125 m wing slab (which spans aw > d.hw - 1.35) so no dark 1 m asphalt corners
       // or underside pockets ever peek out past the pale-concrete viaduct wing.
       if (isHighway && m === MODE_ELEV && aw > d.hw - 1.05) return;
-      const h8 = slopeH8(d.pts[k].h, d.kind);
+      const h8 = slopeH8(h, d.kind);
       const y = h8 >> 3;
       if (y < 0 || y >= ceiling) return;
       const side = d.kind === 'art' && aw > ART_ROAD;
       const idx = lx + lz * width + y * layer;
-      if (side && isAsphalt(cells[idx]) && deckGrid[idx]) return;
+      if (side && isAsphalt(cells[idx]) && (deckGrid[idx] & 128)) return;
       const isCoveredWingRim = isHighway && m === MODE_ELEV && (h8 & 7) !== 0 && aw > d.hw - 1.5;
       cells[idx] = d.kind === 'art' ? (side ? sidewalkId : asphaltArt) : d.kind === 'lane' ? asphaltLane : isCoveredWingRim ? girderId : asphaltExp;
       let bits = code | (m << 2);
       if (d.kind === 'exp' && aw < 0.75) bits |= 16;
       if (d.barrier && d.barrier[k]) bits |= 32;
-      deckGrid[idx] = bits | 128;
+      deckGrid[idx] = (deckGrid[idx] & BORE_BIT) | bits | 128;
       if (m === MODE_ELEV || (m !== MODE_TUNNEL && tmap[lx + lz * width] < y - 1 && aw > d.hw - 1)) {
         if (y >= 1 && aw <= d.hw - (isHighway && m === MODE_ELEV ? 1.15 : 0.4)) {
           const gi = idx - layer;
-          if (!cells[gi] || terrainId[cells[gi]]) cells[gi] = girderId;
+          if (!(deckGrid[gi] & (128 | BORE_BIT)) && (!cells[gi] || terrainId[cells[gi]])) cells[gi] = girderId;
         }
         if (y >= 2 && aw <= d.hw - 2.4) {
           const gi = idx - 2 * layer;
-          if (!cells[gi] || terrainId[cells[gi]]) cells[gi] = girderShadeId;
+          if (!(deckGrid[gi] & (128 | BORE_BIT)) && (!cells[gi] || terrainId[cells[gi]])) cells[gi] = girderShadeId;
         }
       }
     });
@@ -2483,8 +2671,8 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
                 microRaw(ix, iyTop - (depthMicros - 1), iz, valGirderShade);
                 if (isSloping) microRawIfEmpty(ix, iyTop - (depthMicros - 2), iz, valGirder);
                 if (sub >= 2 && isSloping) {
-                  const hPrev = slopeH8(p.h + dh * (tc - 0.18), d.kind);
-                  const hNext = slopeH8(p.h + dh * (tc + 0.18), d.kind);
+                  const hPrev = slopeH8(p.h + dh * (tc - 0.25), d.kind);
+                  const hNext = slopeH8(p.h + dh * (tc + 0.25), d.kind);
                   if (hPrev < h8 || hNext < h8) microRawIfEmpty(ix, iyTop - 1, iz, surfaceVal);
                 }
               }
@@ -2493,8 +2681,8 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
                 const iyFloor = (h8 & ~7) + 8;
                 for (let yy = iyFloor; yy < iyTop; yy++) microRaw(ix, yy, iz, isElev ? valGirder : valConcreteShade);
               } else if (sub >= 2 && isSloping) {
-                const hPrev = slopeH8(p.h + dh * (tc - 0.18), d.kind);
-                const hNext = slopeH8(p.h + dh * (tc + 0.18), d.kind);
+                const hPrev = slopeH8(p.h + dh * (tc - 0.25), d.kind);
+                const hNext = slopeH8(p.h + dh * (tc + 0.25), d.kind);
                 if (hPrev < h8 || hNext < h8) microRawIfEmpty(ix, iyTop - 1, iz, surfaceVal);
               }
             }
@@ -2628,27 +2816,71 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     }
   });
 
-  // 4e. Tunnel linings, portals and retaining walls.
+  // 4e. Tunnel linings, portals, underground junction caverns and retaining walls.
+  const isBore = (x: number, yy: number, z: number) => {
+    const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
+    const iy = Math.floor(yy);
+    if (lx < 0 || lx >= width || lz < 0 || lz >= depth || iy < 0 || iy >= ceiling) return false;
+    return (deckGrid[lx + lz * width + iy * layer] & (128 | BORE_BIT)) !== 0;
+  };
+  const putClear = (x: number, yy: number, z: number, id: number) => {
+    if (!isBore(x, yy, z)) put(x, yy, z, id);
+  };
+  const putSoftClear = (x: number, yy: number, z: number, id: number) => {
+    if (!isBore(x, yy, z)) putSoft(x, yy, z, id);
+  };
+
+  const portalSoilId = normalMat(C.soil, true);
   decks.forEach((d, di) => {
     const mode = modes[di];
     const ch = clearH(d);
     const n = d.pts.length;
-    const lining = (k: number, overwrite: boolean) => {
+    const L = d.pts[n - 1].s;
+    const [startConn, endConn] = deckEndConnected[di];
+    const liningAt = (
+      px: number, pz: number, rx: number, rz: number, yLo: number, yHi: number, overwrite: boolean, forceRoof: boolean,
+    ) => {
+      const w0 = (wd: number, yy: number, id: number) => {
+        const x = px + rx * wd, z = pz + rz * wd;
+        if (overwrite) putClear(x, yy, z, id); else putSoftClear(x, yy, z, id);
+      };
+      for (const sg of [-1, 1]) {
+        for (let wl = d.hw + 0.75; wl <= d.hw + 2.25; wl += 0.5) {
+          const x = px + rx * sg * wl, z = pz + rz * sg * wl;
+          // Never draw floating side-wall caps over an intersecting carriageway.
+          if (isBore(x, yLo + 2, z)) continue;
+          for (let yy = yLo - 1; yy <= yHi + ch + 1; yy++) w0(sg * wl, yy, liningId);
+        }
+      }
+      for (let wd = -d.hw - 2.25; wd <= d.hw + 2.25; wd += 0.5) {
+        const rx2 = px + rx * wd, rz2 = pz + rz * wd;
+        if (!forceRoof && inCrop(rx2, rz2)) {
+          const lx = Math.floor(rx2) - ox, lz = Math.floor(rz2) - oz;
+          const hasCover = terrainId[get(lx, yHi + ch + 3, lz)] || terrainId[get(lx, yHi + ch + 2, lz)];
+          if (!hasCover) continue;
+        }
+        for (let yy = yLo + ch + 1; yy <= yHi + ch + 1; yy++) w0(wd, yy, liningId);
+        // Keep natural hill surface grass intact on low-cover plateaus; only place structural cap below terrain.
+        const capY = yHi + ch + 2;
+        if (capY < terrainAt(rx2, rz2)) {
+          w0(wd, capY, portalId);
+        } else if (inCrop(rx2, rz2) && !isBore(rx2, capY, rz2)) {
+          putIfAir(rx2, capY, rz2, portalGrassId);
+        }
+      }
+    };
+    const lining = (k: number, overwrite: boolean, withHalfStep: boolean, forceRoof = false) => {
       const p = d.pts[k];
       const y = deckY(p.h, d.kind);
       const rx = -p.tz, rz = p.tx;
-      const w0 = (wd: number, yy: number, id: number) => {
-        const x = p.x + rx * wd, z = p.z + rz * wd;
-        if (overwrite) put(x, yy, z, id); else putSoft(x, yy, z, id);
-      };
-      for (const sg of [-1, 1]) {
-        for (let wl = d.hw + 0.25; wl <= d.hw + 1.75; wl += 0.5) {
-          for (let yy = y - 1; yy <= y + ch + 1; yy++) w0(sg * wl, yy, liningId);
-        }
-      }
-      for (let wd = -d.hw - 1.75; wd <= d.hw + 1.75; wd += 0.5) {
-        w0(wd, y + ch + 1, liningId);
-        w0(wd, y + ch + 2, portalId);
+      liningAt(p.x, p.z, rx, rz, y, y, overwrite, forceRoof);
+      if (withHalfStep && k + 1 < n) {
+        const q = d.pts[k + 1];
+        const y2 = deckY(q.h, d.kind);
+        let tx = p.tx + q.tx, tz = p.tz + q.tz;
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        liningAt((p.x + q.x) * 0.5, (p.z + q.z) * 0.5, -tz, tx, Math.min(y, y2), Math.max(y, y2), overwrite, forceRoof);
       }
     };
     for (let k = 0; k < n; k++) {
@@ -2658,49 +2890,98 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       const y = deckY(p.h, d.kind);
       const rx = -p.tz, rz = p.tx;
       if (m === MODE_TUNNEL) {
-        lining(k, true);
-        if (k % 4 === 0) {
-          for (const sg of [-1, 1]) putIfAir(p.x + rx * sg * (d.hw - 2.5), y + ch, p.z + rz * sg * (d.hw - 2.5), tunnelLightId);
+        const nearEndConn = (startConn && p.s < d.hw + 3) || (endConn && p.s > L - d.hw - 3);
+        lining(k, true, k + 1 < n && mode[k + 1] === MODE_TUNNEL, !nearEndConn);
+        if (k % 6 === 3 && !nearEndConn) {
+          for (const sg of [-1, 1]) {
+            const lx2 = p.x + rx * sg * (d.hw - 2.5), lz2 = p.z + rz * sg * (d.hw - 2.5);
+            if (!inCrop(lx2, lz2)) continue;
+            if (get(Math.floor(lx2) - ox, y + ch + 1, Math.floor(lz2) - oz) === liningId) {
+              putIfAir(lx2, y + ch, lz2, tunnelLightId);
+            }
+          }
         }
-        const prevT = k > 0 && mode[k - 1] === MODE_TUNNEL;
-        const nextT = k < n - 1 && mode[k + 1] === MODE_TUNNEL;
-        if (!prevT || !nextT) {
-          const dir = prevT ? 1 : -1;
+        const prevT = k > 0 ? mode[k - 1] === MODE_TUNNEL : startConn;
+        const nextT = k < n - 1 ? mode[k + 1] === MODE_TUNNEL : endConn;
+        for (const dir of [-1, 1] as const) {
+          if (dir === -1 ? prevT : nextT) continue;
+          let reach = 0;
           for (let j = 1; j <= 3; j++) {
             const kk = k + dir * j;
-            if (kk >= 0 && kk < n) lining(kk, true);
+            if (kk < 0 || kk >= n) break;
+            const ss = d.pts[kk].s;
+            if ((startConn && ss < 13) || (endConn && ss > L - 13)) break;
+            if (dir === -1) {
+              lining(kk, true, true, true);
+            } else {
+              lining(kk - 1, true, true, true);
+              lining(kk, true, false, true);
+            }
+            reach = j;
           }
-          const kf = Math.max(0, Math.min(n - 1, k + dir * 3));
+          const kf = Math.max(0, Math.min(n - 1, k + dir * reach));
           const q = d.pts[kf];
+          if ((startConn && q.s < 13) || (endConn && q.s > L - 13)) continue;
           const qy = deckY(q.h, d.kind);
           const qrx = -q.tz, qrz = q.tx;
+          const tMouth = Math.max(terrainAt(p.x, p.z), terrainAt(q.x, q.z));
+          const browTop = Math.min(ceiling - 2, Math.max(qy + ch + 3, Math.min(qy + ch + 5, tMouth - 1)));
+          // Backfill earth over the collar between the portal headwall and the hillside so no trench/hole opens behind the portal.
+          for (let step = 0; step < reach * 2; step++) {
+            const frac = step / Math.max(1, reach * 2);
+            const bx = lerp(p.x, q.x, frac), bz = lerp(p.z, q.z, frac);
+            const by = deckY(lerp(p.h, q.h, frac), d.kind);
+            const brx = lerp(rx, qrx, frac), brz = lerp(rz, qrz, frac);
+            const bl = Math.hypot(brx, brz) || 1;
+            for (let wd = -d.hw - 2.5; wd <= d.hw + 2.5; wd += 0.5) {
+              const ex = bx + (brx / bl) * wd, ez = bz + (brz / bl) * wd;
+              if (!inCrop(ex, ez)) continue;
+              const tLoc = terrainAt(ex, ez);
+              const fillTop = Math.min(ceiling - 1, tLoc, browTop + 1);
+              for (let yy = by + ch + 2; yy <= fillTop; yy++) {
+                if (isBore(ex, yy, ez)) continue;
+                putIfAir(ex, yy, ez, yy === fillTop ? portalGrassId : portalSoilId);
+              }
+            }
+          }
           for (let t = 0; t <= 1; t++) {
             const fx = q.x + q.tx * dir * t * 0.5, fz = q.z + q.tz * dir * t * 0.5;
             for (let wd = -d.hw - 4.5; wd <= d.hw + 4.5; wd += 0.5) {
-              for (let yy = qy - 1; yy <= qy + ch + 5; yy++) {
-                if (Math.abs(wd) <= d.hw + 0.25 && yy <= qy + ch) continue;
+              const wx = fx + qrx * wd, wz = fz + qrz * wd;
+              const wLoc = terrainAt(wx, wz);
+              const isWing = Math.abs(wd) > d.hw + 1.5;
+              if (isWing && Math.abs(wd) > d.hw + 2.5 && wLoc <= qy + 1) continue;
+              const colTop = isWing ? Math.min(browTop, Math.max(qy + 2, wLoc)) : browTop;
+              for (let yy = qy - 1; yy <= colTop; yy++) {
+                if (Math.abs(wd) <= d.hw + 0.65 && yy <= qy + ch) continue;
                 const id = yy === qy + ch + 3 && Math.abs(wd) <= d.hw - 1 ? portalSignId : portalId;
-                put(fx + qrx * wd, yy, fz + qrz * wd, id);
+                putClear(wx, yy, wz, id);
               }
-              putIfAir(fx + qrx * wd, qy + ch + 6, fz + qrz * wd, portalGrassId);
+              if (colTop + 1 <= wLoc && !isBore(wx, colTop + 1, wz)) {
+                putIfAir(wx, colTop + 1, wz, portalGrassId);
+              }
             }
           }
           // 0.125 m portal finish: yellow/charcoal safety jamb chevrons, titanium lintel & green lane arrows!
           const faceX = q.x + q.tx * dir * 0.85, faceZ = q.z + q.tz * dir * 0.85;
           for (const sg of [-1, 1]) {
-            const jx = faceX + qrx * sg * (d.hw + 0.35), jz = faceZ + qrz * sg * (d.hw + 0.35);
+            const jx = faceX + qrx * sg * (d.hw + 0.72), jz = faceZ + qrz * sg * (d.hw + 0.72);
             for (let yy = 0; yy < (ch - 1) * 8; yy++) {
+              const wy = qy + 1 + yy * M;
+              if (isBore(jx, wy, jz)) continue;
               const col = ((yy >> 2) & 1) === 0 ? C.paintYellow : C.steelDark;
-              micro(jx, qy + 1 + yy * M, jz, col);
-              micro(jx + qrx * sg * M, qy + 1 + yy * M, jz + qrz * sg * M, col);
+              micro(jx, wy, jz, col);
+              micro(jx + qrx * sg * M, wy, jz + qrz * sg * M, col);
             }
           }
-          for (let wd = -d.hw - 0.5; wd <= d.hw + 0.5; wd += M) {
-            micro(faceX + qrx * wd, qy + ch + 1.125, faceZ + qrz * wd, C.titanium);
+          for (let wd = -d.hw - 0.65; wd <= d.hw + 0.65; wd += M) {
+            const lx2 = faceX + qrx * wd, lz2 = faceZ + qrz * wd;
+            if (!isBore(lx2, qy + ch + 1.125, lz2)) micro(lx2, qy + ch + 1.125, lz2, C.titanium);
           }
           const laneOffsets = d.kind === 'exp' ? [-6.5, -3.5, 3.5, 6.5] : [-3.5, 3.5];
           for (const lw of laneOffsets) {
             const ax = faceX + qrx * lw, az = faceZ + qrz * lw;
+            if (isBore(ax, qy + ch + 1.75, az)) continue;
             for (let a = 0; a <= 5; a++) {
               micro(ax, qy + ch + 1.5 + a * M, az, 0x32ff78, 'emissive', 74);
             }
@@ -2715,14 +2996,16 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const x = p.x + rx * sg * (d.hw + 0.7), z = p.z + rz * sg * (d.hw + 0.7);
           if (!inCrop(x, z)) continue;
           // Never wall off another road's carriageway or tunnel mouth (junctions, portals).
-          // (Probe 1.6 m outside the kerb so this deck's own footprint never matches.)
-          const ri = rIdx(p.x + rx * sg * (d.hw + 1.6), p.z + rz * sg * (d.hw + 1.6));
-          if (ri >= 0 && rmask[ri] & (BIT_EXP | BIT_ART | BIT_UNDER)) continue;
+          const ri0 = rIdx(x, z);
+          const ri1 = rIdx(p.x + rx * sg * (d.hw + 1.6), p.z + rz * sg * (d.hw + 1.6));
+          if ((ri0 >= 0 && (rmask[ri0] & (BIT_EXP | BIT_ART | BIT_UNDER)))
+            || (ri1 >= 0 && (rmask[ri1] & (BIT_EXP | BIT_ART | BIT_UNDER)))) continue;
           const t = terrainAt(x, z);
           if (t > y + 1) {
             for (let yy = y + 1; yy <= Math.min(t, ceiling - 1); yy++) {
               const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
               const i = lx + lz * width + yy * layer;
+              if (deckGrid[i] & (128 | BORE_BIT)) continue;
               if (!cells[i] || terrainId[cells[i]]) cells[i] = yy === t ? normalMat(C.concreteShade) : retainId;
             }
           }
@@ -2730,6 +3013,38 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       }
     }
   });
+  // Line underground intersection caverns where covered by mountain rock above.
+  for (const jn of tunnelJunctions) {
+    if (!near(jn.x, jn.z, jn.r + 4)) continue;
+    const rr = Math.ceil(jn.r + 2.5);
+    for (let dz = -rr; dz <= rr; dz++) {
+      for (let dx = -rr; dx <= rr; dx++) {
+        const dist = Math.hypot(dx, dz);
+        if (dist > jn.r + 2.25) continue;
+        const wx = Math.floor(jn.x) + dx, wz = Math.floor(jn.z) + dz;
+        if (!inCrop(wx, wz)) continue;
+        const lx = wx - ox, lz = wz - oz;
+        const overhead = terrainId[get(lx, jn.y + jn.ch + 3, lz)] || terrainId[get(lx, jn.y + jn.ch + 2, lz)];
+        if (overhead) {
+          putClear(wx, jn.y + jn.ch + 1, wz, liningId);
+          putClear(wx, jn.y + jn.ch + 2, wz, portalId);
+        }
+        if (dist >= jn.r + 0.75 && !isBore(wx, jn.y + 2, wz) && tmap[lx + lz * width] > jn.y + 1) {
+          for (let yy = jn.y - 1; yy <= jn.y + jn.ch + 1; yy++) {
+            putClear(wx, yy, wz, liningId);
+          }
+        }
+      }
+    }
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const wx = Math.floor(jn.x + sx * (jn.r - 3.5)), wz = Math.floor(jn.z + sz * (jn.r - 3.5));
+      if (!inCrop(wx, wz)) continue;
+      const lx = wx - ox, lz = wz - oz;
+      if (get(lx, jn.y + jn.ch + 1, lz) === liningId && terrainId[get(lx, jn.y + jn.ch + 3, lz)]) {
+        putIfAir(wx, jn.y + jn.ch, wz, tunnelLightId);
+      }
+    }
+  }
 
   // 4f. Piers: twin columns under expressways, single columns under ramps & bridges.
   decks.forEach((d, di) => {
@@ -2751,7 +3066,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         for (let dz = -1; dz <= size && ok; dz++) {
           for (let dx = -1; dx <= size && ok; dx++) {
             const i = rIdx(cx + dx - size / 2, cz + dz - size / 2);
-            if (i >= 0 && deckMin[i] < y - 3) ok = false;
+            if (i >= 0 && (deckMin[i] < y - 3 || (rmask[i] & BIT_UNDER))) ok = false;
           }
         }
       }
@@ -2760,35 +3075,61 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       for (const c of cols) {
         const cx = Math.floor(p.x + rx * c - size / 2 + 0.5), cz = Math.floor(p.z + rz * c - size / 2 + 0.5);
         const ground = terrainAt(cx, cz);
-        boxId(cx, ground - 3, cz, size, Math.max(0, top - ground + 3), size, pierId);
+        const y0 = Math.max(0, ground - 3), y1 = Math.min(ceiling, top);
+        for (let yy = y0; yy < y1; yy++) {
+          for (let dz = 0; dz < size; dz++) {
+            for (let dx = 0; dx < size; dx++) putClear(cx + dx, yy, cz + dz, pierId);
+          }
+        }
       }
       const span = Math.max(...cols.map(Math.abs)) + size / 2 + 1;
       for (let w = -span; w <= span; w += 0.5) {
-        put(p.x + rx * w, top, p.z + rz * w, pierCapId);
-        if (d.kind === 'exp') put(p.x + rx * w, top - 1, p.z + rz * w, pierCapId);
+        putClear(p.x + rx * w, top, p.z + rz * w, pierCapId);
+        if (d.kind === 'exp') putClear(p.x + rx * w, top - 1, p.z + rz * w, pierCapId);
       }
     }
   });
 
   // -------------------------------------------------------------------------
-  // 5. Trees (broadleaf, conifer, blossom) used by forests, streets and roof gardens.
+  // 5. Diverse trees (oak, spruce, umbrella pine, cypress, silver birch,
+  //    weeping willow, blossom, autumn maple/ginkgo) for forests, streets & roofs.
   // -------------------------------------------------------------------------
   const shrubIds = [normalMat(C.leafDeep), normalMat(C.leafMid), normalMat(C.leafBright), normalMat(C.leafSun)];
-  const bark = [0x514035, 0x674d39, 0x86654a].map(color => packMicroVal(color, 0));
-  const leafColors = [
-    [0x294b29, 0x416a35, 0x638344], // broadleaf
-    [0x324c24, 0x527337, 0x7a954b], // warmer broadleaf
-    [0x7c534d, 0xb7767c, 0xe0a6a7], // blossom
-    [0x794a22, 0xb47731, 0xd29f4d], // autumn
-    [0x1e4438, 0x335e47, 0x4e7755], // conifer
+  const barkPalettes = [
+    [0x46362b, 0x5c4637, 0x735946], // 0: dark oak
+    [0x5d3b2b, 0x7a4e38, 0x966349], // 1: warm cedar / pine
+    [0xd8d7cf, 0xc3c1b8, 0x4b4640], // 2: silver birch (white with dark lenticels)
+    [0x6f685f, 0x8a8276, 0xa39a8d], // 3: smooth pale ash / willow / sakura
+    [0x3f3630, 0x54483f, 0x695b50], // 4: alpine spruce / cypress
+    [0x655543, 0x806c57, 0x99846d], // 5: warm olive / courtyard
   ].map(colors => colors.map(color => packMicroVal(color, 0)));
+
+  const leafColors = [
+    [0x224622, 0x386830, 0x588a41], // 0: deep oak green
+    [0x315623, 0x4f7f33, 0x79a448], // 1: sunlit meadow green
+    [0x466d29, 0x6b983b, 0x99c053], // 2: fresh birch lime
+    [0x193f32, 0x2b5f49, 0x468062], // 3: emerald cedar / pine
+    [0x1b3b40, 0x2f5a5d, 0x4c7e79], // 4: alpine blue-spruce
+    [0x3c5438, 0x597450, 0x7b966c], // 5: mediterranean sage / olive
+    [0x3a642c, 0x5c8c40, 0x87b55b], // 6: weeping willow chartreuse
+    [0x9c606c, 0xd48e9b, 0xf2c2cb], // 7: sakura pink blossom
+    [0x9e958a, 0xd5cec1, 0xf4efe5], // 8: ivory magnolia blossom
+    [0x966d1b, 0xd1a22c, 0xf2ce54], // 9: golden ginkgo / aspen
+    [0x7f331c, 0xba5126, 0xe37d37], // 10: scarlet / amber autumn maple
+    [0x5a4b84, 0x8571b8, 0xb29de0], // 11: jacaranda lavender blossom
+  ].map(colors => colors.map(color => packMicroVal(color, 0)));
+
+  type TreeStyle = 'oak' | 'spruce' | 'umbrella' | 'cypress' | 'birch' | 'willow' | 'blossom' | 'maple';
 
   // A tapered branch is sampled across its dominant axis so steep trunks and low
   // limbs stay connected on the same grid. The cap at each end joins the next limb.
-  const wood = (a: WeavePoint, b: WeavePoint, r0: number, r1: number, phase: number) => {
+  const wood = (a: WeavePoint, b: WeavePoint, r0: number, r1: number, phase: number, barkSet: number[], isBirch = false) => {
     const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
     const axis = Math.abs(dy) >= Math.max(Math.abs(dx), Math.abs(dz)) ? 1 : Math.abs(dx) >= Math.abs(dz) ? 0 : 2;
     const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) / M));
+    const pickBark = (u: number, v: number, iy: number) =>
+      isBirch ? (mod(iy + phase * 2, 5) === 0 && mod(u + v, 2) === 0 ? barkSet[2] : barkSet[mod(u + iy, 2)])
+        : barkSet[mod(u * 2 + v + phase, 3)];
     for (let s = 0; s <= steps; s++) {
       const t = s / steps;
       const ix = Math.floor((a.x + dx * t - ox) / M);
@@ -2800,8 +3141,8 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         const d2 = u * u + v * v;
         if (d2 > radius * radius) continue;
         if (s > 0 && s < steps && Math.sqrt(d2) < radius - 1) continue;
-        microRawIfEmpty(ix + (axis === 0 ? 0 : u), iy + (axis === 1 ? 0 : axis === 0 ? u : v),
-          iz + (axis === 2 ? 0 : v), bark[mod(u * 2 + v + phase, 3)]);
+        const my = iy + (axis === 1 ? 0 : axis === 0 ? u : v);
+        microRawIfEmpty(ix + (axis === 0 ? 0 : u), my, iz + (axis === 2 ? 0 : v), pickBark(u, v, my));
       }
       // Bridge diagonal steps along thin branches without doubling the whole stem.
       if (s > 0 && span === 0) {
@@ -2809,18 +3150,20 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         const px = Math.floor((a.x + dx * before - ox) / M);
         const py = Math.floor((a.y + dy * before) / M);
         const pz = Math.floor((a.z + dz * before - oz) / M);
-        if (px !== ix) microRawIfEmpty(ix, py, pz, bark[phase]);
-        if (pz !== iz && py !== iy) microRawIfEmpty(ix, py, iz, bark[phase]);
+        const col = isBirch ? barkSet[1] : barkSet[phase];
+        if (px !== ix) microRawIfEmpty(ix, py, pz, col);
+        if (pz !== iz && py !== iy) microRawIfEmpty(ix, py, iz, col);
       }
     }
   };
 
-  const foliage = (p: WeavePoint, length: number, width: number, height: number, angle: number, colors: number[], salt: number) => {
+  const foliage = (p: WeavePoint, length: number, width: number, height: number, angle: number, colors: number[], salt: number, density = 0.78) => {
     const ca = Math.cos(angle), sa = Math.sin(angle);
     const span = Math.max(length, width);
     const x0 = Math.max(0, Math.floor((p.x - span - ox) / M)), x1 = Math.min(mw - 1, Math.floor((p.x + span - ox) / M));
     const z0 = Math.max(0, Math.floor((p.z - span - oz) / M)), z1 = Math.min(md - 1, Math.floor((p.z + span - oz) / M));
     const y0 = Math.max(0, Math.floor((p.y - height) / M)), y1 = Math.min(mh - 1, Math.floor((p.y + height) / M));
+    const spread = 1.06 - density;
     for (let iy = y0; iy <= y1; iy++) {
       const v = ((iy + 0.5) * M - p.y) / height;
       for (let iz = z0; iz <= z1; iz++) {
@@ -2831,90 +3174,276 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const d2 = u * u + v * v + w * w;
           if (d2 > 1.06) continue;
           const grain = positionHash(ox + (ix >> 1) / 4, oz + (iz >> 1) / 4, salt + (iy >> 1), 4);
-          if (d2 > 0.77 + grain * 0.29) continue;
-          const light = v * 0.56 - (dx + dz) * 0.38 + (grain - 0.5) * 0.42;
-          const tone = light < -0.23 ? 0 : light > 0.36 ? 2 : 1;
+          if (d2 > density + grain * spread) continue;
+          const light = v * 0.56 - (dx + dz) * 0.34 + (grain - 0.5) * 0.42;
+          const tone = light < -0.22 ? 0 : light > 0.34 ? 2 : 1;
           microRawIfEmpty(ix, iy, iz, colors[tone]);
         }
       }
     }
   };
 
-  const plantTree = (x: number, y: number, z: number, size: number, salt: number, needle = false, garden = true) => {
-    if (y >= ceiling || !near(x + 0.5, z + 0.5, size + 1)) return;
+  const plantTree = (x: number, y: number, z: number, size: number, salt: number, styleOpt?: TreeStyle, garden = true) => {
+    // Keep max horizontal reach strictly within the 8 m raster halo so chunk seams match.
+    const sz = clamp(size, 0.95, 3.4);
+    if (y >= ceiling - 3 || !near(x + 0.5, z + 0.5, sz * 1.85 + 1.5)) return;
     const r = (s: number) => positionHash(x, z, salt + s);
-    const h = size * (needle ? 2.7 + r(2) * 0.26 : 1.85 + r(2) * 0.32);
-    const azimuth = r(3) * Math.PI * 2;
-    const lean = size * (needle ? 0.055 : 0.14) * r(4);
-    const root = { x: x + 0.5, y: y + M / 2, z: z + 0.5 };
-    const stem = (t: number): WeavePoint => ({
-      x: root.x + Math.cos(azimuth) * lean * t * t,
-      y: root.y + h * t,
-      z: root.z + Math.sin(azimuth) * lean * t * t,
-    });
-    const phase = Math.floor(r(5) * 3);
-    const baseRadius = clamp(size * (needle ? 0.09 : 0.105), 0.14, 0.30);
-    wood(root, stem(0.52), baseRadius, baseRadius * 0.68, phase);
-    wood(stem(0.52), stem(0.97), baseRadius * 0.68, 0.04, phase);
-    for (let a = 0; a < 3; a++) {
-      const angle = azimuth + a * 2.0944 + r(20 + a) * 0.48;
-      const span = baseRadius * (1.3 + r(24 + a) * 0.8) + M;
-      wood({ ...root, y: root.y + baseRadius * 0.65 },
-        { x: root.x + Math.cos(angle) * span, y: root.y, z: root.z + Math.sin(angle) * span }, baseRadius * 0.58, 0.035, phase);
+    let style: TreeStyle;
+    if (styleOpt) {
+      style = styleOpt;
+    } else {
+      const p = r(1);
+      style = p < 0.24 ? 'oak' : p < 0.44 ? 'umbrella' : p < 0.62 ? 'blossom' : p < 0.78 ? 'maple' : p < 0.90 ? 'birch' : 'cypress';
     }
 
-    const species = r(0);
-    const colors = leafColors[needle ? 4 : species < 0.02 ? 2 : species < 0.04 ? 3 : species < 0.50 ? 0 : 1];
-    const lobes: { p: WeavePoint; along: number; across: number; height: number; angle: number; salt: number }[] = [];
-    if (needle) {
-      const whorls = 4 + Math.floor(r(6) * 2);
+    const azimuth = r(3) * Math.PI * 2;
+    const phase = Math.floor(r(5) * 3);
+    const root = { x: x + 0.5, y: y + M / 2, z: z + 0.5 };
+    const lobes: { p: WeavePoint; along: number; across: number; height: number; angle: number; salt: number; density?: number }[] = [];
+
+    const toneRoll = r(0);
+    let barkSet = barkPalettes[0];
+    let isBirch = false;
+    let colors = leafColors[0];
+    let h = sz * 2.0;
+    let lean = sz * 0.14 * r(4);
+    let baseRadius = clamp(sz * 0.11, 0.14, 0.32);
+
+    switch (style) {
+      case 'spruce':
+        barkSet = toneRoll < 0.4 ? barkPalettes[1] : barkPalettes[4];
+        colors = leafColors[toneRoll < 0.52 ? 3 : 4];
+        h = sz * (2.6 + r(2) * 0.52);
+        lean = sz * 0.045 * r(4);
+        baseRadius = clamp(sz * 0.095, 0.14, 0.28);
+        break;
+      case 'umbrella':
+        barkSet = toneRoll < 0.65 ? barkPalettes[1] : barkPalettes[5];
+        colors = leafColors[toneRoll < 0.55 ? 3 : toneRoll < 0.82 ? 5 : 0];
+        h = sz * (2.15 + r(2) * 0.46);
+        lean = sz * 0.22 * (0.35 + r(4) * 0.65);
+        baseRadius = clamp(sz * 0.11, 0.15, 0.30);
+        break;
+      case 'cypress':
+        barkSet = barkPalettes[4];
+        colors = leafColors[toneRoll < 0.55 ? 3 : toneRoll < 0.85 ? 4 : 1];
+        h = sz * (2.85 + r(2) * 0.65);
+        lean = sz * 0.035 * r(4);
+        baseRadius = clamp(sz * 0.08, 0.12, 0.22);
+        break;
+      case 'birch':
+        barkSet = barkPalettes[2];
+        isBirch = true;
+        colors = leafColors[toneRoll < 0.62 ? 2 : toneRoll < 0.86 ? 1 : 9];
+        h = sz * (2.1 + r(2) * 0.44);
+        lean = sz * 0.14 * r(4);
+        baseRadius = clamp(sz * 0.075, 0.12, 0.20);
+        break;
+      case 'willow':
+        barkSet = barkPalettes[3];
+        colors = leafColors[toneRoll < 0.72 ? 6 : 2];
+        h = sz * (1.82 + r(2) * 0.36);
+        lean = sz * 0.22 * (0.3 + r(4) * 0.7);
+        baseRadius = clamp(sz * 0.125, 0.16, 0.33);
+        break;
+      case 'blossom':
+        barkSet = toneRoll < 0.5 ? barkPalettes[3] : barkPalettes[0];
+        colors = leafColors[toneRoll < 0.52 ? 7 : toneRoll < 0.80 ? 8 : 11];
+        h = sz * (1.62 + r(2) * 0.34);
+        lean = sz * 0.19 * (0.25 + r(4) * 0.75);
+        baseRadius = clamp(sz * 0.105, 0.14, 0.28);
+        break;
+      case 'maple':
+        barkSet = toneRoll < 0.5 ? barkPalettes[0] : barkPalettes[3];
+        colors = leafColors[toneRoll < 0.48 ? 9 : 10];
+        h = sz * (1.82 + r(2) * 0.40);
+        lean = sz * 0.14 * r(4);
+        baseRadius = clamp(sz * 0.11, 0.14, 0.30);
+        break;
+      default: // oak
+        barkSet = toneRoll < 0.75 ? barkPalettes[0] : barkPalettes[5];
+        colors = leafColors[toneRoll < 0.44 ? 0 : toneRoll < 0.82 ? 1 : 5];
+        h = sz * (1.78 + r(2) * 0.40);
+        lean = sz * 0.14 * r(4);
+        baseRadius = clamp(sz * 0.125, 0.15, 0.34);
+        break;
+    }
+
+    const stem = (t: number, az = azimuth, ln = lean, ht = h): WeavePoint => ({
+      x: root.x + Math.cos(az) * ln * t * t,
+      y: root.y + ht * t,
+      z: root.z + Math.sin(az) * ln * t * t,
+    });
+
+    const drawTrunk = (az: number, ln: number, ht: number, rad: number, roots: number) => {
+      wood(root, stem(0.52, az, ln, ht), rad, rad * 0.68, phase, barkSet, isBirch);
+      wood(stem(0.52, az, ln, ht), stem(0.95, az, ln, ht), rad * 0.68, 0.04, phase, barkSet, isBirch);
+      for (let a = 0; a < roots; a++) {
+        const angle = az + a * (Math.PI * 2 / roots) + r(20 + a) * 0.45;
+        const span = rad * (1.35 + r(24 + a) * 0.75) + M;
+        wood({ ...root, y: root.y + rad * 0.7 },
+          { x: root.x + Math.cos(angle) * span, y: root.y, z: root.z + Math.sin(angle) * span },
+          rad * 0.58, 0.035, phase, barkSet, isBirch);
+      }
+    };
+
+    if (style === 'spruce') {
+      drawTrunk(azimuth, lean, h, baseRadius, 3);
+      const whorls = 6 + Math.floor(r(6) * 3);
       for (let level = 0; level < whorls; level++) {
         const t = level / whorls;
-        const from = stem(0.32 + t * 0.58);
-        for (let arm = 0; arm < 4; arm++) {
+        const from = stem(0.22 + t * 0.68);
+        const arms = t < 0.65 ? 5 : 4;
+        for (let arm = 0; arm < arms; arm++) {
           const id = 40 + level * 19 + arm * 4;
-          const angle = azimuth + level * 0.84 + arm * Math.PI / 2 + (r(id) - 0.5) * 0.6;
-          const reach = size * (0.79 - t * 0.58) * (0.78 + r(id + 1) * 0.4);
+          const angle = azimuth + level * 0.92 + arm * (Math.PI * 2 / arms) + (r(id) - 0.5) * 0.42;
+          const reach = sz * (0.90 - t * 0.66) * (0.84 + r(id + 1) * 0.30);
           const at = (along: number): WeavePoint => ({
             x: from.x + Math.cos(angle) * reach * along,
-            y: from.y + reach * (along * along * 0.30 - along * 0.16),
+            y: from.y + reach * (along * along * 0.26 - along * 0.22),
             z: from.z + Math.sin(angle) * reach * along,
           });
-          wood(from, at(1), 0.09, 0.035, phase);
-          const breadth = clamp(reach * 0.27, 0.14, 0.32);
-          lobes.push({ p: at(0.48), along: Math.max(0.20, reach * 0.36), across: breadth, height: 0.18, angle, salt: salt + id });
-          lobes.push({ p: at(0.87), along: Math.max(0.18, reach * 0.30), across: breadth * 0.76, height: 0.15, angle: angle + 0.14, salt: salt + id + 1 });
+          wood(from, at(0.92), 0.08, 0.035, phase, barkSet);
+          const breadth = clamp(reach * 0.42, 0.22, 0.56);
+          const tierH = clamp(sz * 0.145, 0.24, 0.40);
+          lobes.push({ p: at(0.42), along: Math.max(0.26, reach * 0.46), across: breadth, height: tierH, angle, salt: salt + id, density: 0.84 });
+          lobes.push({ p: at(0.84), along: Math.max(0.22, reach * 0.38), across: breadth * 0.80, height: tierH * 0.85, angle: angle + 0.15, salt: salt + id + 1, density: 0.82 });
         }
+        // Dense inner needle core so the evergreen reads full rather than skeletal.
+        const coreR = clamp(sz * (0.36 - t * 0.22), 0.20, 0.52);
+        lobes.push({ p: { ...from, y: from.y + 0.12 }, along: coreR, across: coreR, height: clamp(sz * 0.18, 0.26, 0.44), angle: azimuth + level, salt: salt + 200 + level, density: 0.86 });
       }
-      lobes.push({ p: stem(0.97), along: 0.18, across: 0.18, height: 0.36, angle: azimuth, salt: salt + 140 });
-    } else {
-      const arms = (garden ? 6 : 5) + Math.floor(r(6) * 2);
+      lobes.push({ p: stem(0.96), along: 0.24, across: 0.24, height: clamp(sz * 0.24, 0.36, 0.60), angle: azimuth, salt: salt + 140, density: 0.86 });
+    } else if (style === 'umbrella') {
+      drawTrunk(azimuth, lean, h * 0.88, baseRadius, 3);
+      const arms = 5 + Math.floor(r(6) * 2);
+      const canopyY = root.y + h * 0.90;
       for (let arm = 0; arm < arms; arm++) {
         const id = 40 + arm * 11;
         const t = arm / arms;
-        const from = stem(0.43 + t * 0.42);
-        const angle = azimuth + arm * 2.39996 + (r(id) - 0.5) * 0.55;
-        const reach = size * (0.83 - t * 0.48) * (0.78 + r(id + 1) * 0.43);
-        const lift = size * (0.23 + r(id + 2) * 0.18);
-        const elbow = { x: from.x + Math.cos(angle) * reach * 0.56, y: from.y + lift * 0.37, z: from.z + Math.sin(angle) * reach * 0.56 };
-        const tip = { x: from.x + Math.cos(angle) * reach, y: from.y + lift, z: from.z + Math.sin(angle) * reach };
-        const forkAngle = angle + (arm % 2 ? -0.8 : 0.8);
-        const fork = { x: elbow.x + Math.cos(forkAngle) * reach * 0.49, y: elbow.y + lift * 0.75, z: elbow.z + Math.sin(forkAngle) * reach * 0.49 };
-        wood(from, elbow, baseRadius * (0.51 - t * 0.21), 0.085, phase);
-        wood(elbow, tip, 0.085, 0.035, phase);
-        wood(elbow, fork, 0.075, 0.035, phase);
-        const pad = clamp(size * (0.19 + r(id + 3) * 0.065), 0.27, garden ? 0.58 : 0.45);
-        lobes.push({ p: tip, along: pad * 1.26, across: pad * 0.91, height: pad * 0.73, angle, salt: salt + id });
-        lobes.push({ p: fork, along: pad, across: pad * 0.83, height: pad * 0.67, angle: forkAngle, salt: salt + id + 1 });
-        if (garden || arm % 2 === 0) {
-          const shoot = { x: lerp(elbow.x, tip.x, 0.45), y: lerp(elbow.y, tip.y, 0.45) + pad * 0.88, z: lerp(elbow.z, tip.z, 0.45) };
-          lobes.push({ p: shoot, along: pad * 0.98, across: pad * 0.81, height: pad * 0.74, angle: angle - 0.52, salt: salt + id + 2 });
+        const from = stem(0.56 + t * 0.28, azimuth, lean, h * 0.88);
+        const angle = azimuth + arm * 2.39996 + (r(id) - 0.5) * 0.45;
+        const reach = sz * (0.95 + r(id + 1) * 0.35);
+        const tip = { x: from.x + Math.cos(angle) * reach, y: canopyY + (r(id + 2) - 0.4) * sz * 0.24, z: from.z + Math.sin(angle) * reach };
+        const mid = { x: lerp(from.x, tip.x, 0.55), y: lerp(from.y, tip.y, 0.45), z: lerp(from.z, tip.z, 0.55) };
+        wood(from, mid, baseRadius * 0.52, 0.085, phase, barkSet);
+        wood(mid, tip, 0.085, 0.04, phase, barkSet);
+        const pad = clamp(sz * (0.34 + r(id + 3) * 0.09), 0.38, 0.88);
+        lobes.push({ p: tip, along: pad * 1.48, across: pad * 1.24, height: pad * 0.44, angle, salt: salt + id, density: 0.84 });
+        lobes.push({ p: { x: lerp(mid.x, tip.x, 0.45), y: tip.y + pad * 0.22, z: lerp(mid.z, tip.z, 0.45) }, along: pad * 1.22, across: pad * 1.05, height: pad * 0.42, angle: angle + 0.7, salt: salt + id + 1, density: 0.82 });
+      }
+      const crown = clamp(sz * 0.44, 0.46, 1.05);
+      const topP = stem(0.95, azimuth, lean, h);
+      lobes.push({ p: { x: topP.x, y: canopyY + crown * 0.35, z: topP.z }, along: crown * 1.45, across: crown * 1.28, height: crown * 0.48, angle: azimuth, salt: salt + 140, density: 0.85 });
+    } else if (style === 'cypress') {
+      drawTrunk(azimuth, lean, h, baseRadius, 3);
+      const tiers = 8 + Math.floor(r(6) * 3);
+      for (let i = 0; i < tiers; i++) {
+        const t = i / (tiers - 1);
+        const p = stem(0.16 + t * 0.80);
+        const profile = Math.sin(Math.pow(t, 0.7) * Math.PI);
+        const rad = clamp(sz * (0.14 + 0.30 * profile), 0.18, 0.72);
+        const ht = clamp(sz * 0.22, 0.32, 0.62);
+        lobes.push({ p, along: rad * 1.08, across: rad * 0.96, height: ht, angle: azimuth + i * 1.1, salt: salt + 40 + i * 5, density: 0.86 });
+        if (profile > 0.45) {
+          for (let q = 0; q < 2; q++) {
+            const ang = azimuth + i * 2.1 + q * Math.PI;
+            const off = rad * 0.48;
+            lobes.push({
+              p: { x: p.x + Math.cos(ang) * off, y: p.y + ht * 0.15, z: p.z + Math.sin(ang) * off },
+              along: rad * 0.72, across: rad * 0.66, height: ht * 0.85, angle: ang, salt: salt + 100 + i * 3 + q, density: 0.82,
+            });
+          }
         }
       }
-      const pad = clamp(size * 0.24, 0.32, garden ? 0.57 : 0.47);
-      lobes.push({ p: stem(0.98), along: pad * 1.25, across: pad * 0.9, height: pad * 0.92, angle: azimuth, salt: salt + 140 });
+      lobes.push({ p: stem(0.98), along: 0.18, across: 0.18, height: clamp(sz * 0.24, 0.35, 0.56), angle: azimuth, salt: salt + 140, density: 0.86 });
+    } else if (style === 'willow') {
+      drawTrunk(azimuth, lean, h * 0.86, baseRadius, 4);
+      const arms = 6 + Math.floor(r(6) * 2);
+      for (let arm = 0; arm < arms; arm++) {
+        const id = 40 + arm * 13;
+        const t = arm / arms;
+        const from = stem(0.46 + t * 0.34, azimuth, lean, h * 0.86);
+        const angle = azimuth + arm * 2.39996 + (r(id) - 0.5) * 0.45;
+        const reach = sz * (0.92 + r(id + 1) * 0.32);
+        const archY = sz * (0.34 + r(id + 2) * 0.18);
+        const elbow = { x: from.x + Math.cos(angle) * reach * 0.55, y: from.y + archY, z: from.z + Math.sin(angle) * reach * 0.55 };
+        const tip = { x: from.x + Math.cos(angle) * reach, y: from.y + archY * 0.62, z: from.z + Math.sin(angle) * reach };
+        wood(from, elbow, baseRadius * 0.48, 0.08, phase, barkSet);
+        wood(elbow, tip, 0.08, 0.035, phase, barkSet);
+        const pad = clamp(sz * 0.26, 0.32, 0.62);
+        const drape = clamp(sz * (0.50 + r(id + 3) * 0.22), 0.68, 1.35);
+        // Arching crown pad + hanging vertical curtain fronds.
+        lobes.push({ p: elbow, along: pad * 1.25, across: pad * 1.0, height: pad * 0.72, angle, salt: salt + id });
+        lobes.push({ p: { x: tip.x, y: tip.y - drape * 0.42, z: tip.z }, along: pad * 0.64, across: pad * 0.58, height: drape, angle, salt: salt + id + 1, density: 0.74 });
+        const midF = { x: lerp(elbow.x, tip.x, 0.52), y: lerp(elbow.y, tip.y, 0.52) - drape * 0.34, z: lerp(elbow.z, tip.z, 0.52) };
+        lobes.push({ p: midF, along: pad * 0.58, across: pad * 0.54, height: drape * 0.85, angle: angle + 0.5, salt: salt + id + 2, density: 0.74 });
+      }
+      const crown = clamp(sz * 0.34, 0.40, 0.78);
+      lobes.push({ p: stem(0.95, azimuth, lean, h), along: crown * 1.35, across: crown * 1.20, height: crown * 0.82, angle: azimuth, salt: salt + 140 });
+    } else if (style === 'birch') {
+      const stems = r(7) < 0.45 ? 2 : 1;
+      for (let st = 0; st < stems; st++) {
+        const az = st === 0 ? azimuth : azimuth + 2.5 + r(8) * 1.3;
+        const ln = st === 0 ? lean : sz * (0.24 + r(9) * 0.14);
+        const ht = st === 0 ? h : h * (0.76 + r(10) * 0.14);
+        const rad = st === 0 ? baseRadius : baseRadius * 0.76;
+        drawTrunk(az, ln, ht, rad, st === 0 ? 3 : 2);
+        const arms = st === 0 ? 6 : 4;
+        for (let arm = 0; arm < arms; arm++) {
+          const id = 40 + st * 70 + arm * 11;
+          const t = arm / arms;
+          const from = stem(0.42 + t * 0.46, az, ln, ht);
+          const angle = az + arm * 2.39996 + (r(id) - 0.5) * 0.55;
+          const reach = sz * (0.64 - t * 0.32) * (0.82 + r(id + 1) * 0.36);
+          const lift = sz * (0.28 + r(id + 2) * 0.20);
+          const tip = { x: from.x + Math.cos(angle) * reach, y: from.y + lift, z: from.z + Math.sin(angle) * reach };
+          wood(from, tip, rad * 0.42, 0.035, phase, barkSet, true);
+          const pad = clamp(sz * (0.24 + r(id + 3) * 0.08), 0.30, 0.64);
+          lobes.push({ p: tip, along: pad * 1.18, across: pad * 0.96, height: pad * 0.82, angle, salt: salt + id, density: 0.76 });
+          if (arm % 2 === 0) {
+            lobes.push({ p: { x: lerp(from.x, tip.x, 0.55), y: lerp(from.y, tip.y, 0.55) + pad * 0.45, z: lerp(from.z, tip.z, 0.55) }, along: pad * 0.92, across: pad * 0.84, height: pad * 0.78, angle: angle + 0.6, salt: salt + id + 1, density: 0.74 });
+          }
+        }
+        const pad = clamp(sz * 0.28, 0.34, 0.66);
+        lobes.push({ p: stem(0.97, az, ln, ht), along: pad * 1.15, across: pad * 1.0, height: pad * 0.95, angle: az, salt: salt + 140 + st, density: 0.78 });
+      }
+    } else {
+      // Spreading canopy archetypes: oak (full rounded dome), blossom (wide flat-layered clouds),
+      // maple (tiered spreading/ascending autumn crown).
+      const isBlossom = style === 'blossom';
+      const isMaple = style === 'maple';
+      drawTrunk(azimuth, lean, h, baseRadius, isBlossom ? 3 : 4);
+      const arms = (garden ? 7 : 6) + Math.floor(r(6) * 2);
+      for (let arm = 0; arm < arms; arm++) {
+        const id = 40 + arm * 11;
+        const t = arm / arms;
+        const from = stem((isBlossom ? 0.34 : 0.38) + t * 0.44);
+        const angle = azimuth + arm * 2.39996 + (r(id) - 0.5) * 0.52;
+        const reach = sz * ((isBlossom ? 0.96 : 0.88) - t * 0.46) * (0.80 + r(id + 1) * 0.38);
+        const lift = sz * ((isBlossom ? 0.18 : isMaple ? 0.30 : 0.25) + r(id + 2) * 0.18);
+        const elbow = { x: from.x + Math.cos(angle) * reach * 0.55, y: from.y + lift * 0.38, z: from.z + Math.sin(angle) * reach * 0.55 };
+        const tip = { x: from.x + Math.cos(angle) * reach, y: from.y + lift, z: from.z + Math.sin(angle) * reach };
+        const forkAngle = angle + (arm % 2 ? -0.78 : 0.78);
+        const fork = { x: elbow.x + Math.cos(forkAngle) * reach * 0.52, y: elbow.y + lift * 0.76, z: elbow.z + Math.sin(forkAngle) * reach * 0.52 };
+        wood(from, elbow, baseRadius * (0.52 - t * 0.20), 0.085, phase, barkSet);
+        wood(elbow, tip, 0.085, 0.035, phase, barkSet);
+        wood(elbow, fork, 0.075, 0.035, phase, barkSet);
+        const pad = clamp(sz * (0.27 + r(id + 3) * 0.08), 0.35, garden ? 0.76 : 0.82);
+        const hRatio = isBlossom ? 0.58 : isMaple ? 0.72 : 0.80;
+        const wRatio = isBlossom ? 1.15 : 1.02;
+        lobes.push({ p: tip, along: pad * 1.32, across: pad * wRatio, height: pad * hRatio, angle, salt: salt + id, density: 0.81 });
+        lobes.push({ p: fork, along: pad * 1.10, across: pad * 0.92, height: pad * hRatio, angle: forkAngle, salt: salt + id + 1, density: 0.80 });
+        const shoot = { x: lerp(elbow.x, tip.x, 0.45), y: lerp(elbow.y, tip.y, 0.45) + pad * 0.65, z: lerp(elbow.z, tip.z, 0.45) };
+        lobes.push({ p: shoot, along: pad * 1.05, across: pad * 0.90, height: pad * (hRatio + 0.06), angle: angle - 0.52, salt: salt + id + 2, density: 0.82 });
+      }
+      const topPad = clamp(sz * 0.34, 0.42, garden ? 0.82 : 0.88);
+      lobes.push({
+        p: stem(0.96), along: topPad * 1.34, across: topPad * 1.12,
+        height: topPad * (isBlossom ? 0.68 : 0.90), angle: azimuth, salt: salt + 140, density: 0.82,
+      });
     }
-    for (const lobe of lobes) foliage(lobe.p, lobe.along, lobe.across, lobe.height, lobe.angle, colors, lobe.salt);
+    for (const lobe of lobes) foliage(lobe.p, lobe.along, lobe.across, lobe.height, lobe.angle, colors, lobe.salt, lobe.density);
   };
 
   // -------------------------------------------------------------------------
@@ -3536,7 +4065,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   }
 
   // -------------------------------------------------------------------------
-  // 7. Forests, meadows and street trees.
+  // 7. Forests, meadows and street trees (ecologically zoned & avenue-themed).
   // -------------------------------------------------------------------------
   if (forest > 0.04) {
     const CELL = world.wrapped ? 4 : 5;
@@ -3548,33 +4077,67 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         const r = (s: number) => hash(ax, bz, s, seed);
         const tx = Math.floor((gx + 0.15 + r(50) * 0.7) * CELL);
         const tz = Math.floor((gz + 0.15 + r(52) * 0.7) * CELL);
-        if (!near(tx, tz, 4)) continue;
+        if (!near(tx, tz, 7)) continue;
         const district = world.district(tx, tz);
         const dens = [0.92, 0.6, 0.44, 0.24][district] * forest * densityScale;
         if (r(51) > dens) continue;
         const i = rIdx(tx, tz);
         if (i >= 0 && rmask[i] & (BIT_EXP | BIT_ART | BIT_BUFFER | BIT_BUILD | BIT_PYLON)) continue;
         const h = terrainAt(tx, tz);
-        if (h < WATER + 1 || h + 12 >= ceiling) continue;
+        if (h < WATER + 1 || h + 14 >= ceiling) continue;
         if (inCrop(tx, tz)) {
           const top = cells[(tx - ox) + (tz - oz) * width + h * layer];
           if (!terrainId[top] || top === sandId || top === bedId) continue;
           const ti = (tx - ox + 1) + (tz - oz + 1) * TW;
           if (Math.hypot(tf[ti + 1] - tf[ti - 1], tf[ti + TW] - tf[ti - TW]) * 0.5 > 1.1) continue;
         } else if (world.wrapped) continue; // The halo supplies all trees that can reach the output.
-        const coni = h > 30 || world.detail(tx, tz, 70, 53) > 0.66;
-        const size = 1.6 + r(53) * 1.9;
-        plantTree(tx, h + 1, tz, coni ? size * 0.9 : size, 54, coni, false);
+        const grove = world.detail(tx, tz, 95, 55);
+        const pocket = world.detail(tx, tz, 46, 57);
+        const pick = r(56);
+        let style: TreeStyle;
+        if (h <= WATER + 5) {
+          style = pick < 0.38 ? 'willow' : pick < 0.66 ? 'birch' : pick < 0.86 ? 'oak' : pick < 0.94 ? 'blossom' : 'maple';
+        } else if (h >= 30) {
+          style = grove > 0.58
+            ? (pick < 0.44 ? 'spruce' : pick < 0.72 ? 'umbrella' : pick < 0.88 ? 'cypress' : 'birch')
+            : (pick < 0.30 ? 'umbrella' : pick < 0.56 ? 'spruce' : pick < 0.74 ? 'birch' : pick < 0.88 ? 'cypress' : 'maple');
+        } else if (pocket > 0.72) {
+          // Scenic seasonal & flowering pockets across parks and hills.
+          style = pick < 0.42 ? 'maple' : pick < 0.74 ? 'blossom' : pick < 0.90 ? 'birch' : 'umbrella';
+        } else if (grove > 0.62) {
+          // Conifer & stone-pine ridge woodland.
+          style = pick < 0.32 ? 'umbrella' : pick < 0.58 ? 'spruce' : pick < 0.78 ? 'cypress' : pick < 0.92 ? 'oak' : 'birch';
+        } else if (grove < 0.34) {
+          // Bright birch, oak & meadow woodland.
+          style = pick < 0.36 ? 'birch' : pick < 0.68 ? 'oak' : pick < 0.82 ? 'maple' : pick < 0.92 ? 'blossom' : 'willow';
+        } else {
+          // Diverse mixed eco-forest.
+          style = pick < 0.28 ? 'oak' : pick < 0.46 ? 'birch' : pick < 0.62 ? 'umbrella' : pick < 0.74 ? 'spruce'
+            : pick < 0.84 ? 'cypress' : pick < 0.92 ? 'maple' : 'blossom';
+        }
+        // Multi-story maturity distribution: saplings, mid-canopy, and tall mature crowns.
+        const maturity = r(53);
+        const baseSize = maturity < 0.22 ? 1.15 + r(55) * 0.60
+          : maturity < 0.82 ? 1.80 + r(55) * 1.05
+          : 2.85 + r(55) * 0.55;
+        const sizeScale = style === 'cypress' ? 0.92 : style === 'spruce' ? 0.94 : style === 'willow' ? 0.90 : 1.0;
+        plantTree(tx, h + 1, tz, baseSize * sizeScale, 54, style, false);
       }
     }
   }
+  const boulevardStyles: TreeStyle[] = ['oak', 'maple', 'blossom', 'birch', 'umbrella', 'cypress'];
   for (const d of decks) {
     if (d.kind !== 'art') continue;
     const mode = world.deckMode(d);
     const L = d.pts[d.pts.length - 1].s;
+    const [, saStr, sbStr] = d.id.split(':');
+    const themeIdx = Math.floor(hash(world.artXKey(Number(saStr)), world.artZKey(Number(sbStr)), 163, seed) * boulevardStyles.length);
+    const primaryStyle = boulevardStyles[themeIdx];
+    const secondaryStyle = boulevardStyles[(themeIdx + 2) % boulevardStyles.length];
     for (let s = 22; s < L - 22; s += 10) {
       const k = Math.round(s);
       if (mode[k] !== MODE_GRADE && mode[k] !== MODE_CUT) continue;
+      if (nearTunnel(mode, k, 5)) continue;
       const p = d.pts[k];
       if (!near(p.x, p.z, 14)) continue;
       if (mod(s - 15, 30) < 3) continue;
@@ -3583,14 +4146,20 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         const i = rIdx(x, z);
         if (i >= 0 && rmask[i] & (BIT_EXP | BIT_BUILD)) continue;
         if (!inCrop(x, z)) continue;
-        const y = deckY(p.h, 'art');
+        const h8 = slopeH8(p.h, 'art');
+        const y = h8 >> 3;
+        const sub = h8 & 7;
         if (cells[(x - ox) + (z - oz) * width + y * layer] !== sidewalkId) continue;
-        put(x, y, z, grassTopId);
-        plantTree(x, y + 1, z, 1.3 + positionHash(x, z, 160) * 0.5, 161);
-        for (let s = 0; s < 8; s++) {
-          for (const edge of [0, 7]) {
-            microFace(x, y, z, 4, s, edge, trimMetal);
-            microFace(x, y, z, 4, edge, s, trimMetal);
+        const streetStyle = positionHash(x, z, 162) < 0.74 ? primaryStyle : secondaryStyle;
+        const streetSize = (1.42 + positionHash(x, z, 160) * 0.62) * (streetStyle === 'cypress' ? 0.90 : 1.0);
+        if (sub === 0) put(x, y, z, grassTopId);
+        plantTree(x, y + 1 + sub * M, z, streetSize, 161, streetStyle, true);
+        if (sub === 0) {
+          for (let q = 0; q < 8; q++) {
+            for (const edge of [0, 7]) {
+              microFace(x, y, z, 4, q, edge, trimMetal);
+              microFace(x, y, z, 4, edge, q, trimMetal);
+            }
           }
         }
       }
@@ -3930,7 +4499,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       if (d.kind === 'art') {
         for (let s = 20, side = 1; s < L - 18; s += 30, side = -side) {
           const k = Math.round(s);
-          if (mode[k] === MODE_TUNNEL) continue;
+          if (nearTunnel(mode, k, 5)) continue;
           const p = d.pts[k];
           if (!near(p.x, p.z, 13)) continue;
           const rx = -p.tz, rz = p.tx;
@@ -3945,7 +4514,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
       } else if (d.kind === 'exp') {
         for (let s = 21; s < L; s += 42) {
           const k = Math.round(s);
-          if (mode[k] === MODE_TUNNEL) continue;
+          if (nearTunnel(mode, k, 5)) continue;
           const p = d.pts[k];
           if (!near(p.x, p.z, 4)) continue;
           const h8 = slopeH8(p.h, 'exp');
@@ -3981,7 +4550,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         if ((degree.get(nodeKey(d, e)) ?? 0) < 3) continue;
         const s = e === 0 ? 15.5 : L - 15.5;
         const k = Math.round(s);
-        if (modes[di][k] === MODE_TUNNEL) continue;
+        if (nearTunnel(modes[di], k, 5)) continue;
         const p = d.pts[k];
         if (!near(p.x, p.z, 10)) continue;
         const rx = -p.tz, rz = p.tx;

@@ -37,4 +37,8 @@ test('nature and default offline fixtures select green terrain instead of silent
     assert.equal(session.token, '');
     assert.equal(session.player.start_y_cm, 1800);
   }
+  const skyweave = offlineSession('skyweave');
+  assert.equal(skyweave.world.terrain_generator_version, 14);
+  assert.equal(skyweave.world.seed, 42);
+  assert.equal(skyweave.token, '');
 });
