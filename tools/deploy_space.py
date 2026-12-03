@@ -208,7 +208,9 @@ def container_command(environment, role, image, config, data, release):
     return [
         "docker", "run", "-d", "--name", f"{settings['prefix']}-{role}",
         "--restart", "unless-stopped", "--network", "host", "--read-only",
-        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--memory", "1g", "--cpus", "2",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        # The development API runs dense terrain bakes in a child process.
+        "--memory", "2g" if environment == "dev" and role == "api" else "1g", "--cpus", "2",
         "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
         "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
         "--label", f"entropydrop.space.environment={environment}",

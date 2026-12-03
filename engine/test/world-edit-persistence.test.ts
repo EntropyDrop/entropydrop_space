@@ -380,7 +380,7 @@ test('a server size rejection splits the same durable outbox instead of dropping
   assert.equal(persistence.getSyncStatus().pendingMutations, 0);
 });
 
-test('restored legacy outbox batches are repartitioned to the current spatial limits', async () => {
+test('restored unsubmitted batches are repartitioned to the current spatial limits', async () => {
   const storage = new MemoryStorage();
   const worldId = 'restored-spatial-outbox-world';
   const originalBatchId = '00000000-0000-4000-8000-000000000001';
@@ -399,6 +399,7 @@ test('restored legacy outbox batches are repartitioned to the current spatial li
       })),
       dedupeEpoch: 0,
       createdAtMs: null,
+      submitted: false,
     }],
   }));
   const sent: { batchId: string; mutations: any[] }[] = [];
@@ -421,9 +422,53 @@ test('restored legacy outbox batches are repartitioned to the current spatial li
   assert.notEqual(sent[1].batchId, originalBatchId);
 });
 
+for (const submitted of [true, undefined, false]) {
+  test(`a restored batch respects the lower limit only when known to be unsent (${submitted})`, async () => {
+    const storage = new MemoryStorage();
+    const worldId = 'changed-batch-limit';
+    const batchId = '00000000-0000-4000-8000-000000000001';
+    const mutations = Array.from({ length: 512 }, (_, index) => ({
+      kind: 'set_micro', mx: index % 128, my: 640 + Math.floor(index / 128), mz: 1, color: index,
+    }));
+    const createdAtMs = Date.now();
+    storage.setItem(worldEditStorageKey(worldId), JSON.stringify({
+      version: 3, worldId, pendingBatches: [{ batchId, mutations, dedupeEpoch: 1, createdAtMs, submitted }],
+    }));
+    const sent: { id: string; length: number }[] = [];
+    let resyncs = 0;
+    const persistence = new WorldEditPersistence({
+      worldId, storage, saveDelayMs: 0,
+      onResyncRequired: () => { resyncs++; },
+      remote: {
+        chunks: [{ chunk_x: 0, chunk_z: 0, revision: 2, standard: [], micro: [[127, 643, 1, 0xabcdef]] }],
+        maxBatchMutations: 256,
+        async sendBatch(id, edits, metadata) {
+          if (id === batchId) assert.deepEqual(metadata, { dedupeEpoch: 1, createdAtMs });
+          sent.push({ id, length: edits.length });
+          if (submitted !== false) {
+            assert.deepEqual(edits, mutations, 'the original receipt covers the complete request');
+            assert.equal(id, batchId, 'a suffix with a fresh ID would reapply committed edits');
+          }
+          return {
+            applied: edits.length,
+            chunks: [{ chunk_x: 0, chunk_z: 0, revision: submitted === false ? 3 : 1 }],
+          };
+        },
+      },
+    });
+    await waitFor(() => persistence.getSyncStatus().pendingMutations === 0);
+    assert.deepEqual(sent.map(item => item.length), submitted === false ? [256, 256] : [512]);
+    assert.equal(sent[0].id, batchId);
+    assert.equal(new Set(sent.map(item => item.id)).size, sent.length);
+    assert.equal(storage.getItem(persistence.storageKey), null);
+    if (submitted !== false) await waitFor(() => resyncs === 1);
+    else assert.equal(resyncs, 0);
+  });
+}
+
 test('remote persistence stores only the durable outbox, not acknowledged world snapshots', async () => {
   const storage = new MemoryStorage();
-  let releaseSend: () => void = () => {};
+  let releaseSend: (() => void) | undefined;
   const persistence = new WorldEditPersistence({
     worldId: 'outbox-only-world',
     storage,
@@ -443,13 +488,14 @@ test('remote persistence stores only the durable outbox, not acknowledged world 
   });
 
   persistence.recordStandard(2, 80, 1, BlockTypes.COLOR_BLOCK, 0x123456);
-  await waitFor(() => storage.getItem(worldEditStorageKey('outbox-only-world')) !== null);
+  await waitFor(() => releaseSend !== undefined);
   const cached = JSON.parse(storage.getItem(worldEditStorageKey('outbox-only-world'))!);
 
   assert.equal(cached.standard, undefined);
   assert.equal(cached.micro, undefined);
   assert.equal(cached.pendingBatches.length, 1);
   assert.equal(cached.pendingBatches[0].dedupeEpoch, 1);
+  assert.equal(cached.pendingBatches[0].submitted, true);
   assert.equal(typeof cached.pendingBatches[0].createdAtMs, 'number');
   releaseSend?.();
 });
@@ -498,14 +544,39 @@ test('remote outbox exposes high-water backpressure for bulk edit producers', ()
     }
   });
 
-  for (let index = 0; index < 4_096; index++) {
+  for (let index = 0; index < 16_384; index++) {
     persistence.recordStandard(index, 82, 14, BlockTypes.COLOR_BLOCK, index);
   }
 
   const status = persistence.getSyncStatus();
-  assert.equal(status.pendingMutations, 4_096);
-  assert.equal(status.pendingBatches, 16);
+  assert.equal(status.pendingMutations, 16_384);
+  assert.equal(status.pendingBatches, 64);
   assert.equal(status.backpressured, true);
+});
+
+test('remote terrain mutations honor server-negotiated maxBatchMutations up to 1024', async () => {
+  const storage = new MemoryStorage();
+  const sent: { batchId: string; mutations: any[] }[] = [];
+  const persistence = new WorldEditPersistence({
+    worldId: 'remote-batch-1024-world',
+    storage,
+    saveDelayMs: 0,
+    remote: {
+      chunks: [],
+      maxBatchMutations: 1_024,
+      async sendBatch(batchId, mutations) {
+        sent.push({ batchId, mutations: structuredClone(mutations) });
+      }
+    }
+  });
+
+  for (let index = 0; index < 1_025; index++) {
+    persistence.recordMicro(index % 128, 80 + Math.floor(index / 128), 10, index);
+  }
+  await waitFor(() => sent.length === 2);
+
+  assert.deepEqual(sent.map(batch => batch.mutations.length), [1_024, 1]);
+  assert.equal(new Set(sent.map(batch => batch.batchId)).size, 2);
 });
 
 test('remote terrain outbox waits for IndexedDB durability before transmission', async () => {

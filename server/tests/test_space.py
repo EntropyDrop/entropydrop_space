@@ -825,13 +825,15 @@ def test_terrain_edits_mark_their_surface_zone_snapshot_dirty(client, db):
     assert trailer[18 + count * 15:18 + count * 15 + 4] == b'VXL7'
 
 
-def test_space_terrain_batch_rejects_more_than_256_mutations(client, db):
+def test_space_terrain_batch_rejects_more_than_max_mutations(client, db):
     user = _user(db, "space-limit-001", "https://cdn.entropydrop.com/skins/limit.png")
     app.dependency_overrides[get_current_user] = lambda: user
-    world_id = client.post("/space/api/v2/bootstrap").json()["world"]["id"]
+    bootstrap = client.post("/space/api/v2/bootstrap").json()
+    assert bootstrap["max_terrain_batch_mutations"] == space_router.MAX_TERRAIN_MUTATIONS_PER_BATCH == 1024
+    world_id = bootstrap["world"]["id"]
     mutations = [
-        {"kind": "set_standard", "x": index, "y": 80, "z": 20, "block": 1, "color": 0x123456}
-        for index in range(257)
+        {"kind": "set_standard", "x": index % 16, "y": 80 + (index // 16), "z": 20, "block": 1, "color": 0x123456}
+        for index in range(space_router.MAX_TERRAIN_MUTATIONS_PER_BATCH + 1)
     ]
 
     response = client.post(
@@ -842,6 +844,33 @@ def test_space_terrain_batch_rejects_more_than_256_mutations(client, db):
     assert response.status_code == 422
     assert db.query(SpaceChunkSnapshot).count() == 0
     assert db.query(SpaceTerrainMutationBatch).count() == 0
+
+
+def test_retrying_a_large_terrain_batch_returns_its_receipt_without_reapplying(client, db):
+    user = _user(db, "space-large-batch-retry", None)
+    app.dependency_overrides[get_current_user] = lambda: user
+    world_id = client.post("/space/api/v2/bootstrap").json()["world"]["id"]
+    base = f"/space/api/v2/worlds/{world_id}/terrain-edits"
+    large_batch = {
+        "batch_id": str(uuid.uuid4()),
+        "mutations": [
+            {"kind": "set_micro", "mx": index % 128, "my": 1960 + index // 128, "mz": 1, "color": 1}
+            for index in range(512)
+        ],
+    }
+    applied = client.post(f"{base}/batches", json=large_batch)
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["applied"] == 512
+
+    latest = {**large_batch["mutations"][-1], "color": 7}
+    newer = client.post(f"{base}/batches", json={"batch_id": str(uuid.uuid4()), "mutations": [latest]})
+    assert newer.status_code == 200, newer.text
+
+    retried = client.post(f"{base}/batches", json=large_batch)
+    assert retried.status_code == 200, retried.text
+    assert retried.json() == applied.json()
+    micro = client.get(base).json()["chunks"][0]["micro"]
+    assert [edit[3] for edit in micro if edit[:3] == [latest["mx"], latest["my"], latest["mz"]]] == [7]
 
 
 def test_space_terrain_quota_counts_effective_changes_once(client, db, monkeypatch):

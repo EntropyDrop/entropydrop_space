@@ -41,6 +41,7 @@ RUNTIME_TERRAIN_GENERATORS = {2, 3, 4, 5, 6, 7, 8}
 
 logger = logging.getLogger(__name__)
 _generation_thread_lock = threading.Lock()
+_generation_job_lock = threading.Lock()
 _generation_thread: threading.Thread | None = None
 
 _GRAD3 = (
@@ -184,7 +185,8 @@ def _terrain_runtime_payload(mode: str, seed: int, version: int, x: int, z: int,
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"terrain surface runtime failed: {result.stderr.decode('utf-8', 'replace')[:500]}"
+            f"terrain surface runtime failed ({mode} {x},{z}, exit {result.returncode}): "
+            f"{result.stderr.decode('utf-8', 'replace')[:500]}"
         )
     expected = (512 * 512 * SURFACE_RECORD_BYTES if mode == 'zone' else
                 16 * 256 * 16 * 4 * (len(chunks) if mode == 'chunks' else 1))
@@ -579,6 +581,13 @@ def _generate_claimed_surface_zone(db, world: SurfaceWorld, zone_x: int, zone_z:
 
 
 def generate_next_surface_zone() -> bool:
+    # The periodic job and a manifest-triggered warmup share the same API
+    # memory limit. Run at most one terrain generator in that process.
+    with _generation_job_lock:
+        return _generate_next_surface_zone()
+
+
+def _generate_next_surface_zone() -> bool:
     db = SessionLocal()
     try:
         worlds = [SurfaceWorld.capture(world) for world in db.query(models.SpaceWorld).filter(

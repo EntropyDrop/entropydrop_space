@@ -1,5 +1,6 @@
 import { mainSiteUrl, spaceLoginUrl } from './SpaceSiteLinks.ts';
 import {
+  MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS,
   TERRAIN_DECORATION_REJECTIONS,
   type TerrainEditChunk,
   type TerrainMutation,
@@ -69,6 +70,7 @@ export const DEFAULT_PLAYER_SKIN_URL = new URL('../../skin_D2A9EB7A.png', import
 export interface SpaceBootstrapPayload {
   protocol_version: 2;
   max_online_players: number;
+  max_terrain_batch_mutations?: number;
   queue_enabled: true;
   websocket_url: string;
   world: {
@@ -429,8 +431,12 @@ export async function loadTerrainEditRemote(
   worldId: string,
   fetchImpl: typeof fetch = fetch,
   _latencyMonitor?: LatencyMonitor,
-  initialArea?: TerrainStreamArea
+  initialArea?: TerrainStreamArea,
+  maxBatchMutationsInput?: number
 ): Promise<WorldEditRemote> {
+  const maxBatchMutations = Number.isInteger(maxBatchMutationsInput) && (maxBatchMutationsInput as number) >= 1
+    ? Math.min(MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS, maxBatchMutationsInput as number)
+    : 256;
   const baseUrl = `${apiOrigin}/space/api/v2/worlds/${encodeURIComponent(worldId)}/terrain-edits`;
   const retryUrl = typeof window === 'undefined' ? '/' : window.location.href;
   const areaRequests = new Map<string, Promise<TerrainEditChunk[]>>();
@@ -540,10 +546,13 @@ export async function loadTerrainEditRemote(
 
   return {
     chunks,
+    maxBatchMutations,
     loadArea,
     async sendBatch(batchId: string, mutations: TerrainMutation[], metadata) {
-      if (mutations.length < 1 || mutations.length > 256) {
-        throw new Error('Space terrain mutation batches must contain 1-256 operations.');
+      // The advertised limit sizes new batches. Retry intact so a compatible
+      // server can return the receipt even when the advertised limit changed.
+      if (mutations.length < 1 || mutations.length > MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS) {
+        throw new Error(`Space terrain mutation batches must contain 1-${MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS} operations.`);
       }
       const requestBody: Record<string, unknown> = { batch_id: batchId, mutations };
       if (metadata?.dedupeEpoch === 1 && Number.isFinite(Number(metadata.createdAtMs))) {
@@ -562,7 +571,10 @@ export async function loadTerrainEditRemote(
       if (!response.ok) {
         const body = await readJsonResponse<any>(response, MAX_SPACE_API_RESPONSE_BYTES).catch(() => null);
         const detail = body?.detail;
-        const code = detail?.code || `HTTP_${response.status}`;
+        const legacyBatchLimit = response.status === 422 && mutations.length > maxBatchMutations
+          && Array.isArray(detail) && detail.some(issue => issue?.type === 'too_long'
+            && Array.isArray(issue.loc) && issue.loc.at(-1) === 'mutations');
+        const code = detail?.code || (legacyBatchLimit ? 'TERRAIN_BATCH_LIMIT_UNCONFIRMED' : `HTTP_${response.status}`);
         const error: Error & { code?: string; retryAfterMs?: number; permanent?: boolean } = new Error(
           detail?.message || `Space terrain batch was not accepted: ${code}`
         );
@@ -740,7 +752,8 @@ async function completeOnlineSpace(
       payload.world.id,
       fetch,
       latencyMonitor,
-      initialTerrainStreamArea(payload.player)
+      initialTerrainStreamArea(payload.player),
+      payload.max_terrain_batch_mutations
     );
   } catch (error) {
     latencyMonitor.stop();

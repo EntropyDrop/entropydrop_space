@@ -33,7 +33,10 @@ router = APIRouter(prefix="/space/api/v2", tags=["space"])
 # Gameplay endpoints have separate budgets based on their actual call cadence.
 SPACE_HIGH_FREQ_RATE_LIMIT = "180/minute; 10000/hour; 100000/day"
 SPACE_SURFACE_RATE_LIMIT = "1200/minute; 30000/hour; 150000/day"
-SPACE_TERRAIN_WRITE_RATE_LIMIT = "120/minute; 5000/hour; 100000/day"
+SPACE_TERRAIN_WRITE_RATE_LIMIT = development_limit(
+    "240/minute; 10000/hour; 200000/day",
+    "360/minute; 15000/hour; 300000/day",
+)
 SPACE_BOOTSTRAP_RATE_LIMIT = development_limit(
     "10/minute; 100/hour", "60/minute; 1000/hour"
 )
@@ -47,7 +50,7 @@ SPACE_POSITION_RATE_LIMIT = "30/minute; 300/hour"
 SPACE_CHUNK_SIZE = 16
 SPACE_WORLD_HEIGHT = 256
 from space.voxel_grid import MICRO_DIVISIONS as SPACE_MICRO_DIVISIONS
-MAX_TERRAIN_MUTATIONS_PER_BATCH = 256
+MAX_TERRAIN_MUTATIONS_PER_BATCH = 1_024
 MAX_CHUNK_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_SNAPSHOT_PAGE_SIZE = 256
 MAX_TERRAIN_AOI_RADIUS_CHUNKS = 64
@@ -104,6 +107,7 @@ class SpacePlayerResponse(BaseModel):
 class SpaceBootstrapResponse(BaseModel):
     protocol_version: int
     max_online_players: int
+    max_terrain_batch_mutations: int = MAX_TERRAIN_MUTATIONS_PER_BATCH
     queue_enabled: bool
     websocket_url: str
     world: SpaceWorldResponse
@@ -845,6 +849,7 @@ def bootstrap_space(
     return {
         "protocol_version": 2,
         "max_online_players": world_player_capacity(world.max_online_players),
+        "max_terrain_batch_mutations": MAX_TERRAIN_MUTATIONS_PER_BATCH,
         "queue_enabled": True,
         "websocket_url": settings.SPACE_WS_URL,
         "world": {

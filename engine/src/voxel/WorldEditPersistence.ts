@@ -20,19 +20,20 @@ import {
 
 const STORAGE_SCHEMA_VERSION = 3;
 const STORAGE_PREFIX = 'space.world-edits.v3';
-const DEFAULT_SAVE_DELAY_MS = 75;
+const DEFAULT_SAVE_DELAY_MS = 150;
 // A subdivision spans several batches. Drain its queued suffix after each ACK;
 // the initial save delay still coalesces clicks, and failures retain retry backoff.
 const DEFAULT_REMOTE_BATCH_DELAY_MS = 0;
 const REMOTE_RETRY_DELAY_MS = 2_000;
 const MAX_TRANSIENT_REMOTE_RETRY_DELAY_MS = 30_000;
 const MAX_SERVER_RETRY_DELAY_MS = 24 * 60 * 60 * 1_000;
-const MAX_MUTATIONS_PER_BATCH = 256;
+const DEFAULT_MAX_MUTATIONS_PER_BATCH = 256;
+export const MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS = 1_024;
 const MAX_CHUNKS_PER_BATCH = 16;
 const MAX_ZONES_PER_BATCH = 4;
 const SURFACE_ZONE_SIZE_CHUNKS = 32;
-const OUTBOX_HIGH_WATER_MUTATIONS = 4_096;
-const OUTBOX_LOW_WATER_MUTATIONS = 2_048;
+const OUTBOX_HIGH_WATER_MUTATIONS = 16_384;
+const OUTBOX_LOW_WATER_MUTATIONS = 8_192;
 const MAX_STORED_STANDARD_EDITS = 250_000;
 const MAX_STORED_MICRO_EDITS = 500_000;
 
@@ -70,6 +71,8 @@ export interface TerrainEditChunk {
 
 export interface WorldEditRemote {
   chunks: TerrainEditChunk[];
+  /** Advertised size for new batches. Recovery retries the original batch size. */
+  maxBatchMutations?: number;
   loadArea?(
     centerChunkX: number,
     centerChunkZ: number,
@@ -110,6 +113,7 @@ export interface WorldEditPersistenceOptions {
   storage?: WorldEditStorage | null;
   saveDelayMs?: number;
   remoteBatchDelayMs?: number;
+  maxMutationsPerBatch?: number;
   remote?: WorldEditRemote | null;
   onSyncStatus?: (status: WorldEditSyncStatus) => void;
   onResyncRequired?: () => void;
@@ -177,6 +181,7 @@ interface PersistedMutationBatch {
   mutations: TerrainMutation[];
   dedupeEpoch: number;
   createdAtMs: number | null;
+  submitted: boolean;
 }
 
 function standardKey(x: number, y: number, z: number) {
@@ -306,6 +311,7 @@ export class WorldEditPersistence {
   private readonly storage: WorldEditStorage | null;
   private readonly saveDelayMs: number;
   private readonly remoteBatchDelayMs: number;
+  private readonly maxMutationsPerBatch: number;
   private readonly remote: WorldEditRemote | null;
   private readonly onSyncStatus: ((status: WorldEditSyncStatus) => void) | null;
   private readonly onResyncRequired: (() => void) | null;
@@ -349,6 +355,10 @@ export class WorldEditPersistence {
     this.remoteBatchDelayMs = Number.isFinite(configuredRemoteBatchDelay)
       ? Math.max(0, configuredRemoteBatchDelay)
       : DEFAULT_REMOTE_BATCH_DELAY_MS;
+    const configuredMaxBatch = Number(options.maxMutationsPerBatch ?? options.remote?.maxBatchMutations);
+    this.maxMutationsPerBatch = Number.isInteger(configuredMaxBatch) && configuredMaxBatch >= 1
+      ? Math.min(MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS, configuredMaxBatch)
+      : DEFAULT_MAX_MUTATIONS_PER_BATCH;
 
     if (this.remote) this.loadRemoteChunks(this.remote.chunks);
     this.loadLocalState();
@@ -907,7 +917,7 @@ export class WorldEditPersistence {
       let batch = this.pendingBatches[this.pendingBatches.length - 1];
       if (
         !batch
-        || batch.mutations.length >= MAX_MUTATIONS_PER_BATCH
+        || batch.mutations.length >= this.maxMutationsPerBatch
         || this.sealedBatchIds.has(batch.batchId)
         || !batchAcceptsMutation(batch, mutation)
       ) {
@@ -916,6 +926,7 @@ export class WorldEditPersistence {
           mutations: [],
           dedupeEpoch: 1,
           createdAtMs: Date.now(),
+          submitted: false,
         };
         this.pendingBatches.push(batch);
       }
@@ -948,7 +959,16 @@ export class WorldEditPersistence {
   private async flushNextRemoteBatch() {
     if (!this.remote || this.sendingBatchId || (this.pendingBatches.length === 0 && !this.resyncRequired)) return;
     const batch = this.pendingBatches[0];
-    if (batch) this.sealedBatchIds.add(batch.batchId);
+    const retryingSubmission = batch?.submitted;
+    if (batch) {
+      this.sealedBatchIds.add(batch.batchId);
+      if (!batch.submitted) {
+        // Persist the uncertainty before sending. A crash or a lost response
+        // must leave the exact batch available for a deduplicated retry.
+        batch.submitted = true;
+        this.dirty = true;
+      }
+    }
     // Reserve the batch while its IndexedDB transaction commits so another
     // zero-delay mutation timer cannot start a concurrent send of the same id.
     // The final resync also reserves the queue while its removal commits.
@@ -999,6 +1019,17 @@ export class WorldEditPersistence {
       if (quota) this.quota = quota;
       this.blockedCode = null;
       this.noteRemoteBatchResolution(batch.batchId, result);
+      if (retryingSubmission) {
+        // A recovered receipt can predate the snapshot loaded before replaying
+        // the outbox. Reconcile those optimistic edits after the queue drains.
+        const touched = new Set(batch.mutations.map(chunkKeyForMutation));
+        this.resyncRequired ||= this.remote.chunks.some(chunk => {
+          const key = `${chunk.chunk_x},${chunk.chunk_z}`;
+          if (!touched.has(key)) return false;
+          const revision = acknowledgedChunkRevision(result, key);
+          return revision !== null && revision < chunk.revision;
+        });
+      }
       const index = this.pendingBatches.findIndex(item => item.batchId === batch.batchId);
       if (index >= 0) this.pendingBatches.splice(index, 1);
       this.sealedBatchIds.delete(batch.batchId);
@@ -1065,13 +1096,15 @@ export class WorldEditPersistence {
     const index = this.pendingBatches.findIndex(item => item.batchId === batch.batchId);
     if (index < 0) return false;
     const midpoint = Math.ceil(batch.mutations.length / 2);
-    const first = { ...batch, mutations: batch.mutations.slice(0, midpoint) };
-    const second = {
+    const split = (mutations: TerrainMutation[]): PersistedMutationBatch => ({
       batchId: createBatchId(),
-      mutations: batch.mutations.slice(midpoint),
+      mutations,
       dedupeEpoch: 1,
-      createdAtMs: Date.now(),
-    };
+      createdAtMs: batch.createdAtMs ?? Date.now(),
+      submitted: false,
+    });
+    const first = split(batch.mutations.slice(0, midpoint));
+    const second = split(batch.mutations.slice(midpoint));
     this.pendingBatches.splice(index, 1, first, second);
     for (const cursor of this.activeRemoteReplacements.values()) {
       const capturedIndex = cursor.pendingBatches.findIndex(captured => captured.batchId === batch.batchId);
@@ -1084,6 +1117,7 @@ export class WorldEditPersistence {
       });
       cursor.pendingBatches.splice(capturedIndex, 1, ...replacements);
     }
+    this.sealedBatchIds.delete(batch.batchId);
     this.sealedBatchIds.add(first.batchId);
     this.sealedBatchIds.add(second.batchId);
     return true;
@@ -1275,7 +1309,7 @@ export class WorldEditPersistence {
         || typeof item.batchId !== 'string'
         || !Array.isArray(item.mutations)
         || item.mutations.length < 1
-        || item.mutations.length > MAX_MUTATIONS_PER_BATCH
+        || item.mutations.length > MAX_SUPPORTED_TERRAIN_BATCH_MUTATIONS
       ) continue;
       const mutations = item.mutations
         .map((mutation: any) => this.sanitizeMutation(mutation))
@@ -1283,44 +1317,39 @@ export class WorldEditPersistence {
       if (mutations.length > 0) {
         const hasBoundedDedupeMetadata = item.dedupeEpoch === 1
           && Number.isFinite(Number(item.createdAtMs));
-        this.appendRestoredMutations(mutations, {
-          firstBatchId: item.batchId,
-          // Old V2 outboxes may already have reached the server and lost their
-          // ACK. Keep their original id in epoch 0 so the server retains that
-          // receipt; any newly split suffix gets bounded epoch-1 metadata.
-          firstDedupeEpoch: hasBoundedDedupeMetadata ? 1 : 0,
-          firstCreatedAtMs: hasBoundedDedupeMetadata ? Math.floor(Number(item.createdAtMs)) : null,
-        });
+        const batch: PersistedMutationBatch = {
+          batchId: item.batchId,
+          mutations,
+          dedupeEpoch: hasBoundedDedupeMetadata ? 1 : 0,
+          createdAtMs: hasBoundedDedupeMetadata ? Math.floor(Number(item.createdAtMs)) : null,
+          // Older outboxes did not record whether a request was attempted.
+          submitted: item.submitted !== false,
+        };
+        if (batch.submitted) {
+          this.pendingBatches.push(batch);
+          this.sealedBatchIds.add(batch.batchId);
+        } else {
+          this.appendUnsubmittedBatch(batch);
+        }
       }
     }
   }
 
-  private appendRestoredMutations(
-    mutations: TerrainMutation[],
-    options: {
-      firstBatchId?: string;
-      firstDedupeEpoch?: number;
-      firstCreatedAtMs?: number | null;
-    } = {}
-  ) {
+  private appendUnsubmittedBatch(restored: PersistedMutationBatch) {
     let batch: PersistedMutationBatch | null = null;
-    let batchIndex = 0;
-    for (const mutation of mutations) {
+    for (const mutation of restored.mutations) {
       if (
         !batch
-        || batch.mutations.length >= MAX_MUTATIONS_PER_BATCH
+        || batch.mutations.length >= this.maxMutationsPerBatch
         || !batchAcceptsMutation(batch, mutation)
       ) {
-        const keepOriginalMetadata = batchIndex === 0 && options.firstBatchId;
         batch = {
-          batchId: keepOriginalMetadata ? options.firstBatchId! : createBatchId(),
+          ...restored,
+          batchId: batch ? createBatchId() : restored.batchId,
           mutations: [],
-          dedupeEpoch: keepOriginalMetadata ? (options.firstDedupeEpoch ?? 0) : 1,
-          createdAtMs: keepOriginalMetadata ? (options.firstCreatedAtMs ?? null) : Date.now(),
         };
         this.pendingBatches.push(batch);
         this.sealedBatchIds.add(batch.batchId);
-        batchIndex++;
       }
       batch.mutations.push(mutation);
     }
@@ -1331,7 +1360,9 @@ export class WorldEditPersistence {
       const edit = this.normalizeStandardEdit(
         mutation.x, mutation.y, mutation.z, mutation.block, mutation.color, mutation.material
       );
-      return edit ? { kind: 'set_standard', ...edit } : null;
+      if (!edit) return null;
+      const { material, ...cell } = edit;
+      return { kind: 'set_standard', ...cell, ...(material === VoxelMaterialIds.DEFAULT ? {} : { material }) };
     }
     if (mutation?.kind === 'set_micro') {
       const edit = this.normalizeMicroEdit(

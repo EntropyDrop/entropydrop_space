@@ -172,6 +172,28 @@ test('terrain conflicts are recoverable rejections while position and quota erro
   }
 });
 
+test('recovery sends an oversized saved batch intact and keeps old-server validation retryable', async () => {
+  const batchId = '00000000-0000-4000-8000-000000000001';
+  const mutations = Array.from({ length: 512 }, () => ({ kind: 'remove_micro' as const, mx: 8, my: 640, mz: 8 }));
+  const createdAtMs = Date.now();
+  let oldServer = false;
+  const remote = await loadTerrainEditRemote('https://api.entropydrop.com', 'token', 'world', async (_url, init) => {
+    if (init?.method !== 'POST') return Response.json({ chunks: [], next_cursor: null });
+    assert.deepEqual(JSON.parse(String(init.body)), {
+      batch_id: batchId, mutations, dedupe_epoch: 1, created_at_ms: createdAtMs,
+    });
+    return oldServer
+      ? Response.json({ detail: [{ type: 'too_long', loc: ['body', 'mutations'] }] }, { status: 422 })
+      : Response.json({ applied: mutations.length });
+  });
+  const metadata = { dedupeEpoch: 1, createdAtMs };
+  assert.equal(remote.maxBatchMutations, 256);
+  assert.deepEqual(await remote.sendBatch(batchId, mutations, metadata), { applied: 512 });
+  oldServer = true;
+  await assert.rejects(remote.sendBatch(batchId, mutations, metadata),
+    (error: any) => error.code === 'TERRAIN_BATCH_LIMIT_UNCONFIRMED' && error.permanent !== true);
+});
+
 test('terrain AOI windows are tiled, wrapped, and capped at 16 chunks', () => {
   assert.deepEqual(terrainStreamAreaForPosition(8192, 1024), {
     centerChunkX: 516,

@@ -781,7 +781,9 @@ function BulkEditProgressPanel() {
           ? 'FAILED'
           : 'APPLYING';
   const syncIdle = worldEditSync.pendingBatches === 0 && !worldEditSync.sending;
-  const syncText = worldEditSync.retrying
+  const syncText = worldEditSync.blockedCode === 'TERRAIN_BATCH_LIMIT_UNCONFIRMED'
+    ? `Waiting for a compatible server · ${worldEditSync.pendingBatches} batches saved locally`
+    : worldEditSync.retrying
     ? `${worldEditSync.blockedCode === 'TERRAIN_EDIT_QUOTA_REACHED' ? 'Edit limit reached' : 'Retrying'} in ${Math.max(1, Math.ceil(worldEditSync.retryDelayMs / 1_000))}s · ${worldEditSync.pendingBatches} batches queued`
     : worldEditSync.backpressured
       ? `Queue paused · ${worldEditSync.pendingBatches} batches / ${worldEditSync.pendingMutations} edits pending`
