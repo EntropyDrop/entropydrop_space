@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as yieldTask, setTimeout as delay } from 'node:timers/promises';
 import { preloadInitialDistantTerrain } from '../src/bootstrap/InitialDistantTerrain.ts';
-import type { SpaceSurfaceSnapshotRemote, SurfaceStreamProgress } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
+import { installSkyweaveOverview } from '../src/bootstrap/SkyweaveSurfaceOverview.ts';
+import { SurfaceSnapshotUnavailableError, type SpaceSurfaceSnapshotRemote, type SurfaceStreamProgress } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
+
+type SurfaceLoadResult = Awaited<ReturnType<SpaceSurfaceSnapshotRemote['loadAll']>>;
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -26,7 +29,6 @@ function fixture(t: any) {
       hasPendingWork: true, preparationError: null,
       getZoneDemand: () => ({ sampleSize: 2, priority: 0 }),
     },
-    getDistantSurfaceSettings: () => ({ dataBudgetMiB: 256 }),
     installSurfaceZone() {}, removeSurfaceZone() {},
     async finalizeSurfaceConnections() {},
   };
@@ -49,24 +51,21 @@ test('disabled distant terrain skips downloads and entry preparation', async t =
   });
 });
 
-test('entry limits refinement but waits for overview coverage, publication and completed GPU work', async t => {
+test('entry waits for overview publication and GPU work while refinement stays in the background', async t => {
   const { world, frame } = fixture(t);
-  const downloads = deferred<{ loaded: number; complete: boolean }>();
+  const downloads = deferred<SurfaceLoadResult>();
   const connections = deferred(), pipelines = deferred(), gpu = deferred();
   let calls = 0, drawings = 0, installed = 0, finalizing = false, gpuWaits = 0, entered = false;
   const progress: string[] = [];
   const remote: SpaceSurfaceSnapshotRemote = {
     async loadAll(onZone, _remove, options) {
       assert.ok(drawings > 0, 'the spawn camera must be ready before selecting detail');
-      assert.equal(options!.getDataBudgetBytes!(), 32 * 1024 * 1024);
-      calls++;
-      if (calls === 1) {
-        const result = await downloads.promise;
-        onZone({ zoneX: 0, zoneZ: 0 } as any);
-        options!.onProgress!({ loadedZones: 128, totalZones: 128 });
-        return result;
-      }
-      return { loaded: 0, complete: true };
+      assert.equal(options!.overviewOnly, true);
+      assert.equal(++calls, 1);
+      const result = await downloads.promise;
+      onZone({ zoneX: 0, zoneZ: 0 } as any);
+      options!.onProgress!({ loadedZones: 128, totalZones: 128 });
+      return result;
     },
   };
   world.installSurfaceZone = () => { installed++; };
@@ -80,9 +79,9 @@ test('entry limits refinement but waits for overview coverage, publication and c
   await frame();
   assert.equal(entered, false);
   assert.equal(gpuWaits, 0);
-  downloads.resolve({ loaded: 128, complete: true });
+  downloads.resolve({ loaded: 128, coverageComplete: true, complete: false });
   await frame();
-  assert.equal(calls, 2, 'completion also verifies that refinement has settled');
+  assert.equal(calls, 1, 'old but complete coverage does not wait for server rebuilds');
   assert.equal(installed, 1);
   assert.equal(finalizing, true);
   assert.equal(entered, false, 'download completion alone cannot open gameplay');
@@ -101,19 +100,29 @@ test('entry limits refinement but waits for overview coverage, publication and c
   assert.ok(progress.some(message => message.includes('128/128')));
 });
 
-test('an on-demand world can enter while its first distant zones are generating', async t => {
+test('Skyweave fills missing distant zones before entry, leaving downloaded zones in place', async t => {
   const { world, frame } = fixture(t);
   let calls = 0, finalized = false;
   const remote: SpaceSurfaceSnapshotRemote = {
     async loadAll() {
       calls++;
-      return { loaded: 0, complete: false };
+      return { loaded: 0, coverageComplete: false, complete: false };
     },
   };
   world.distantSurface.hasPendingWork = false;
   world.finalizeSurfaceConnections = async () => { finalized = true; };
+  const resident = new Set(['16,2']);
   const entering = preloadInitialDistantTerrain({
-    remote, world, allowPartialCoverage: true,
+    remote, world,
+    installMissingOverview() {
+      installSkyweaveOverview(42, resident, zone => {
+        const key = `${zone.zoneX},${zone.zoneZ}`;
+        assert.ok(!resident.has(key));
+        assert.equal(zone.heightsMicro.length, 256);
+        assert.ok(zone.heightsMicro.every(height => height > 0));
+        resident.add(key);
+      });
+    },
     drawFrame() {}, async preparePipelines() {}, async waitForGpu() {},
   });
   await frame();
@@ -121,31 +130,32 @@ test('an on-demand world can enter while its first distant zones are generating'
   await entering;
   assert.equal(calls, 1);
   assert.equal(finalized, true);
+  assert.equal(resident.size, 128);
+  assert.ok(resident.has('0,0') && resident.has('31,3'));
 });
 
-test('a partial manifest holds entry even when every currently available zone is downloaded', async t => {
+test('partial non-Skyweave coverage can enter after the near terrain is ready', async t => {
   const { world, frame } = fixture(t);
-  let complete = false, calls = 0, finalized = false, entered = false;
+  let calls = 0, finalized = false, entered = false;
   const remote: SpaceSurfaceSnapshotRemote = { async loadAll(_install, _remove, options) {
     calls++;
     options!.onProgress!({ loadedZones: 127, totalZones: 128 });
-    return { loaded: 0, complete };
+    return { loaded: 127, coverageComplete: false, complete: false };
   } };
   world.distantSurface.hasPendingWork = false;
   world.finalizeSurfaceConnections = async () => { finalized = true; };
-  const messages: string[] = [];
-  const entering = preloadInitialDistantTerrain({ remote, world, drawFrame() {}, async preparePipelines() {}, async waitForGpu() {},
-    reportProgress: (_value, message) => messages.push(message) })
+  const near = deferred();
+  const entering = preloadInitialDistantTerrain({
+    remote, world, drawFrame() {}, async preparePipelines() {}, async waitForGpu() {}, framesAfter: near.promise,
+  })
     .then(() => { entered = true; });
-  await frame();
-  assert.equal(finalized, false);
+  await yieldTask();
   assert.equal(entered, false);
-  assert.ok(messages.some(message => message.includes('Waiting for server terrain (127/128 zones available)')));
-  complete = true;
-  await delay(1050);
+  near.resolve();
+  await yieldTask();
   await frame(); await frame();
   await entering;
-  assert.equal(calls, 2);
+  assert.equal(calls, 1);
   assert.equal(finalized, true);
 });
 
@@ -157,7 +167,7 @@ test('complete cached coverage enters without waiting for version checks or anot
   world.finalizeSurfaceConnections = async () => { finalized = true; };
   const remote: SpaceSurfaceSnapshotRemote = { async loadAll() {
     assert.equal(++calls, 1, 'revalidation belongs to the background streaming poll');
-    return { loaded: 128, complete: true, revalidating: true };
+    return { loaded: 128, coverageComplete: true, complete: true, revalidating: true };
   } };
   const entering = preloadInitialDistantTerrain({ remote, world, drawFrame() {}, async preparePipelines() {},
     waitForGpu: () => gpu.promise }).then(() => { entered = true; });
@@ -177,20 +187,16 @@ test('the entry gate shows cache and byte progress through shader and GPU prepar
   let tick!: () => void, cleared = false;
   t.mock.method(globalThis, 'setInterval', (callback: () => void) => { tick = callback; return 123 as any; });
   t.mock.method(globalThis, 'clearInterval', (timer: unknown) => { assert.equal(timer, 123); cleared = true; });
-  const downloads = deferred<{ loaded: number; complete: boolean }>();
+  const downloads = deferred<SurfaceLoadResult>();
   const pipelines = deferred(), gpu = deferred();
   const updates: { value: number; message: string }[] = [];
   let emit!: (progress: SurfaceStreamProgress) => void, entered = false;
-  let calls = 0;
   const remote: SpaceSurfaceSnapshotRemote = { async loadAll(_install, _remove, options) {
     emit = options!.onProgress!;
-    if (++calls === 1) return downloads.promise;
-    // A subsequent readiness check must not reset the overall entry bar.
-    emit({ loadedZones: 0, totalZones: 0, details: { ...details, phase: 'manifest' } });
-    return { loaded: 0, complete: true };
+    return downloads.promise;
   } };
   const details: NonNullable<SurfaceStreamProgress['details']> = {
-    phase: 'detail', availableZones: 128, completedFiles: 2, totalFiles: 4,
+    phase: 'overview', availableZones: 128, completedFiles: 2, totalFiles: 4,
     processedBytes: 3 * 1024 * 1024, totalBytes: 8 * 1024 * 1024,
     cacheHits: 2, cacheBytes: 2 * 1024 * 1024, downloadedFiles: 0, downloadedBytes: 1024 * 1024,
     reading: 1, downloading: 1, verifying: 0, preparing: 0,
@@ -208,7 +214,7 @@ test('the entry gate shows cache and byte progress through shader and GPU prepar
   now += 2500;
   tick();
   assert.match(updates.at(-1)!.message, /Elapsed: 2s/);
-  downloads.resolve({ loaded: 4, complete: true });
+  downloads.resolve({ loaded: 4, coverageComplete: true, complete: true });
   await frame(); await frame(); await frame();
   assert.match(updates.at(-1)!.message, /Preparing terrain shaders/);
   assert.match(updates.at(-1)!.message, /Cache: 2 files/);
@@ -225,19 +231,28 @@ test('the entry gate shows cache and byte progress through shader and GPU prepar
   assert.equal(updates.length, count, 'late progress must not overwrite the next entry state');
 });
 
-test('the initial refinement cap respects a smaller user budget', async t => {
-  const { world, frame } = fixture(t);
-  world.distantSurface.hasPendingWork = false;
-  world.getDistantSurfaceSettings = () => ({ dataBudgetMiB: 4 });
-  const remote: SpaceSurfaceSnapshotRemote = { async loadAll(_install, _remove, options) {
-    assert.equal(options!.getDataBudgetBytes!(), 4 * 1024 * 1024);
-    return { loaded: 0, complete: true };
-  } };
-  const entering = preloadInitialDistantTerrain({ remote, world, drawFrame() {},
-    async preparePipelines() {}, async waitForGpu() {} });
-  await frame(); await frame(); await frame();
-  await entering;
-});
+for (const failure of ['unavailable', 'timed out'] as const) {
+  test(`Skyweave uses its local overview when the remote request is ${failure}`, async t => {
+    const { world, frame } = fixture(t);
+    world.distantSurface.hasPendingWork = false;
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    let filled = 0;
+    const remote: SpaceSurfaceSnapshotRemote = { async loadAll(_install, _remove, options) {
+      if (failure === 'unavailable') throw new SurfaceSnapshotUnavailableError(new Error('HTTP 503'));
+      return new Promise((_resolve, reject) => options!.signal!.addEventListener('abort',
+        () => reject(options!.signal!.reason), { once: true }));
+    } };
+    const entering = preloadInitialDistantTerrain({
+      remote, world, drawFrame() {}, async preparePipelines() {}, async waitForGpu() {},
+      installMissingOverview() { filled++; },
+    });
+    if (failure === 'timed out') deadline.abort(new DOMException('Fixture deadline', 'TimeoutError'));
+    await frame(); await frame();
+    await entering;
+    assert.equal(filled, 1);
+  });
+}
 
 for (const stage of ['download', 'connections', 'worker', 'pipelines', 'gpu'] as const) {
   test(`a distant ${stage} failure keeps entry blocked and reaches the entry error handler`, async t => {
@@ -245,7 +260,7 @@ for (const stage of ['download', 'connections', 'worker', 'pipelines', 'gpu'] as
     world.distantSurface.hasPendingWork = false;
     const remote: SpaceSurfaceSnapshotRemote = { async loadAll() {
       if (stage === 'download') throw new Error('download failed');
-      return { loaded: 0, complete: true };
+      return { loaded: 0, coverageComplete: true, complete: true };
     } };
     world.finalizeSurfaceConnections = async () => {
       if (stage === 'connections') throw new Error('connections failed');
@@ -276,7 +291,7 @@ test('hidden tabs continue preparing distant terrain without animation callbacks
   world.distantSurface.hasPendingWork = false;
   let frames = 0, gpuWaits = 0;
   await preloadInitialDistantTerrain({
-    remote: { async loadAll() { return { loaded: 0, complete: true }; } }, world,
+    remote: { async loadAll() { return { loaded: 0, coverageComplete: true, complete: true }; } }, world,
     drawFrame() { frames++; }, async preparePipelines() {}, async waitForGpu() { gpuWaits++; },
   });
   assert.ok(frames >= 3);
@@ -293,7 +308,7 @@ test('an overlapped preload downloads at once but leaves frames, shaders and pro
     downloads++;
     onZone({ zoneX: 0, zoneZ: 0 } as any);
     options!.onProgress!({ loadedZones: 128, totalZones: 128 });
-    return { loaded: 0, complete: true };
+    return { loaded: 0, coverageComplete: true, complete: true };
   } };
   const entering = preloadInitialDistantTerrain({ remote, world, drawFrame: () => { drawings++; },
     preparePipelines: async () => { pipelines++; }, async waitForGpu() {},
@@ -315,9 +330,14 @@ test('an overlapped preload downloads at once but leaves frames, shaders and pro
 test('a failed overlapped stage cancels the distant preload', async t => {
   const { world } = fixture(t);
   const near = deferred();
-  const remote: SpaceSurfaceSnapshotRemote = { async loadAll() { return { loaded: 0, complete: true }; } };
+  let signal: AbortSignal | undefined;
+  const remote: SpaceSurfaceSnapshotRemote = { async loadAll(_install, _remove, options) {
+    signal = options!.signal;
+    return { loaded: 0, coverageComplete: true, complete: true };
+  } };
   const entering = preloadInitialDistantTerrain({ remote, world, drawFrame() {}, async preparePipelines() {},
     async waitForGpu() {}, framesAfter: near.promise });
   near.reject(new Error('near terrain failed'));
   await assert.rejects(entering, /near terrain failed/);
+  assert.equal(signal?.aborted, true);
 });

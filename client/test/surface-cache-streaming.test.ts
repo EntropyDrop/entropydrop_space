@@ -14,6 +14,7 @@ function deferred<T>() {
 function fixture() {
   const saved = new Map<string, Uint8Array>(), manifests = new Map<string, string>();
   const payloads = new Map<string, Uint8Array>(), requests: string[] = [];
+  const cacheModes: (RequestCache | undefined)[] = [];
   const cache: SurfaceByteCache = {
     async get(key) { return saved.get(key)?.slice(); },
     async put(key, bytes) { saved.set(key, bytes.slice()); },
@@ -52,6 +53,7 @@ function fixture() {
     createSpaceSurfaceSnapshotRemote(origin, 'token', url, seed, version, (async (input, init) => {
       const path = new URL(String(input)).pathname;
       requests.push(path);
+      cacheModes.push(init?.cache);
       assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer token');
       if (!path.startsWith('/zones/')) {
         assert.equal(init?.cache, 'no-store');
@@ -61,7 +63,7 @@ function fixture() {
       return new Response(payloads.get(path)!.slice().buffer);
     }) as typeof fetch, cache);
   const options = { getZoneDemand: (x: number) => ({ sampleSize: 16, priority: x }) };
-  return { saved, manifests, cache, requests, manifest, create, options,
+  return { saved, manifests, cache, requests, cacheModes, manifest, create, options,
     setResponse(next: () => Promise<Response>) { respond = next; },
     failDownloads() { downloadsFail = true; },
     async warm() {
@@ -70,6 +72,100 @@ function fixture() {
       requests.length = 0;
     } };
 }
+
+test('entry installs last-good overviews while an incomplete rebuild and fine LODs stay in the background', async () => {
+  const f = fixture();
+  const updating = { ...f.manifest(), complete: false };
+  f.setResponse(async () => Response.json(updating));
+  const remote = f.create();
+  const sizes: number[] = [];
+  const install = (zone: SurfaceZoneSnapshot) => { sizes.push(zone.sampleSize!); };
+  assert.deepEqual(await remote.loadAll(install, undefined, { ...f.options, overviewOnly: true }),
+    { loaded: 2, coverageComplete: true, complete: false });
+  await yieldTask();
+  assert.equal(JSON.parse([...f.manifests.values()][0]).complete, false, 'full last-good coverage is cacheable');
+  assert.deepEqual(sizes, [64, 64]);
+  assert.deepEqual([...f.requests].sort(), ['/manifest', '/zones/0/7/64', '/zones/1/7/64']);
+
+  f.setResponse(async () => Response.json(f.manifest([7, 8])));
+  const result = await remote.loadAll(install, undefined, f.options);
+  assert.deepEqual(result, { loaded: 2, coverageComplete: true, complete: true });
+  assert.deepEqual(sizes, [64, 64, 16, 16]);
+  assert.ok(f.requests.includes('/zones/1/8/16'));
+});
+
+test('a timed-out manifest request can be retried on the next poll', async t => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  let requests = 0;
+  const remote = createSpaceSurfaceSnapshotRemote('https://api.entropydrop.com', 'token', '/manifest', 1, 1,
+    async (_url, init) => {
+      if (++requests === 1) {
+        assert.equal(init?.signal, deadline.signal);
+        return new Promise((_resolve, reject) => init.signal!.addEventListener('abort',
+          () => reject(init.signal!.reason), { once: true }));
+      }
+      return Response.json({ schema_version: 7, samples_per_chunk_axis: 16, zone_size_chunks: 32,
+        width_chunks: 32, length_chunks: 32, complete: false, zones: [] });
+    });
+  const first = remote.loadAll(() => {});
+  deadline.abort(new DOMException('Fixture timeout', 'TimeoutError'));
+  await assert.rejects(first, /Fixture timeout/);
+  assert.deepEqual(await remote.loadAll(() => {}), { loaded: 0, coverageComplete: false, complete: false });
+  assert.equal(requests, 2);
+});
+
+test('cancelled entry releases a held cache read and lets the background publish missing zones', async () => {
+  const f = fixture();
+  const held = deferred<Uint8Array | undefined>();
+  const started = deferred<void>();
+  f.cache.get = () => { started.resolve(); return held.promise; };
+  const remote = f.create(), controller = new AbortController();
+  const entering = remote.loadAll(() => assert.fail('cancelled overview cannot publish'), undefined, {
+    ...f.options, overviewOnly: true, signal: controller.signal,
+  });
+  await started.promise;
+  const reason = new DOMException('Fixture deadline', 'TimeoutError');
+  controller.abort(reason);
+  await assert.rejects(entering, error => error === reason);
+  f.cache.get = async () => undefined;
+  const result = await remote.loadAll(() => {}, undefined, f.options);
+  assert.equal(result.coverageComplete, true);
+  held.resolve(undefined);
+});
+
+test('clearing the world cache drains pending writes and reloads the same digests from the network', async () => {
+  const f = fixture(), held = deferred<Response>();
+  f.setResponse(() => held.promise);
+  const remote = f.create();
+  let cleared = false;
+  f.cache.clearWorldSnapshots = async (key, digests) => {
+    assert.equal(f.manifests.has(key), true, 'previous manifest write finished before clearing');
+    assert.equal(digests.size, 6);
+    assert.ok(f.saved.size > 0, 'previous snapshot writes have also settled');
+    f.manifests.delete(key);
+    // Keep the payloads as if another world had a manifest referencing them.
+    f.requests.length = 0;
+    f.cacheModes.length = 0;
+    cleared = true;
+  };
+  const initial = remote.loadAll(() => {}, undefined, f.options);
+  const clear = remote.clearCache!();
+  assert.equal(remote.clearCache!(), clear);
+  const modes: number[] = [];
+  const refreshed = remote.loadAll(zone => {
+    assert.equal(cleared, true);
+    modes.push(zone.sampleSize!);
+  }, () => assert.fail('drawn terrain is retained until replacement'), f.options);
+  assert.equal(cleared, false);
+  held.resolve(Response.json(f.manifest()));
+  f.setResponse(async () => Response.json(f.manifest()));
+  await initial;
+  await clear;
+  assert.equal((await refreshed).complete, true);
+  assert.deepEqual(modes.sort((a, b) => a - b), [16, 16, 64, 64]);
+  assert.deepEqual(f.cacheModes, ['no-store', 'reload', 'reload', 'reload', 'reload']);
+});
 
 test('cached LOD enters before a held version check, then replaces only changed zones', { timeout: 5000 }, async () => {
   const f = fixture();
@@ -107,7 +203,7 @@ test('unchanged background versions reuse all cached data without downloads or r
   assert.equal((await remote.loadAll(() => {}, undefined, f.options)).revalidating, true);
   await yieldTask();
   const result = await remote.loadAll(() => assert.fail('unchanged cache must stay installed'), undefined, f.options);
-  assert.deepEqual(result, { loaded: 0, complete: true });
+  assert.deepEqual(result, { loaded: 0, coverageComplete: true, complete: true });
   assert.deepEqual(f.requests, ['/manifest']);
 });
 

@@ -64,11 +64,8 @@ test('tutorial denies all network capabilities even in an online build with cred
   store.setEntityHostingHandlers({ host: forbidden, stop: forbidden, get: forbidden, refresh: forbidden });
   assert.equal(await store.hostEntity({ publicId: 'local' }, 1), false);
   await store.refreshHosting();
-  store.connectLinkedWorlds(() => assert.fail('tutorial must not link remote worlds'));
-  store.setLinkedWorldsEnabled(true);
   await store.sendAgentMessage('build a lesson');
   store.toggleAdminMonitoring(true);
-  assert.equal(store.getSnapshot().linkedWorlds.enabled, false);
   assert.equal(store.getSnapshot().agentBusy, false);
   assert.notEqual(store.getSnapshot().activeModal, 'monitoring');
 });

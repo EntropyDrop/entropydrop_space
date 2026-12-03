@@ -5,8 +5,6 @@ import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_TUTORIAL } from '.
 import { OnlineSpaceNotice } from './OnlineSpaceNotice.tsx';
 import { CharacterSkinPreview } from './CharacterSkinPreview.tsx';
 import { LIGHTING_PRESETS, LIGHTING_QUALITY_LEVELS } from '../../../engine/render/LightingQuality.ts';
-import { EMISSIVE_BLOOM_LEVELS, EMISSIVE_BLOOM_PRESETS } from '../../../engine/render/EmissiveBloomQuality.ts';
-import { LINKED_WORLD_CLEARANCE, LINKED_WORLD_ROTATION_PERIOD_SECONDS } from '../../../engine/render/LinkedWorldGeometry.ts';
 import type { SpaceApiKeyRecord, SpaceApiUsage } from '../../../bootstrap/SpaceApiKeyClient.ts';
 import {
   DISTANT_SURFACE_SETTING_LIMITS,
@@ -256,7 +254,7 @@ function OnlineSpaceApiKeysSettings() {
 
 export function GlobalSettingsModal() {
   const state = useSpaceUiFields(
-    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'linkedWorlds', 'particlesEnabled', 'lightingQuality', 'emissiveBloomQuality', 'shadowsEnabled', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled'
+    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled'
   );
   const [tab, setTab] = React.useState<'character' | 'graphics' | 'sound' | 'api'>(() =>
     onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel')) || 'character');
@@ -359,24 +357,6 @@ export function GlobalSettingsModal() {
             {SPACE_LOCAL_SESSION && <OnlineSpaceNotice feature="worlds" compact />}
             <div className="settings-section">
               <div className="settings-section-title">CAMERA &amp; VIEW</div>
-              {!SPACE_LOCAL_SESSION && <div className="settings-row">
-                <div className="settings-label-group">
-                  <label className="settings-label" htmlFor="setting-linked-worlds">Chain-Linked Worlds (Experimental)</label>
-                  <span className="settings-desc" id="setting-linked-worlds-description">Keep this world as the fixed middle link of a three-ring chain. Two equal-size, read-only snapshot worlds loop through opposite sides of it. The left and right rings spin around their own axes in opposite directions, once every {LINKED_WORLD_ROTATION_PERIOD_SECONDS[0] / 60} and {LINKED_WORLD_ROTATION_PERIOD_SECONDS[1] / 60} minutes. Uses extra memory; snapshot data does not update.</span>
-                  <span className="settings-desc" id="setting-linked-worlds-clearance">
-                    Minimum reference-surface gap: {LINKED_WORLD_CLEARANCE.referenceSurface.toLocaleString('en-US', { maximumFractionDigits: 1 })} m.
-                    {' '}Full-height terrain envelopes: at least {LINKED_WORLD_CLEARANCE.terrainEnvelope.toLocaleString('en-US', { maximumFractionDigits: 1 })} m throughout rotation. Only neighboring links interlock. The two end worlds are display-only.
-                  </span>
-                  {state.linkedWorlds.message && <span className="settings-desc" role="status">{state.linkedWorlds.message}</span>}
-                  {state.linkedWorlds.enabled && state.worldProjection === 'flat' && <span className="settings-desc" role="status">Hidden in Flat mode. Select Ring to show the linked worlds again.</span>}
-                </div>
-                <div className="settings-control-group">
-                  {state.linkedWorlds.status === 'error' && <button type="button" className="segment-btn" onClick={() => spaceUiStore.setLinkedWorldsEnabled(true)}>Retry</button>}
-                  <input id="setting-linked-worlds" type="checkbox" checked={state.linkedWorlds.enabled}
-                    aria-describedby="setting-linked-worlds-description setting-linked-worlds-clearance"
-                    onChange={event => spaceUiStore.setLinkedWorldsEnabled(event.target.checked)} />
-                </div>
-              </div>}
               <div className="settings-row">
                 <div className="settings-label-group"><span className="settings-label">Field of View (FOV)</span><span className="settings-desc">Camera lens angle (50° ~ 110°)</span></div>
                 <div className="settings-control-group"><input id="setting-fov-slider" className="settings-slider" type="range" min="50" max="110" step="1" value={state.fov} onChange={event => spaceUiStore.setFov(Number(event.target.value))} /><span id="setting-fov-val" className="settings-value-badge">{state.fov}°</span></div>
@@ -484,26 +464,6 @@ export function GlobalSettingsModal() {
                       onClick={() => spaceUiStore.setLightingQuality(quality)}
                     >
                       {LIGHTING_PRESETS[quality].label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="settings-row settings-lighting-row">
-                <div className="settings-label-group">
-                  <span className="settings-label" id="setting-emissive-bloom-label">Emissive Bloom</span>
-                  <span className="settings-desc" id="setting-emissive-bloom-description">Glow around emissive materials.</span>
-                </div>
-                <div className="settings-segmented-control settings-lighting-control" role="group"
-                  aria-labelledby="setting-emissive-bloom-label" aria-describedby="setting-emissive-bloom-description">
-                  {EMISSIVE_BLOOM_LEVELS.map(quality => (
-                    <button
-                      key={quality}
-                      type="button"
-                      className={`segment-btn ${state.emissiveBloomQuality === quality ? 'active' : ''}`}
-                      aria-pressed={state.emissiveBloomQuality === quality}
-                      onClick={() => spaceUiStore.setEmissiveBloomQuality(quality)}
-                    >
-                      {EMISSIVE_BLOOM_PRESETS[quality].label}
                     </button>
                   ))}
                 </div>
@@ -644,6 +604,20 @@ export function GlobalSettingsModal() {
                 </div>;
               })}
               {state.distantSurfaceEnabled && <DistantTerrainDetailStatus layer={state.world?.distantSurface} />}
+              {state.distantSurfaceCacheState !== 'unavailable' && <div className="settings-row">
+                <div className="settings-label-group">
+                  <span className="settings-label">Terrain Snapshot Cache</span>
+                  <span className="settings-desc" id="setting-terrain-snapshot-cache-description">
+                    Clear this world's local terrain snapshots. They download again while distant terrain is enabled.
+                  </span>
+                </div>
+                <button type="button" className="small-btn"
+                  aria-describedby="setting-terrain-snapshot-cache-description"
+                  disabled={state.distantSurfaceCacheState === 'clearing'}
+                  onClick={() => void spaceUiStore.clearDistantSurfaceCache()}>
+                  {state.distantSurfaceCacheState === 'clearing' ? 'Clearing…' : 'Clear Local Snapshots'}
+                </button>
+              </div>}
               <div className="settings-row">
                 <div className="settings-label-group">
                   <span className="settings-desc">Automatic surface detail · solid terrain connections · persistent distant structures</span>

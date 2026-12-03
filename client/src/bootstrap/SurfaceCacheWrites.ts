@@ -23,6 +23,8 @@ export class SurfaceCacheWrites {
   get pendingBytes() { return this.retainedBytes; }
   get pendingEntries() { return this.pending.size; }
 
+  drain() { return this.tail; }
+
   enqueue(digest: string, bytes: Uint8Array): Promise<void> {
     const existing = this.pending.get(digest);
     if (existing) return existing;

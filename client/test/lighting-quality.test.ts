@@ -6,11 +6,11 @@ import {
   bendDirection,
 } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import { AdaptiveResolutionController } from '../src/engine/render/AdaptiveResolution.ts';
+import { EmissiveBloom } from '../src/engine/render/EmissiveBloom.ts';
 import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
 import {
   LIGHTING_QUALITY_SETTING_KEY, normalizeLightingQuality,
 } from '../src/engine/render/LightingQuality.ts';
-import { EMISSIVE_BLOOM_SETTING_KEY } from '../src/engine/render/EmissiveBloomQuality.ts';
 import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
 
 function lightingRenderer(maxTextureSize = 8192) {
@@ -34,7 +34,6 @@ function lightingRenderer(maxTextureSize = 8192) {
   };
   renderer.setupLighting();
   renderer.setLightingQuality('medium');
-  renderer.setEmissiveBloomQuality('off');
   return renderer;
 }
 
@@ -123,6 +122,7 @@ test('slow frames and resolution settings preserve manual lighting, shadows and 
   });
   let now = 0;
   t.mock.method(performance, 'now', () => now);
+  const emissiveRender = t.mock.method(EmissiveBloom.prototype, 'render', () => {});
   for (const quality of ['low', 'medium', 'high', 'ultra'] as const) {
     for (const shadows of [false, true]) {
       const renderer = lightingRenderer();
@@ -133,10 +133,10 @@ test('slow frames and resolution settings preserve manual lighting, shadows and 
       renderer.renderer.setPixelRatio = value => { pixelRatio = value ?? 1; };
       renderer.adaptiveResolution = new AdaptiveResolutionController();
       renderer.adaptiveResolution.setTargetFps(quality === 'ultra' ? 60 : 120);
-      let hdrFrames = 0, directFrames = 0;
+      let hdrFrames = 0;
       const effects = { render: () => { hdrFrames++; }, dispose() { assert.fail('resolution must not dispose cinematic effects'); } };
       renderer.cinematicEffects = effects as any;
-      renderer.renderer.render = () => { directFrames++; };
+      emissiveRender.mock.resetCalls();
       const lighting = () => ({
         quality: renderer.getLightingQuality(), shadows: renderer.getShadowsEnabled(),
         shadowEnabled: renderer.renderer.shadowMap.enabled, shadowUpdates: renderer.sunLight.shadow.autoUpdate,
@@ -158,7 +158,7 @@ test('slow frames and resolution settings preserve manual lighting, shadows and 
         assert.equal(renderer.cinematicEffects, effects);
       }
       assert.equal(hdrFrames, quality === 'ultra' ? 4 : 0);
-      assert.equal(directFrames, quality === 'ultra' ? 0 : 4);
+      assert.equal(emissiveRender.mock.callCount(), quality === 'ultra' ? 0 : 4);
     }
   }
 });
@@ -185,13 +185,18 @@ test('frame updates preserve the preset and align lighting with the torus projec
   assert.equal(renderer.sunLight.shadow.normalBias, 0.05);
 });
 
-test('lighting and emissive bloom persist independently with legacy disabled shadows', t => {
+test('lighting persists with legacy disabled shadows and ignores the retired bloom preference', t => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
-  const values = new Map([['space_setting_shadows', 'false']]);
+  const legacyBloomKey = 'space_setting_emissive_bloom';
+  const values = new Map([['space_setting_shadows', 'false'], [legacyBloomKey, 'off']]);
+  const reads = new Set<string>();
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
-      getItem: (key: string) => values.get(key) ?? null,
+      getItem: (key: string) => {
+        reads.add(key);
+        return values.get(key) ?? null;
+      },
       setItem: (key: string, value: string) => values.set(key, value),
     },
   });
@@ -207,25 +212,20 @@ test('lighting and emissive bloom persist independently with legacy disabled sha
   const store = new SpaceUiStore();
   store.setSceneRenderer(uiStub('sceneRenderer', bridge));
   assert.equal(store.getSnapshot().lightingQuality, 'medium');
-  assert.equal(store.getSnapshot().emissiveBloomQuality, 'medium');
   assert.equal(store.getSnapshot().shadowsEnabled, false);
   store.setLightingQuality('ultra');
-  store.setEmissiveBloomQuality('off');
   assert.equal(store.getSnapshot().lightingQuality, 'ultra');
   assert.equal(values.get(LIGHTING_QUALITY_SETTING_KEY), 'ultra');
-  assert.equal(values.get(EMISSIVE_BLOOM_SETTING_KEY), 'off');
   const restored = new SpaceUiStore();
   restored.setSceneRenderer(uiStub('sceneRenderer', bridge));
   assert.equal(restored.getSnapshot().lightingQuality, 'ultra');
-  assert.equal(restored.getSnapshot().emissiveBloomQuality, 'off');
   assert.equal(restored.getSnapshot().shadowsEnabled, false);
   assert.deepEqual(applied, ['medium', 'ultra', 'ultra']);
 
   values.set(LIGHTING_QUALITY_SETTING_KEY, 'invalid');
-  values.set(EMISSIVE_BLOOM_SETTING_KEY, 'invalid');
   restored.setSceneRenderer(uiStub('sceneRenderer', bridge));
   assert.equal(restored.getSnapshot().lightingQuality, 'medium');
-  assert.equal(restored.getSnapshot().emissiveBloomQuality, 'medium');
+  assert.equal(reads.has(legacyBloomKey), false);
 });
 
 test('lighting still applies when browser storage is unavailable', t => {
@@ -245,7 +245,7 @@ test('lighting still applies when browser storage is unavailable', t => {
   assert.equal(store.getSnapshot().lightingQuality, 'high');
 });
 
-test('Ultra applies distance haze once and restores material fog for other render paths', () => {
+test('Ultra applies distance haze once and restores material fog for other render paths', t => {
   const renderer = lightingRenderer();
   const fog = new THREE.FogExp2('#74b9ff', 0.00012);
   renderer.scene.fog = fog;
@@ -265,15 +265,14 @@ test('Ultra applies distance haze once and restores material fog for other rende
   }
   assert.equal(hdrFrames, 2);
 
-  let directFrames = 0;
-  renderer.renderer.render = () => {
-    assert.equal(fog.density, 0.00012, 'non-HDR rendering keeps its original fog');
-    directFrames++;
-  };
+  const emissiveRender = t.mock.method(EmissiveBloom.prototype, 'render', (scene: THREE.Scene) => {
+    assert.equal(scene.fog, fog);
+    assert.equal(fog.density, 0.00012, 'standard lighting keeps its original fog');
+  });
   renderer.cinematicEffects!.render = () => { throw new Error('lost render'); };
   assert.throws(() => (renderer as any).renderWorld(), /lost render/);
   assert.equal(fog.density, 0.00012, 'failed HDR frames must also restore fog');
   renderer.setLightingQuality('high');
   (renderer as any).renderWorld();
-  assert.equal(directFrames, 1);
+  assert.equal(emissiveRender.mock.callCount(), 1);
 });

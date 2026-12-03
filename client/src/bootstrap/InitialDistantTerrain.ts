@@ -1,10 +1,11 @@
 import type { World } from '@entropydrop/space-engine/voxel/World.ts';
+import { SurfaceSnapshotUnavailableError } from './SpaceSurfaceSnapshot.ts';
 import type { SpaceSurfaceSnapshotRemote, SurfaceStreamOptions, SurfaceStreamProgress } from './SpaceSurfaceSnapshot.ts';
 
 interface InitialDistantTerrainOptions {
   remote: SpaceSurfaceSnapshotRemote | null;
   world: Pick<World, 'distantSurface' | 'installSurfaceZone' | 'removeSurfaceZone'
-    | 'getDistantSurfaceSettings' | 'finalizeSurfaceConnections'>;
+    | 'finalizeSurfaceConnections'>;
   drawFrame(): void;
   preparePipelines(): Promise<void>;
   waitForGpu(): Promise<void>;
@@ -15,12 +16,10 @@ interface InitialDistantTerrainOptions {
    * progress messages wait for this promise. A rejection cancels the preload.
    */
   framesAfter?: Promise<unknown>;
-  allowPartialCoverage?: boolean;
+  installMissingOverview?: () => void;
 }
 
-// Entry needs complete world coverage, but fine sources can stream during play.
-// The normal background poll retains the user's full terrain data budget.
-const INITIAL_DISTANT_REFINEMENT_BYTES = 32 * 1024 * 1024;
+const INITIAL_DISTANT_OVERVIEW_TIMEOUT_MS = 15_000;
 
 function nextLoadingFrame(): Promise<void> {
   return new Promise(resolve => {
@@ -52,7 +51,7 @@ function describeDataProgress({ loadedZones, totalZones, details }: SurfaceStrea
     + ` · Verifying: ${details.verifying} · Preparing: ${details.preparing}`;
 }
 
-function describeProgress(progress: SurfaceStreamProgress, pass: number): string {
+function describeProgress(progress: SurfaceStreamProgress): string {
   const { loadedZones, totalZones, details } = progress;
   if (!details) return `Loading distant terrain (${loadedZones}/${totalZones} zones)…`;
   if (details.phase === 'manifest') return 'Fetching distant terrain list…';
@@ -60,26 +59,24 @@ function describeProgress(progress: SurfaceStreamProgress, pass: number): string
     return `Checking distant terrain readiness (${loadedZones}/${totalZones} zones)…`;
   }
   const percent = Math.floor(details.completedFiles / details.totalFiles * 100);
-  const title = details.phase === 'overview' ? 'Loading distant terrain overview'
-    : `Loading distant terrain detail · pass ${pass}`;
   const files = ` (${details.completedFiles}/${details.totalFiles} files · ${percent}%)`;
-  return `${title}${files}…\n${describeDataProgress(progress)}`;
+  return `Loading distant terrain overview${files}…\n${describeDataProgress(progress)}`;
 }
 
-/** Prepare overview coverage and bounded initial detail behind the entry gate. */
+/** Prepare available overview coverage; the gameplay poll handles refinement. */
 export async function preloadInitialDistantTerrain({
-  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, allowPartialCoverage = false,
+  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, installMissingOverview,
 }: InitialDistantTerrainOptions): Promise<void> {
   if (!remote || !world.distantSurface.isEnabled()) return;
   // The overlapped stage owns the progress line until it finishes.
   let reporting = !framesAfter;
-  if (reporting) reportProgress?.(94, 'Loading all distant terrain…');
+  if (reporting) reportProgress?.(94, 'Loading distant terrain overview…');
   // Establish camera demand before the first snapshot pass selects its mips.
   drawFrame();
   let prepared = false, stopped = false, failed = false;
   let failure: unknown;
   const startedAt = performance.now();
-  let pass = 0, value = 94, message = 'Loading distant terrain…', lastReportAt = -Infinity;
+  let value = 94, message = 'Loading distant terrain overview…', lastReportAt = -Infinity;
   let lastDataSummary = '';
   let latestProgress: SurfaceStreamProgress | undefined;
   const report = (force = false) => {
@@ -92,17 +89,19 @@ export async function preloadInitialDistantTerrain({
     message = title + (lastDataSummary ? `\n${lastDataSummary}` : '');
     report(true);
   };
+  const controller = new AbortController();
+  const deadline = AbortSignal.timeout(INITIAL_DISTANT_OVERVIEW_TIMEOUT_MS);
   const options: SurfaceStreamOptions = {
-    getDataBudgetBytes: () => Math.min(INITIAL_DISTANT_REFINEMENT_BYTES,
-      world.getDistantSurfaceSettings().dataBudgetMiB * 1024 * 1024),
+    overviewOnly: true,
+    signal: AbortSignal.any([controller.signal, deadline]),
     getZoneDemand: (x, z) => world.distantSurface.getZoneDemand(x, z),
     onProgress: progress => {
       if (stopped) return;
       const { loadedZones, totalZones, details } = progress;
       const ratio = totalZones > 0 ? loadedZones / totalZones : 0;
       value = Math.max(value, 94 + Math.min(1, ratio) * 3);
-      message = describeProgress(progress, pass);
-      if (details?.totalFiles && (details.phase === 'overview' || details.phase === 'detail')) {
+      message = describeProgress(progress);
+      if (details?.totalFiles && details.phase === 'overview') {
         lastDataSummary = describeDataProgress(progress);
       } else if (details && lastDataSummary) {
         message += `\n${lastDataSummary}`;
@@ -117,28 +116,23 @@ export async function preloadInitialDistantTerrain({
   // Keep rendering while network and connection builders yield. Worker source
   // transfers and bounded GPU publication need these frames to make progress.
   void (async () => {
-    let result: Awaited<ReturnType<SpaceSurfaceSnapshotRemote['loadAll']>>;
-    do {
-      pass++;
-      result = await remote.loadAll(
+    let coverageComplete = false;
+    try {
+      const result = await remote.loadAll(
         zone => { if (!stopped) world.installSurfaceZone(zone); },
         (x, z) => { if (!stopped) world.removeSurfaceZone(x, z); },
         options,
       );
+      coverageComplete = result.coverageComplete;
+    } catch (error) {
       if (stopped) return;
-      // A partial manifest means the server is still building missing zones.
-      if (!result.complete) {
-        if (allowPartialCoverage) break;
-        const available = latestProgress?.details?.availableZones ?? latestProgress?.loadedZones ?? 0;
-        setStage(value, `Waiting for server terrain (${available}/${latestProgress?.totalZones ?? 0} zones available)…`);
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-      // A no-install pass confirms that newly decoded bounds/residuals no
-      // longer request further refinement within the existing data budget.
-      // Complete disk coverage can enter immediately; live streaming handles
-      // fresh versions and further refinement after the loading screen closes.
-    } while (!stopped && (!result.complete || (result.loaded > 0 && !result.revalidating)));
+      if (error !== deadline.reason && !(error instanceof SurfaceSnapshotUnavailableError)) throw error;
+    }
     if (stopped) return;
+    if (!coverageComplete && installMissingOverview) {
+      setStage(value, 'Preparing a whole-world terrain overview…');
+      installMissingOverview();
+    }
     setStage(98, 'Preparing distant terrain for play…');
     await world.finalizeSurfaceConnections();
     prepared = true;
@@ -178,6 +172,7 @@ export async function preloadInitialDistantTerrain({
     }
   } finally {
     stopped = true;
+    controller.abort();
     clearInterval(progressTimer);
   }
 }

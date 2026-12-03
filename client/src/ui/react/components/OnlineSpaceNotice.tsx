@@ -13,7 +13,7 @@ const tutorialDescriptions: Record<OnlineSpaceFeature, string> = {
   'ai-assistant': `${TUTORIAL_ENTITY_PROGRAMMING_NOTE} AI assistance is unavailable in the tutorial.`,
   hosting: 'Server hosting is unavailable in the tutorial. Entities can run locally.',
   character: 'Leave the tutorial to customize your character.',
-  worlds: 'Multiplayer and linked worlds are unavailable in the tutorial.',
+  worlds: 'Multiplayer is unavailable in the tutorial.',
 };
 
 export function OnlineSpaceNotice({ feature, compact = false }: { feature: OnlineSpaceFeature; compact?: boolean }) {

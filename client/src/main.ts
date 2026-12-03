@@ -35,7 +35,7 @@ import {
 import { logConsoleSecurityWarning } from './bootstrap/ConsoleSecurityWarning.ts';
 import { isMonitoringRoute } from './bootstrap/MonitoringRoute.ts';
 import { preloadInitialDistantTerrain } from './bootstrap/InitialDistantTerrain.ts';
-import { LinkedWorldSnapshots } from './bootstrap/LinkedWorldSnapshots.ts';
+import { installSkyweaveOverview } from './bootstrap/SkyweaveSurfaceOverview.ts';
 import { SPACE_OFFLINE_BUILD, SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from './bootstrap/SpaceFeatures.ts';
 import { onlinePanelSettingsTab } from './bootstrap/SpaceSiteLinks.ts';
 import { captureTutorialLevel, tutorialDestination, type TutorialLevel } from './bootstrap/TutorialLevel.ts';
@@ -113,7 +113,6 @@ class Game {
   /** Background far-terrain refinement after entry, for the HUD. */
   distantTerrainProgress: DistantTerrainProgress = { completedFiles: 0, totalFiles: 0, building: false };
   distantTerrainInstalled = false;
-  linkedWorldSnapshots: LinkedWorldSnapshots;
   readonly offline: boolean;
 
   constructor(
@@ -173,13 +172,6 @@ class Game {
     this.playerPhysics = physics.player;
     this.uiStore = spaceUiStore;
     if (session.token) rememberSpacePlayerName(session.player, session.token);
-    this.linkedWorldSnapshots = new LinkedWorldSnapshots({
-      scene: this.sceneRenderer.scene,
-      apiOrigin: session.api_origin,
-      token: session.token,
-      currentWorldId: session.world.id,
-      onState: state => this.uiStore.setLinkedWorldState(state),
-    });
     this.uiStore.setAuthenticatedSession(
       session.api_origin,
       session.token,
@@ -272,6 +264,8 @@ class Game {
     // 3. Connect UI
     this.uiStore.setController(this.controller);
     this.uiStore.setWorld(this.world);
+    const surfaceRemote = this.surfaceSnapshotRemote;
+    this.uiStore.setDistantSurfaceCacheAction(surfaceRemote?.clearCache?.bind(surfaceRemote) ?? null);
     this.uiStore.setContraptions(this.contraptionManager);
     this.uiStore.setSceneRenderer(this.sceneRenderer);
     this.uiStore.setParticleSystem(this.particleSystem);
@@ -451,10 +445,13 @@ class Game {
   }
 
   async preloadInitialDistantTerrain(reportProgress?: (value: number, message: string) => void,
-    framesAfter?: Promise<unknown>, allowPartialCoverage = false) {
+    framesAfter?: Promise<unknown>) {
+    const { seed, version } = this.world.terrainGen;
     await preloadInitialDistantTerrain({
       framesAfter,
-      allowPartialCoverage,
+      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE
+        ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone))
+        : undefined,
       remote: this.surfaceSnapshotRemote,
       world: this.world,
       drawFrame: () => this.sceneRenderer.prepareInitialTerrainFrame(
@@ -503,13 +500,12 @@ class Game {
     this.frameCount = 0;
     this.lastFpsTime = performance.now();
     requestAnimationFrame(this.animate);
-    if (!this.offline) this.uiStore.connectLinkedWorlds(enabled => { void this.linkedWorldSnapshots.setEnabled(enabled); });
-    window.addEventListener('pagehide', () => this.linkedWorldSnapshots.dispose());
-    window.addEventListener('pageshow', event => {
+    if (SPACE_TUTORIAL) {
       // Re-entering a tutorial must also reset when restored from the back/forward cache.
-      if (SPACE_TUTORIAL && event.persisted) { window.location.reload(); return; }
-      if (!this.offline && event.persisted) this.uiStore.connectLinkedWorlds(enabled => { void this.linkedWorldSnapshots.setEnabled(enabled); });
-    });
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) window.location.reload();
+      });
+    }
     // Initial preparation owns the first downloads. Only then begin refreshes.
     window.setTimeout(() => { void this.syncSurfaceSnapshots(); }, 1000);
   }
@@ -580,7 +576,6 @@ class Game {
     // movement, entity code, and entity physics advance only on the immutable
     // 20 Hz simulation clock below.
     this.controller.updateRender(dt);
-    this.linkedWorldSnapshots.update(dt);
     const simulation = this.entitySimulationClock.advance(dt, simulationDt => {
       this.entitySync?.enforceExecutionLeases();
       this.entitySync?.updateReplicaPoses(simulationDt);
@@ -773,8 +768,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       // Distant terrain manifests, cache reads and downloads overlap the near
       // AOI; its loading frames and shader preparation follow the near AOI.
       const nearTerrain = game.preloadInitialTerrain(reportProgress);
-      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain,
-        session.world.terrain_generator_version === TERRAIN_GENERATOR_SKYWEAVE);
+      const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain);
       void distantTerrain.catch(() => {});
       await nearTerrain;
       await distantTerrain;

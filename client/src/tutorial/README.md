@@ -126,6 +126,6 @@ explicitly saved in the local authoring session.
 Backpacks use the same persistent browser storage as other worlds on the same
 origin and are never included in a lesson.
 
-Market, publishing, hosting, multiplayer, linked worlds, external agents, AI
+Market, publishing, hosting, multiplayer, external agents, AI
 services and account features show tutorial guidance instead of contacting their
 services. Local entity editing, compilation and execution remain available.

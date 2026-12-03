@@ -8,6 +8,7 @@ export interface SurfaceByteCache {
   remove(digest: string): Promise<void>;
   getManifest?(key: string): Promise<string | undefined>;
   putManifest?(key: string, manifest: string): Promise<void>;
+  clearWorldSnapshots?(key: string, currentDigests: ReadonlySet<string>): Promise<void>;
 }
 
 const STORE = 'snapshots';
@@ -81,6 +82,19 @@ export function surfaceDiskBudget(quota?: number): number {
 }
 
 interface CacheMetadata { digest: string; size: number; accessed: number }
+
+function manifestDigests(serialized: string): string[] {
+  try {
+    const { zones } = JSON.parse(serialized) as { zones?: Array<{
+      digest?: unknown;
+      lods?: Array<{ digest?: unknown } | null>;
+    }> };
+    if (!Array.isArray(zones)) return [];
+    return zones.flatMap(zone => zone && typeof zone === 'object'
+      ? [zone.digest, ...(Array.isArray(zone.lods) ? zone.lods.map(level => level?.digest) : [])]
+      : []).filter((digest): digest is string => typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest));
+  } catch { return []; }
+}
 
 export function createSurfaceDiskCache(): SurfaceByteCache {
   let database: Promise<IDBDatabase | null> | undefined;
@@ -232,6 +246,43 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
           };
         };
       });
+    },
+    async clearWorldSnapshots(key, currentDigests) {
+      await writes.drain();
+      if (!await open()) return;
+      const cleared = await transact<boolean>([MANIFESTS, STORE, META, ACCOUNTING], 'readwrite', (transaction, result) => {
+        const manifests = transaction.objectStore(MANIFESTS);
+        const request = manifests.getAll();
+        request.onsuccess = () => {
+          const digests = new Set(currentDigests);
+          const retained = new Set<string>();
+          for (const row of request.result) {
+            const destination = row.key === key ? digests : retained;
+            for (const digest of manifestDigests(row.manifest)) destination.add(digest);
+          }
+          for (const digest of retained) digests.delete(digest);
+          manifests.delete(key);
+          if (!digests.size) { result(true); return; }
+          const store = transaction.objectStore(STORE), meta = transaction.objectStore(META);
+          withTotal(transaction, total => {
+            let remaining = digests.size;
+            for (const digest of digests) {
+              touches.delete(digest);
+              const entry = meta.get(digest);
+              entry.onsuccess = () => {
+                total -= Number(entry.result?.size) || 0;
+                store.delete(digest);
+                meta.delete(digest);
+                if (--remaining === 0) {
+                  transaction.objectStore(ACCOUNTING).put(Math.max(0, total), TOTAL);
+                  result(true);
+                }
+              };
+            }
+          });
+        };
+      });
+      if (!cleared) throw new Error('Could not clear local terrain snapshots.');
     },
     async get(digest) {
       // Large blob reads use readonly transactions; LRU touches are batched.

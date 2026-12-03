@@ -330,8 +330,8 @@ test('surface-zone remote verifies and progressively installs manifest entries',
   const result = await remote.loadAll(zone => installed.push(`${zone.zoneX},${zone.zoneZ}`));
   const unchanged = await remote.loadAll(zone => installed.push(`${zone.zoneX},${zone.zoneZ}`));
 
-  assert.deepEqual(result, { loaded: 1, complete: true });
-  assert.deepEqual(unchanged, { loaded: 0, complete: true });
+  assert.deepEqual(result, { loaded: 1, coverageComplete: true, complete: true });
+  assert.deepEqual(unchanged, { loaded: 0, coverageComplete: true, complete: true });
   assert.deepEqual(installed, ['0,0']);
   assert.equal(requests.length, 3);
   assert.equal(requests.every(request => request.authorization === 'Bearer test-token'), true);
@@ -480,7 +480,7 @@ test('surface progress covers concurrent cache reads, streamed detail and queued
   await queued;
   assert.equal(progress.at(-1)!.details!.completedFiles, 0, 'verified bytes still wait for installation');
   releasePublication();
-  assert.deepEqual(await loading, { loaded: 4, complete: true });
+  assert.deepEqual(await loading, { loaded: 4, coverageComplete: true, complete: true });
   const finished = progress.at(-1)!;
   assert.equal(finished.loadedZones, 2, 'refinements must not double-count zones');
   assert.deepEqual(finished.details, {

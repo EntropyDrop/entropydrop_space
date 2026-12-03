@@ -58,10 +58,6 @@ import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, LIGHTING_QUALITY_SETTING_KEY,
   normalizeLightingQuality, type LightingQuality,
 } from '../../../engine/render/LightingQuality.ts';
-import {
-  DEFAULT_EMISSIVE_BLOOM_QUALITY, EMISSIVE_BLOOM_SETTING_KEY,
-  normalizeEmissiveBloomQuality, type EmissiveBloomQuality,
-} from '../../../engine/render/EmissiveBloomQuality.ts';
 import { entityDisplayName, entityRunStatus } from '../utils/entityNameplate.ts';
 import type { SpaceHostingList, SpaceEntityHostingStatus } from '../../../bootstrap/SpaceEntityClient.ts';
 import { networkTraffic, type NetworkRates } from '../../../bootstrap/NetworkTraffic.ts';
@@ -83,7 +79,6 @@ export const IDLE_DISTANT_TERRAIN_PROGRESS: DistantTerrainProgress = Object.free
 function sameDistantTerrainProgress(a: DistantTerrainProgress, b: DistantTerrainProgress) {
   return a.completedFiles === b.completedFiles && a.totalFiles === b.totalFiles && a.building === b.building;
 }
-import { LINKED_WORLDS_OFF, LINKED_WORLDS_SETTING_KEY, type LinkedWorldState } from '../../../bootstrap/LinkedWorldSnapshots.ts';
 import { SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from '../../../bootstrap/SpaceFeatures.ts';
 import { RESOLUTION_SCALE_PRESETS } from '../../../engine/render/AdaptiveResolution.ts';
 import { DEFAULT_MUSIC_ENABLED } from '../../../engine/audio/SoundManager.ts';
@@ -258,7 +253,6 @@ export interface SpaceUiSnapshot {
   sceneRenderer: UiSceneRenderer | null;
   navigationSystem: UiNavigationSystem | null;
   minimap: UiMinimap | null;
-  linkedWorlds: LinkedWorldState;
   hasStarted: boolean;
   pointerLocked: boolean;
   activeModal: SpaceModal;
@@ -311,6 +305,7 @@ export interface SpaceUiSnapshot {
   minimapEnabled: boolean;
   particlesEnabled: boolean;
   distantSurfaceEnabled: boolean;
+  distantSurfaceCacheState: 'unavailable' | 'ready' | 'clearing';
   distantSurfaceSettings: DistantSurfaceSettings;
   worldProjection: WorldProjection;
   resolutionScaleMode: ResolutionScaleSetting | 'auto';
@@ -319,7 +314,6 @@ export interface SpaceUiSnapshot {
   resolutionTargetFps: number;
   shadowsEnabled: boolean;
   lightingQuality: LightingQuality;
-  emissiveBloomQuality: EmissiveBloomQuality;
   skinWarning: string | null;
   currentSkin: { url: string; model: 'strong' | 'slim' } | null;
   apiWorldId: string | null;
@@ -430,6 +424,7 @@ export class SpaceUiStore {
   private entityOutputCollector = new EntityOutputCollector();
   private particleSystem: any = null;
   private marketClient: SpaceMarketClient | null = null;
+  private clearDistantSurfaceCacheAction: (() => Promise<void>) | null = null;
   private tutorialActions: {
     navigate(enter: boolean): Promise<void>;
     save: (() => Promise<void>) | null;
@@ -437,7 +432,6 @@ export class SpaceUiStore {
   private apiKeyClient: SpaceApiKeyClient | null = null;
   private queueCancelHandler: (() => Promise<void>) | null = null;
   private enterOnlineHandler: (() => void) | null = null;
-  private linkedWorldsHandler: ((enabled: boolean) => void) | null = null;
   private entityHostingHandlers: EntityHostingHandlers | null = null;
 
   private snapshot: SpaceUiSnapshot = {
@@ -509,9 +503,9 @@ export class SpaceUiStore {
     cameraDistance: 4,
     renderDistance: 12,
     minimapEnabled: false,
-    linkedWorlds: { ...LINKED_WORLDS_OFF },
     particlesEnabled: true,
     distantSurfaceEnabled: !SPACE_TUTORIAL,
+    distantSurfaceCacheState: 'unavailable',
     distantSurfaceSettings: { ...DEFAULT_DISTANT_SURFACE_SETTINGS },
     worldProjection: 'torus',
     resolutionScaleMode: '1',
@@ -520,7 +514,6 @@ export class SpaceUiStore {
     resolutionTargetFps: 120,
     shadowsEnabled: false,
     lightingQuality: DEFAULT_LIGHTING_QUALITY,
-    emissiveBloomQuality: DEFAULT_EMISSIVE_BLOOM_QUALITY,
     skinWarning: null,
     currentSkin: null,
     apiWorldId: null,
@@ -846,14 +839,12 @@ export class SpaceUiStore {
     let setting: ResolutionScaleSetting = '1';
     let shadowsEnabled = false;
     let lightingQuality = DEFAULT_LIGHTING_QUALITY;
-    let emissiveBloomQuality = DEFAULT_EMISSIVE_BLOOM_QUALITY;
     let worldProjection: WorldProjection = 'torus';
     try {
       setting = normalizeResolutionScaleSetting(localStorage.getItem('space_setting_resolution_scale'));
       worldProjection = localStorage.getItem(WORLD_PROJECTION_SETTING_KEY) === 'flat' ? 'flat' : 'torus';
       shadowsEnabled = localStorage.getItem('space_setting_shadows') === 'true';
       lightingQuality = normalizeLightingQuality(localStorage.getItem(LIGHTING_QUALITY_SETTING_KEY));
-      emissiveBloomQuality = normalizeEmissiveBloomQuality(localStorage.getItem(EMISSIVE_BLOOM_SETTING_KEY));
     } catch { }
     this.setWorldProjection(worldProjection, false);
     this.setDistantSurfaceEnabled(this.snapshot.distantSurfaceEnabled, false);
@@ -861,9 +852,8 @@ export class SpaceUiStore {
       || sceneRenderer?.getResolutionScaleState?.();
     shadowsEnabled = sceneRenderer?.setShadowsEnabled?.(shadowsEnabled) ?? shadowsEnabled;
     lightingQuality = sceneRenderer?.setLightingQuality?.(lightingQuality) ?? lightingQuality;
-    emissiveBloomQuality = sceneRenderer?.setEmissiveBloomQuality?.(emissiveBloomQuality) ?? emissiveBloomQuality;
     this.patch({
-      sceneRenderer, shadowsEnabled, lightingQuality, emissiveBloomQuality,
+      sceneRenderer, shadowsEnabled, lightingQuality,
       ...resolutionSnapshot(sceneRenderer?.getResolutionScaleState?.() || state)
     });
   }
@@ -2115,7 +2105,6 @@ export class SpaceUiStore {
       minimapEnabled: minimap?.isEnabled?.() ?? this.snapshot.minimapEnabled,
       shadowsEnabled: sceneRenderer?.getShadowsEnabled?.() ?? this.snapshot.shadowsEnabled,
       lightingQuality: sceneRenderer?.getLightingQuality?.() ?? this.snapshot.lightingQuality,
-      emissiveBloomQuality: sceneRenderer?.getEmissiveBloomQuality?.() ?? this.snapshot.emissiveBloomQuality,
       worldProjection: getWorldProjection(),
       ...resolution,
       musicEnabled,
@@ -2210,27 +2199,6 @@ export class SpaceUiStore {
     if (persist) try { localStorage.setItem('space_setting_minimap', String(value)); } catch { }
   }
 
-  connectLinkedWorlds(handler: (enabled: boolean) => void): void {
-    if (SPACE_LOCAL_SESSION) {
-      this.patch({ linkedWorlds: { ...LINKED_WORLDS_OFF } });
-      return;
-    }
-    this.linkedWorldsHandler = handler;
-    let enabled = false;
-    try { enabled = localStorage.getItem(LINKED_WORLDS_SETTING_KEY) === 'true'; } catch { }
-    this.setLinkedWorldsEnabled(enabled, false);
-  }
-
-  setLinkedWorldState(state: LinkedWorldState): void {
-    this.patch({ linkedWorlds: { ...state } });
-  }
-
-  setLinkedWorldsEnabled(enabled: boolean, persist = true): void {
-    if (SPACE_LOCAL_SESSION) return;
-    this.linkedWorldsHandler?.(enabled);
-    if (persist) try { localStorage.setItem(LINKED_WORLDS_SETTING_KEY, String(enabled)); } catch { }
-  }
-
   setParticlesEnabled(enabled: boolean, persist = true): void {
     const value = this.particleSystem?.setEnabled?.(Boolean(enabled)) ?? Boolean(enabled);
     this.patch({ particlesEnabled: value });
@@ -2246,6 +2214,25 @@ export class SpaceUiStore {
     this.patch({ distantSurfaceEnabled: value });
     if (persist && !SPACE_TUTORIAL) {
       try { localStorage.setItem(DISTANT_SURFACE_ENABLED_SETTING_KEY, String(value)); } catch { }
+    }
+  }
+
+  setDistantSurfaceCacheAction(clear: (() => Promise<void>) | null): void {
+    this.clearDistantSurfaceCacheAction = clear;
+    this.patch({ distantSurfaceCacheState: clear ? 'ready' : 'unavailable' });
+  }
+
+  async clearDistantSurfaceCache(): Promise<void> {
+    const clear = this.clearDistantSurfaceCacheAction;
+    if (!clear || this.snapshot.distantSurfaceCacheState !== 'ready') return;
+    this.patch({ distantSurfaceCacheState: 'clearing' });
+    try {
+      await clear();
+      this.showToast('Local terrain snapshots cleared');
+    } catch {
+      this.showToast('Could not clear local terrain snapshots. Try again.', { tone: 'warning' });
+    } finally {
+      if (this.clearDistantSurfaceCacheAction === clear) this.patch({ distantSurfaceCacheState: 'ready' });
     }
   }
 
@@ -2314,13 +2301,6 @@ export class SpaceUiStore {
       try { localStorage.setItem(LIGHTING_QUALITY_SETTING_KEY, value); } catch { }
       this.showToast(`Lighting quality: ${LIGHTING_PRESETS[value].label}`);
     }
-  }
-
-  setEmissiveBloomQuality(quality: EmissiveBloomQuality): void {
-    const normalized = normalizeEmissiveBloomQuality(quality);
-    const value = this.snapshot.sceneRenderer?.setEmissiveBloomQuality?.(normalized) ?? normalized;
-    this.patch({ emissiveBloomQuality: value });
-    try { localStorage.setItem(EMISSIVE_BLOOM_SETTING_KEY, value); } catch { }
   }
 
   private buildSelectorView(): SelectorView {

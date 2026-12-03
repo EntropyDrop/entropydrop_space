@@ -24,6 +24,31 @@ test('unavailable browser storage is a non-blocking cache miss', async () => {
   await cache.remove('a'.repeat(64));
   assert.equal(await cache.getManifest!('world'), undefined);
   await cache.putManifest!('world', '{}');
+  await cache.clearWorldSnapshots!('world', new Set());
+});
+
+test('clearing one world preserves manifests and snapshot bytes shared with another world', async t => {
+  const { IDBFactory } = await import('fake-indexeddb');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  });
+  const cache = createSurfaceDiskCache();
+  const [old, current, shared, other] = ['a', 'b', 'c', 'd'].map(digest => digest.repeat(64));
+  const otherManifest = JSON.stringify({ zones: [{ digest: other, lods: [{ digest: shared }] }] });
+  await cache.putManifest!('world', JSON.stringify({ zones: [{ digest: old, lods: [{ digest: shared }] }] }));
+  await cache.putManifest!('other', otherManifest);
+  const writes = [old, current, shared, other].map(digest => cache.put(digest, Uint8Array.of(1)));
+  await cache.clearWorldSnapshots!('world', new Set([current, shared]));
+  await Promise.all(writes);
+  assert.equal(await cache.getManifest!('world'), undefined);
+  assert.equal(await cache.getManifest!('other'), otherManifest);
+  assert.equal(await cache.get(old), undefined);
+  assert.equal(await cache.get(current), undefined);
+  assert.deepEqual(await cache.get(shared), Uint8Array.of(1));
+  assert.deepEqual(await cache.get(other), Uint8Array.of(1));
 });
 
 test('large terrain cache records shrink without changing authenticated bytes', async () => {

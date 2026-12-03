@@ -164,18 +164,20 @@ on realtime disconnect, and before page suspension. Backpack data remains browse
 migrates old slots and selection while retaining the original stored bytes.
 Unsupported backpack versions are rejected. Player-authored standard
 and micro-voxel terrain overlays are loaded from the authenticated spaceAPI and
-sent back in idempotent batches of at most 256 mutations. A durable browser
-outbox under `space.world-edits.v3.*` preserves unacknowledged batches across a
-refresh; obsolete `space.world-edits.v1.*`/`v2` local-only overlays are ignored
-rather than migrated, so only v3 edits are uploaded.
+sent back in idempotent batches sized by the server's advertised limit, with
+256 mutations as the legacy default. A durable browser outbox under
+`space.world-edits.v3.*` keeps the ID and operations of attempted batches together
+across a refresh. A server that cannot accept an intact retry leaves the batch
+queued locally for a compatible server. Obsolete `space.world-edits.v1.*`/`v2`
+local-only overlays are ignored, so only v3 edits are uploaded.
 
-The entry gate waits for the complete near AOI and all 128 distant zone
-snapshots before exposing Play. It also finishes the initial view's refinement,
-mesh publication, terrain fades and GPU uploads at the saved graphics settings.
-Loading progress reports distant zones as they arrive. Missing server-generated
-zones keep the gate open; download or rendering failures show the entry error
-instead of starting gameplay with incomplete terrain. Later world revisions
-continue refreshing in the background after entry.
+The entry gate waits for the complete near AOI and prepares available coarse
+distant terrain, including cached or last-good snapshots during a rebuild.
+After the overview deadline or a temporary remote failure, Skyweave fills
+missing zones with its seeded overview and other worlds retain available
+coverage. Entry finishes mesh publication and GPU preparation for that view.
+The background poll fills remaining gaps, applies newer world revisions and
+refines distant terrain at the player's graphics settings.
 
 The distant world no longer uses a browser-generated low-poly thumbnail or a
 synthetic doughnut. The backend builds 128 revisioned `32x32`-chunk zone
@@ -243,45 +245,6 @@ picking, normals and near/far culling follow the selected projection.
 
 The selected terrain shape is saved locally and restored on reload. Frame rate
 does not change the terrain shape.
-
-Settings → Graphics → Camera & View includes an experimental **Chain-Linked
-Worlds** checkbox, off by default and saved locally. The current world stays live
-as the fixed middle link of a three-ring chain. Two other worlds (preferring
-Nature, Copper Metropolis and Aether Archipelago) are loaded once from
-authenticated distant terrain snapshots, at the same size as the live world.
-This linked-ring composition is hidden in Flat mode; its snapshots and preference
-are retained for returning to Ring.
-The live ring lies in XZ; the two snapshot rings lie in XY, centered at x=-4R/3
-and x=+4R/3. Each end ring links the middle once. The two ends are separate and
-do not link each other. There are no connecting shafts or bearings.
-
-The left and right snapshot rings rotate in opposite directions around their
-own normals, once every 12 and 18 minutes respectively. Their centers and planes
-stay fixed, preserving the chain links and terrain-envelope clearance. Only
-render transforms animate; geometry and snapshot data stay frozen. Rotation
-uses the bounded display-frame delta, pauses during loading, and resets on
-disable. The live world's coordinates, rendering and physics are unchanged.
-
-Additional worlds are display-only, with no editing, picking, collisions,
-entities, player presence or realtime connections. Snapshot access uses the
-existing membership join endpoint when necessary, without admission,
-player-position writes or simulation. Both complete snapshots must load before
-either is displayed. Errors leave the live world usable and offer Retry;
-unchecking cancels downloads and releases geometry and materials. Re-enabling
-loads fresh snapshots. This view adds rendering/memory cost and starts only
-after the primary world's entry gate completes.
-
-For equal-radius circles in this orthogonal chain, let d be the adjacent center
-offset, with R < d < 2R. Adjacent centerline clearance is 2R-d, while the two ends
-have clearance 2d-2R. Balancing these at d=4R/3 maximizes the minimum within this
-layout family, giving every pair centerline clearance 2R/3. With
-R=16384/(2*pi) and tube radius r=2048/(2*pi), the reference-surface gap is
-2R/3-2r = 1086.5 m. The complete 0..256 m terrain height range fits inside a tube
-of radius r+(256-16)*(1+r/R) = 595.95 m, giving a conservative terrain-envelope
-gap of 546.5 m throughout rotation. Settings show both values. The bound excludes
-entities and camera-local rendering correction and is not an exact live terrain
-mesh distance. Run `node client/tools/linked-world-clearance.ts` from the
-workspace root to verify every pair numerically at multiple rotation phases.
 
 ## Player spawn and reconnect
 

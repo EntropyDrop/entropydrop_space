@@ -30,7 +30,7 @@ export const ONLINE_SPACE_FEATURES = {
   character: { title: 'Your Online Character', panel: 'character', action: 'Customize Character Online',
     description: 'This offline edition uses the included character skin. Sign in to Space Online to select, upload or generate your own skins.' },
   worlds: { title: 'Shared Worlds Online', panel: 'worlds', action: 'Explore Shared Worlds Online',
-    description: 'Multiplayer, shared world saves, distant server snapshots and chain-linked worlds are available in Space Online. This edition generates nearby terrain locally.' },
+    description: 'Multiplayer, shared world saves, and distant server snapshots are available in Space Online. This edition generates nearby terrain locally.' },
 } as const satisfies Record<string, { title: string; panel: OnlineSpacePanel; action: string; description: string }>;
 
 export type OnlineSpaceFeature = keyof typeof ONLINE_SPACE_FEATURES;

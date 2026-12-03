@@ -75,16 +75,13 @@ test('offline policy rejects account clients and does not read or save model cre
   assert.equal(store.getSnapshot().agentBusy, false);
 });
 
-test('offline policy cannot install hosting or linked-world network handlers', async () => {
+test('offline policy cannot install hosting network handlers', async () => {
   const store = new SpaceUiStore();
   const forbidden = async (): Promise<never> => assert.fail('offline handler must not run');
   store.setEntityHostingHandlers({ host: forbidden, stop: forbidden, get: forbidden, refresh: forbidden });
   assert.equal(await store.hostEntity({ publicId: 'local' }, 1), false);
   assert.equal(await store.stopHostedEntity('local'), false);
   await store.refreshHosting();
-  store.connectLinkedWorlds(() => assert.fail('offline world linking must not run'));
-  store.setLinkedWorldsEnabled(true);
-  assert.equal(store.getSnapshot().linkedWorlds.enabled, false);
 });
 
 test('offline API keys and Agent Build expose separate online links without key controls', () => {

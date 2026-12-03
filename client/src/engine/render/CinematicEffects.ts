@@ -3,8 +3,7 @@ import { Fn, If, Loop, Continue, uv, texture, uniform, vec2, vec3, vec4, float, 
   max, min, abs, dot, cross, mix, clamp, smoothstep, exp, exp2, log2, pow, sin, cos, sqrt, floor, fract, renderOutput } from 'three/tsl';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
-import { BoundedBloom, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
-import { DEFAULT_EMISSIVE_BLOOM_QUALITY, EMISSIVE_BLOOM_PRESETS, type EmissiveBloomQuality } from './EmissiveBloomQuality.ts';
+import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
 
 const ATMOSPHERE_BLOOM_STRENGTH = .06;
 const fullscreen = (node: any, name: string) => {
@@ -34,7 +33,6 @@ export class CinematicEffects {
   readonly secondary: THREE.NodeMaterial;
   readonly output: THREE.NodeMaterial;
   readonly bloom: BoundedBloom;
-  private readonly emissiveBloomScale = uniform(EMISSIVE_BLOOM_PRESETS[DEFAULT_EMISSIVE_BLOOM_QUALITY].strength / ATMOSPHERE_BLOOM_STRENGTH);
   readonly antialias: ReturnType<typeof fxaa>;
   private readonly quad = new THREE.QuadMesh();
   private pipeline: THREE.RenderPipeline | null = null;
@@ -149,7 +147,7 @@ export class CinematicEffects {
     const scene = colorAt(uv()), atmosphere = texture(this.atmosphereTarget.texture);
     const highlights = atmosphere.rgb.mul(smoothstep(1.5,1.51,dot(atmosphere.rgb,vec3(.2126,.7152,.0722))));
     const bloomSource = highlights.mul(emissiveCoverage(scene).oneMinus())
-      .add(emissiveBloomColor(scene).mul(this.emissiveBloomScale));
+      .add(emissiveBloomColor(scene).mul(EMISSIVE_BLOOM_STRENGTH / ATMOSPHERE_BLOOM_STRENGTH));
     this.bloom = new BoundedBloom(vec4(bloomSource,1),ATMOSPHERE_BLOOM_STRENGTH);
     this.output = fullscreen(Fn(() => {
       const color = renderOutput(vec4(atmosphere.rgb.add(this.bloom.rgb),1),THREE.AgXToneMapping,THREE.SRGBColorSpace).rgb.toVar();
@@ -172,9 +170,6 @@ export class CinematicEffects {
   }
   setSecondaryResolutionScale(scale: .5 | 1) { this.secondaryScale=scale; this.setSize(this.sceneTarget.width,this.sceneTarget.height); }
   getSecondaryResolutionScale() { return this.secondaryScale; }
-  setEmissiveBloomQuality(quality: EmissiveBloomQuality) {
-    this.emissiveBloomScale.value = EMISSIVE_BLOOM_PRESETS[quality].strength / ATMOSPHERE_BLOOM_STRENGTH;
-  }
   render(renderer: SpaceRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
     sunDirection: THREE.Vector3, surfaceUp: THREE.Vector3) {
     renderer.getDrawingBufferSize(this.size); this.setSize(this.size.x,this.size.y);

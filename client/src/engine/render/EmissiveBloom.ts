@@ -2,14 +2,16 @@ import * as THREE from 'three/webgpu';
 import { clamp, dot, max, texture, vec3, vec4 } from 'three/tsl';
 import BloomNode from 'three/addons/tsl/display/BloomNode.js';
 import { VOXEL_EMISSIVE_INTENSITY } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
-import { EMISSIVE_BLOOM_PRESETS, type EmissiveBloomQuality } from './EmissiveBloomQuality.ts';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 
-export class BoundedBloom extends BloomNode {
-  maxSize = 2560;
+export const EMISSIVE_BLOOM_STRENGTH = .32;
 
-  constructor(input: THREE.Node<'vec4'>, strength: number) {
+export class BoundedBloom extends BloomNode {
+  private readonly maxSize: number;
+
+  constructor(input: THREE.Node<'vec4'>, strength: number, maxSize = 2560) {
     super(input, strength, .15, 0);
+    this.maxSize = maxSize;
     // Screenshots and entry warm-up can draw a fresh scene within the same animation frame.
     this.updateBeforeType = THREE.NodeUpdateType.RENDER;
   }
@@ -49,14 +51,8 @@ export class EmissiveBloom {
     this.sceneTarget.texture.userData.voxelEmissionMask = true;
 
     const sceneColor = texture(this.sceneTarget.texture);
-    this.bloom = new BoundedBloom(vec4(emissiveBloomColor(sceneColor), 1), 1);
+    this.bloom = new BoundedBloom(vec4(emissiveBloomColor(sceneColor), 1), EMISSIVE_BLOOM_STRENGTH, 1280);
     this.pipeline = new THREE.RenderPipeline(renderer, vec4(sceneColor.rgb.add(this.bloom.rgb), 1));
-  }
-
-  setQuality(quality: Exclude<EmissiveBloomQuality, 'off'>) {
-    const preset = EMISSIVE_BLOOM_PRESETS[quality];
-    this.bloom.strength.value = preset.strength;
-    this.bloom.maxSize = preset.maxSize;
   }
 
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {

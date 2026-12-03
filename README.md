@@ -140,9 +140,9 @@ The default world is Aether Archipelago; `?world=nature` and
 `?world=copper-metropolis` select the other included procedural worlds.
 Terrain edits, entities, backpack contents and player position persist in browser
 storage when available. Clearing browser data removes local saves; export important
-backpack items as Protobuf for backup or transfer. Far-terrain server snapshots and
-chain-linked worlds are unavailable. Market, publishing, custom skins and Agent
-Build link to `https://space.entropydrop.com/` in a new tab; online saves are separate.
+backpack items as Protobuf for backup or transfer. Far-terrain server snapshots
+are unavailable. Market, publishing, custom skins and Agent Build link to
+`https://space.entropydrop.com/` in a new tab; online saves are separate.
 Feature links open their corresponding panel or settings tab after online login
 once the updated online client is deployed.
 
@@ -155,7 +155,7 @@ once the updated online client is deployed.
 | Entity AI assistant and model API settings | Replaced with guidance; stored model keys are neither loaded nor saved | `?panel=agent-build` |
 | Paid entity hosting | Replaced with transfer guidance; hosting handlers cannot be installed | `?panel=hosting` |
 | Account character skins | Replaced with online customization guidance | `?panel=character` |
-| Multiplayer, shared saves, server snapshots and linked worlds | Network adapters disabled; graphics settings explain online world features | `?panel=worlds` |
+| Multiplayer, shared saves, and server snapshots | Network adapters disabled; graphics settings explain online world features | `?panel=worlds` |
 
 All destinations use `https://space.entropydrop.com/` and open a new tab.
 Local editing, script compilation/execution, physics, backpack import/export and
