@@ -196,6 +196,26 @@ export class PlayerPhysics {
     return Math.max(-Infinity, ...this.getIntersectingSolidBlocks(this.getAABB()).map(block => this.getBlockAABB(block).maxY));
   }
 
+  protected canStandUp() {
+    if (!this.isCrouching) return true;
+    const standHeight = this.height;
+    const crouchHeight = 1.45;
+    if (standHeight <= crouchHeight) return true;
+    const inset = 0.001;
+    const hw = Math.max(1e-4, this.width / 2 - inset);
+    const headroom: CollisionBounds = {
+      minX: this.position.x - hw,
+      maxX: this.position.x + hw,
+      minY: this.position.y + crouchHeight,
+      maxY: this.position.y + standHeight,
+      minZ: this.position.z - hw,
+      maxZ: this.position.z + hw,
+    };
+    if (this.getIntersectingSolidBlocks(headroom).length > 0) return false;
+    return !this.getContraptionCollisionBoxes(this.getNearbyContraptions(), headroom)
+      .some(box => this.aabbIntersects(headroom, box));
+  }
+
   capturePreviousPosition() {
     this.previousPosition.copy(this.position);
   }
@@ -220,7 +240,8 @@ export class PlayerPhysics {
     if (!(dt > 0)) return;
     const jumpPressed = moveInput.jumpPressed ?? (!!moveInput.jump && !this.jumpHeld);
     this.jumpHeld = !!moveInput.jump;
-    this.isCrouching = !this.isFlying && !!moveInput.crouch;
+    const wantsCrouch = !this.isFlying && !!moveInput.crouch;
+    this.isCrouching = wantsCrouch || (this.isCrouching && !this.isFlying && !this.canStandUp());
 
     // Follow the solved contact-point transform, not velocity * dt. Collision
     // push-outs and scripted rotations can change the pose without matching

@@ -253,3 +253,105 @@ test('stopped bodies remain solid and resume on the same Rapier body', async () 
     assert.ok(stopped.position.x > start);
   } finally { moving.dispose(); stopped.dispose(); }
 });
+
+test('Rapier player walks smoothly across standard, micro, seam, large-coord, and wall boundaries without snagging', async () => {
+  const scene = new Scene();
+  const world = new World(scene, 42, null, 1, true);
+  world.useLiveMicroCollision();
+  const physics = await loadRapierPhysics(world);
+  const manager = new ContraptionManager(scene, world, null, null);
+  try {
+    const clearChunks = (coords: Array<[number, number]>) => {
+      for (const [cx, cz] of coords) {
+        const chunk = world.getOrCreateChunk(cx, cz);
+        chunk.blocks.fill(0);
+        world.microVoxels.clearChunk(((cx % 1024) + 1024) % 1024, ((cz % 128) + 128) % 128);
+      }
+    };
+
+    // 1. Flush standard -> alternating-thickness micro floor + micro wall slide + jump against wall
+    clearChunks([[0, 0], [1, 0]]);
+    for (let x = 0; x < 4; x++) for (let z = 0; z < 4; z++) world.setBlock(x, 0, z, BlockTypes.COLOR_BLOCK, false);
+    for (let mx = 32; mx < 128; mx++) for (let mz = 0; mz < 32; mz++) {
+      world.setMicroBlock(mx, 7, mz, 0xffffff);
+      if ((mx & 1) === 0) world.setMicroBlock(mx, 6, mz, 0xcccccc);
+    }
+    for (let mx = 0; mx < 128; mx++) for (let my = 8; my < 24; my++) world.setMicroBlock(mx, my, 24, 0xaaaaaa);
+
+    const player = new RapierPlayerPhysics(physics.module, world, manager);
+    player.setInitialPosition(1.5, 1.0, 2.69);
+    const startX = player.position.x;
+    for (let i = 0; i < 90; i++) {
+      const prevX = player.position.x;
+      player.update(1 / 60, { forward: true, right: true }, -Math.PI / 2);
+      assert.equal(player.isOnGround, true, `lost ground while sliding along micro wall at tick ${i}`);
+      if (i >= 5) assert.ok(player.position.x > prevX + 0.01, `snagged on seam at tick ${i}, x=${player.position.x}`);
+    }
+    assert.ok(player.position.x - startX > 4.5, `expected smooth slide across standard+micro floor, moved ${player.position.x - startX}`);
+
+    // Jump while pressed flush against vertical micro wall at x=12
+    for (let my = 8; my < 40; my++) for (let mz = 0; mz < 32; mz++) world.setMicroBlock(96, my, mz, 0x888888);
+    player.setInitialPosition(11.65, 1.0, 1.5);
+    for (let i = 0; i < 10; i++) player.update(1 / 60, { forward: true }, -Math.PI / 2);
+    assert.equal(player.isOnGround, true);
+    let peakY = player.position.y;
+    player.update(1 / 60, { forward: true, jumpPressed: true, jump: true }, -Math.PI / 2);
+    for (let i = 0; i < 60; i++) {
+      player.update(1 / 60, { forward: true }, -Math.PI / 2);
+      if (player.position.y > peakY) peakY = player.position.y;
+    }
+    assert.ok(peakY > 2.4, `jump against micro wall snagged at peakY=${peakY}`);
+    assert.equal(player.isOnGround, true);
+    assert.ok(Math.abs(player.position.y - 1.0) < 0.005);
+
+    // 2. Large-coordinate precision (x=10570) + torus seam (x=16384)
+    clearChunks([[660, 95], [661, 95]]);
+    for (let x = 10564; x < 10572; x++) for (let z = 1528; z < 1534; z++) world.setBlock(x, 78, z, BlockTypes.COLOR_BLOCK, false);
+    for (let mx = 10572 * 8; mx < 10582 * 8; mx++) for (let mz = 1528 * 8; mz < 1534 * 8; mz++) world.setMicroBlock(mx, 79 * 8 - 1, mz, 0xffffff);
+    player.setInitialPosition(10569.5, 79.0, 1531.0);
+    for (let i = 0; i < 90; i++) {
+      const prevX = player.position.x;
+      player.update(1 / 60, { forward: true }, -Math.PI / 2);
+      assert.equal(player.isOnGround, true, `lost ground at large coord tick ${i}`);
+      if (i >= 5) assert.ok(player.position.x > prevX + 0.01, `snagged at large coord tick ${i}, x=${player.position.x}`);
+    }
+    assert.ok(player.position.x > 10576.0);
+
+    clearChunks([[1023, 0]]);
+    for (let x = 16380; x < 16384; x++) for (let z = 0; z < 4; z++) world.setBlock(x, 0, z, BlockTypes.COLOR_BLOCK, false);
+    for (let mx = 0; mx < 48; mx++) for (let mz = 0; mz < 32; mz++) world.setMicroBlock(mx, 7, mz, 0xffffff);
+    player.setInitialPosition(16382.5, 1.0, 1.5);
+    for (let i = 0; i < 70; i++) {
+      const prevX = player.position.x;
+      player.update(1 / 60, { forward: true }, -Math.PI / 2);
+      assert.equal(player.isOnGround, true, `lost ground across torus seam at tick ${i}`);
+      if (i >= 5) assert.ok(player.position.x > prevX + 0.01, `snagged across torus seam at tick ${i}`);
+    }
+    assert.ok(player.position.x > 16387.0);
+
+    // 3. Low 1.625m micro-voxel ceiling: releasing crouch stays crouched until clear, then stands up
+    clearChunks([[0, 0], [1, 0]]);
+    for (let x = 0; x < 20; x++) for (let z = 0; z < 4; z++) world.setBlock(x, 0, z, BlockTypes.COLOR_BLOCK, false);
+    for (let mx = 16; mx < 40; mx++) for (let mz = 0; mz < 32; mz++) world.setMicroBlock(mx, 21, mz, 0xffffff);
+    player.setInitialPosition(1.5, 1.0, 1.5);
+    for (let i = 0; i < 60; i++) player.update(1 / 60, { forward: true, crouch: true }, -Math.PI / 2);
+    assert.ok(player.position.x > 2.2 && player.position.x < 4.5);
+    for (let i = 0; i < 15; i++) player.update(1 / 60, { forward: true, crouch: false }, -Math.PI / 2);
+    assert.equal(player.isCrouching, true, 'must stay crouched while under 1.625m micro ceiling');
+    assert.ok(Math.abs(player.position.y - 1.0) < 0.005);
+    for (let i = 0; i < 140; i++) player.update(1 / 60, { forward: true, crouch: false }, -Math.PI / 2);
+    assert.equal(player.isCrouching, false, 'must stand up after exiting low micro ceiling');
+    assert.ok(player.position.x > 6.0 && Math.abs(player.position.y - 1.0) < 0.005);
+
+    // 4. High-speed -30 m/s fall onto single 0.125m micro-voxel floor does not tunnel
+    clearChunks([[0, 0]]);
+    for (let mx = 0; mx < 32; mx++) for (let mz = 0; mz < 32; mz++) world.setMicroBlock(mx, 80, mz, 0xffffff);
+    player.position.set(1.5, 12.0, 1.5);
+    player.velocity.set(0, -30, 0);
+    player.update(0.1, {}, 0);
+    assert.equal(player.isOnGround, true);
+    assert.ok(Math.abs(player.position.y - 10.125) < 0.002, `expected landing on 10.125, got ${player.position.y}`);
+  } finally {
+    physics.dispose();
+  }
+});
