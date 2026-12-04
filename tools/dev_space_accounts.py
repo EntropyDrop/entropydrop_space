@@ -42,7 +42,7 @@ def require_development_database(settings):
 def find_players(db, user_model, numbers):
     emails = [player_email(number) for number in numbers]
     players = db.query(user_model).filter(user_model.email.in_(emails)).all()
-    if any(player.google_id is not None or player.is_admin or player.is_creator for player in players):
+    if any(player.google_id is not None or player.is_admin or getattr(player, "is_creator", False) for player in players):
         raise RuntimeError("A reserved test email belongs to an account with incompatible privileges.")
     return {player.email: player for player in players}
 
@@ -74,6 +74,28 @@ def save_storage_state(path, state):
         Path(temporary).unlink(missing_ok=True)
 
 
+def player_storage_state(db, player, auth, settings, space_origin, account_origin):
+    account_url = urlsplit(account_origin)
+    session, refresh_cookie = auth.create_auth_session(db, player.id)
+    token = auth.create_access_token({"sub": player.id}, session_id=session.id)
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return {
+        "cookies": [{
+            "name": settings.AUTH_SESSION_COOKIE_NAME,
+            "value": refresh_cookie,
+            "domain": account_url.hostname,
+            "path": "/api/auth",
+            "expires": expires_at.timestamp(),
+            "httpOnly": True,
+            "secure": account_url.scheme == "https" or settings.AUTH_SESSION_COOKIE_SECURE,
+            "sameSite": "Lax",
+        }],
+        "origins": [{"origin": space_origin, "localStorage": [{"name": "token", "value": token}]}],
+    }
+
+
 def export_sessions(db, user_model, auth, settings, numbers, *, local):
     players = find_players(db, user_model, numbers)
     if len(players) != len(numbers):
@@ -90,27 +112,9 @@ def export_sessions(db, user_model, auth, settings, numbers, *, local):
 
     space_origin = "http://localhost:5173" if local else DEV_ORIGIN
     account_origin = "http://localhost:8000" if local else DEV_ORIGIN
-    account_url = urlsplit(account_origin)
     for number in numbers:
-        player = players[player_email(number)]
-        session, refresh_cookie = auth.create_auth_session(db, player.id)
-        token = auth.create_access_token({"sub": player.id}, session_id=session.id)
-        expires_at = session.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        save_storage_state(directory / f"player-{number:03d}.json", {
-            "cookies": [{
-                "name": settings.AUTH_SESSION_COOKIE_NAME,
-                "value": refresh_cookie,
-                "domain": account_url.hostname,
-                "path": "/api/auth",
-                "expires": expires_at.timestamp(),
-                "httpOnly": True,
-                "secure": account_url.scheme == "https" or settings.AUTH_SESSION_COOKIE_SECURE,
-                "sameSite": "Lax",
-            }],
-            "origins": [{"origin": space_origin, "localStorage": [{"name": "token", "value": token}]}],
-        })
+        state = player_storage_state(db, players[player_email(number)], auth, settings, space_origin, account_origin)
+        save_storage_state(directory / f"player-{number:03d}.json", state)
     return directory
 
 

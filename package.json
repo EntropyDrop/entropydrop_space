@@ -15,6 +15,7 @@
   ],
   "scripts": {
     "dev": "npm run dev --workspace @entropydrop/space",
+    "dev:local": "python3 tools/local_dev.py",
     "build": "npm run build --workspace @entropydrop/space",
     "build:offline": "node tools/build-offline.mjs",
     "build:itchio": "npm run build:offline",

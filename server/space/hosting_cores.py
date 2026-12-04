@@ -3,8 +3,10 @@ import datetime as dt
 import os
 from pathlib import Path
 
+import psutil
 from fastapi import HTTPException
 from sqlalchemy import or_
+from config import settings
 from space import models
 
 MAX_HOSTING_CORES = 128
@@ -57,7 +59,11 @@ def cpu_quota_limits():
 
 
 def available_cpu_ids():
-    allowed = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else list(range(os.cpu_count() or 1))
+    if hasattr(os, 'sched_getaffinity'):
+        allowed = sorted(os.sched_getaffinity(0))
+    else:
+        # macOS schedules these processes itself. Advertise physical capacity.
+        allowed = range(psutil.cpu_count(logical=False) or os.cpu_count() or 1)
     # SMT siblings are one physical core, not two independent hosting cores.
     selected, seen = [], set()
     for cpu in allowed:
@@ -74,7 +80,10 @@ def available_cpu_ids():
     quotas = cpu_quota_limits()
     if quotas:
         selected = selected[:min(quotas)]
-    return selected[:MAX_HOSTING_CORES]
+    limit = settings.SPACE_HOSTING_CORE_LIMIT
+    if limit is None and settings.ENVIRONMENT.strip().lower() == "local":
+        limit = max(1, len(selected) // 2)
+    return selected[:min(limit or MAX_HOSTING_CORES, MAX_HOSTING_CORES)]
 
 
 def initialize_core_pool(db):

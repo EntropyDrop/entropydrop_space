@@ -25,8 +25,9 @@ from tests.test_space_entities import _entity, _user
 INSTANCE = str(uuid.uuid4())
 
 
-def test_development_worker_always_hosts_development_worlds(monkeypatch):
-    monkeypatch.setattr(settings, 'ENVIRONMENT', 'development')
+@pytest.mark.parametrize('environment', ['development', 'local'])
+def test_development_worker_always_hosts_development_worlds(monkeypatch, environment):
+    monkeypatch.setattr(settings, 'ENVIRONMENT', environment)
     monkeypatch.setenv('SPACE_HOSTING_WORLD_IDS', settings.SPACE_DEFAULT_WORLD_ID)
     assert requested_world_ids() == [
         settings.SPACE_DEFAULT_WORLD_ID,
@@ -384,6 +385,19 @@ def test_cpu_detection_honors_v1_nested_quota_and_ancestor_limit(monkeypatch):
         return values[str(path)]
     monkeypatch.setattr(cores.Path, 'read_text', read)
     assert available_cpu_ids() == [0, 1]
+
+
+@pytest.mark.parametrize(('physical', 'cap', 'expected'), [
+    (10, None, 5), (1, None, 1), (10, 2, 2), (4, 12, 4),
+])
+def test_local_hosting_budget_counts_physical_cores(monkeypatch, physical, cap, expected):
+    import space.hosting_cores as cores
+    monkeypatch.delattr(cores.os, 'sched_getaffinity', raising=False)
+    monkeypatch.setattr(cores.psutil, 'cpu_count', lambda logical: 20 if logical else physical)
+    monkeypatch.setattr(cores, 'cpu_quota_limits', lambda: [])
+    monkeypatch.setattr(settings, 'ENVIRONMENT', 'local')
+    monkeypatch.setattr(settings, 'SPACE_HOSTING_CORE_LIMIT', cap)
+    assert available_cpu_ids() == list(range(expected))
 
 
 def test_migration_creates_fixed_pool_preserves_prepaid_and_refuses_active_downgrade(monkeypatch):

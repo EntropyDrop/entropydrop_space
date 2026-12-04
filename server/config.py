@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     SPACE_OBJECT_DIR: str = "/var/lib/space/objects"
     SPACE_JOIN_TICKET_SECRET: str = ""
     SPACE_HOSTING_ENABLED: bool = False
+    SPACE_HOSTING_CORE_LIMIT: int | None = Field(default=None, ge=1, le=128)
     SPACE_WORLD_SEED: int = 20260827
     SPACE_WS_URL: str = "/space/ws/v2"
     SPACE_WS_ALLOWED_ORIGINS: str = ""

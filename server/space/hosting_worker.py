@@ -98,7 +98,7 @@ def requested_world_ids():
     requested = [value.strip() for value in os.getenv("SPACE_HOSTING_WORLD_IDS", "").split(",") if value.strip()]
     if not requested:
         requested = [world.id for world in configured_worlds()]
-    elif settings.ENVIRONMENT.lower() in {"dev", "development", "test", "testing"}:
+    elif settings.ENVIRONMENT.lower() in {"dev", "development", "local", "test", "testing"}:
         for world in configured_worlds():
             if world.id not in requested:
                 requested.append(world.id)
@@ -816,9 +816,14 @@ async def main():
     with SessionLocal() as db:
         initialize_core_pool(db)
         db.commit()
-        ids = [str(w.id) for w in db.query(models.SpaceWorld).filter(
+        worlds = db.query(models.SpaceWorld.id).filter(
             models.SpaceWorld.status == 1, models.SpaceWorld.id.in_([str(uuid.UUID(s.strip())) for s in requested])
-        ).limit(4).all()]
+        )
+        # The local profile has one worker for the whole catalog. Preserve the
+        # existing per-worker world bound for the other deployments.
+        if settings.ENVIRONMENT.lower() != "local":
+            worlds = worlds.limit(4)
+        ids = [str(world_id) for (world_id,) in worlds]
     if not ids:
         raise RuntimeError("Bootstrap a Space world before starting the hosting worker")
     jobs = [run_world(world_id, cpu_ids) for world_id in ids]

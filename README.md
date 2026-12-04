@@ -12,6 +12,68 @@ the 26.x release line is also supported; older unpatched runtimes are excluded:
 
 ## Development
 
+### Run the full stack on this computer
+
+From the Space workspace, start the local profile and then open a signed-in test
+player from a second terminal. The entry is <http://localhost:5173/space/app/>.
+Bookmarks using `127.0.0.1:5173` redirect to this origin so Google sign-in and browser saves share one origin.
+
+```sh
+npm run dev:local
+# In a second terminal, after "Local Space ready"
+npm run dev:local -- play
+```
+
+The profile runs the integrated frontend, account gateway, Space API and hosting
+worker from the local checkouts. By default it uses unified mode: the account
+gateway loads `entropydrop_backend/.env` (your local main-site PostgreSQL,
+Redis, S3/CDN and Stripe development config, verified to point at loopback),
+while Space keeps its own local `worlds` PostgreSQL and Redis via Docker
+Compose so you can test main-site features and Space together on one login at
+`http://localhost:5173`. Pass `--isolated` (`npm run dev:local -- --isolated`)
+for a completely offline isolated accounts database on port 18436. The gateway
+is on port 18084 and the Space service is on 18085. Both development frontends
+use port 5173, so stop the active frontend before switching modes.
+
+Local worlds and Market data start empty and persist across restarts. PostgreSQL
+and Redis use the `entropydrop-space-local` Compose volumes. The Market objects
+and generated development secrets live in `.local/space-local/`. The first
+`play` provisions synthetic players in the local account database and opens
+Chrome with a regular session. Each player's browser saves persist in a separate
+profile under `~/.local/share/entropydrop-space-local/players/`.
+
+To open the main site with a signed-in local test player, run
+`npm run dev:local -- login`. It works offline and accepts the same `--player`
+option as `play`. Close the player's Chrome window before reopening that profile.
+
+For personal Google sign-in, the local gateway and frontend both use
+`GOOGLE_CLIENT_ID` from the environment or the sibling account backend's
+development `.env`. Register `http://localhost:5173` as an authorized
+JavaScript origin for that web client in Google Auth Platform.
+
+```sh
+npm run dev:local -- play --player 2
+npm run dev:local -- status
+npm run dev:local -- stop
+```
+
+Ctrl+C in the launcher terminal also stops the stack. Restart after server or
+hosted-runtime edits. The frontend supports hot reload. Local hosting uses half
+the available physical cores, rounded down with a minimum of one when a core is
+available. A 10-core Mac advertises five slots shared across all worlds. To run
+with a smaller budget, stop the stack and start it with
+`SPACE_HOSTING_CORE_LIMIT=2 npm run dev:local`. macOS schedules each entity
+process and the configured limit controls concurrent hosted entities.
+
+For first-time setup, run `npm ci` here and in the sibling
+`entropydrop_frontend/`. Install `server/requirements-dev.txt` in `server/.venv`
+and the sibling `entropydrop_backend/requirements.txt` in that checkout's
+`venv/`. Start Docker Desktop with Compose v2 and install Chrome for `play`.
+With dependencies and the `postgres:15-alpine` and `redis:7-alpine` images on
+disk, startup and test-player sign-in work without an internet connection.
+
+### Client development
+
 ```sh
 npm ci
 npm run dev

@@ -40,7 +40,7 @@ def configured_worlds(*, include_unavailable=False) -> tuple[WorldSpec, ...]:
             ("mixed", "MIXED", "Mixed", 8),
         )
     ))
-    if not include_unavailable and settings.ENVIRONMENT.lower() not in {"dev", "development", "test", "testing"}:
+    if not include_unavailable and settings.ENVIRONMENT.lower() not in {"dev", "development", "local", "test", "testing"}:
         worlds = tuple(world for world in worlds if world.slug in {
             "nature", "copper-metropolis", "aether-archipelago"})
     if sum(world.is_default for world in worlds) != 1:
