@@ -1,5 +1,5 @@
 import type { SurfaceZoneSnapshot, DistantChunkSnapshot, VoxelSurfaceMip } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
-import { isEmissiveVoxelMaterial } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
+import { isEmissiveVoxelMaterial, isMetalVoxelMaterial } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
 export type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
@@ -238,8 +238,10 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
           const w = view.getUint16(at + 6, true), h = view.getUint16(at + 8, true);
           const dir = bytes[at + 10], dim = dir >> 1, u = (dim + 1) % 3, v = (dim + 2) % 3;
           const bounds = [4096, 2048, 4096], unit = cellSize * 8;
-          const emission = bytes[at + 11];
-          if (emission !== 0 && !isEmissiveVoxelMaterial(emission)) throw new Error('Invalid voxel face emission.');
+          const faceMaterial = bytes[at + 11];
+          if (faceMaterial !== 0 && !isEmissiveVoxelMaterial(faceMaterial) && !isMetalVoxelMaterial(faceMaterial)) {
+            throw new Error('Invalid voxel face emission.');
+          }
           if (dir > 5 || !w || !h || w % unit || h % unit
             || coords.some((n, axis) => n > bounds[axis] || n % unit)
             || coords[u] + w > bounds[u] || coords[v] + h > bounds[v]

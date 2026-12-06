@@ -744,8 +744,10 @@ impl Renderer {
     }
     pub fn upload(&mut self, key: String, faces: &[Face], model: Mat4) -> Result<()> {
         self.remove(&key);
-        let (opaque, alpha): (Vec<_>, Vec<_>) =
-            faces.iter().copied().partition(|f| (f.color >> 24) <= 2);
+        let (opaque, alpha): (Vec<_>, Vec<_>) = faces
+            .iter()
+            .copied()
+            .partition(|f| !matches!(f.color >> 24, 3..=102));
         for (name, data) in [(key.clone(), opaque), (key + ":alpha", alpha)] {
             if !data.is_empty() {
                 self.geometry_revision += 1;
@@ -818,7 +820,7 @@ impl Renderer {
         let mut opaque = true;
         for f in &tile.data {
             let f = f.unpack(origin);
-            opaque &= matches!(f.color >> 24, 1 | 2);
+            opaque &= !matches!(f.color >> 24, 3..=102);
             let p = Vec3::from_array(f.origin);
             let mut q = p;
             let axis = f.axis as usize / 2;

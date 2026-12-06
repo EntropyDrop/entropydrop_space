@@ -130,6 +130,18 @@ test('BuildPlan validation expands bounded primitives and rejects overlap', () =
   assert.equal(validateSpaceBuildPlan({
     kind: 'structure',
     blocks: [{ x: 0, y: 0, z: 0, materialId: 202 }]
+  }).ok, true);
+  assert.equal(validateSpaceBuildPlan({
+    kind: 'structure',
+    blocks: [{ x: 0, y: 0, z: 0, materialId: 209 }]
+  }).ok, true);
+  assert.equal(validateSpaceBuildPlan({
+    kind: 'structure',
+    blocks: [{ x: 0, y: 0, z: 0, materialId: 212 }]
+  }).ok, true);
+  assert.equal(validateSpaceBuildPlan({
+    kind: 'structure',
+    blocks: [{ x: 0, y: 0, z: 0, materialId: 213 }]
   }).ok, false);
 });
 

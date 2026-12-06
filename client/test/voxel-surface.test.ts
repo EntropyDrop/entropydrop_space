@@ -95,11 +95,11 @@ test('v7 decodes a complete 3D mip ladder and rejects malformed faces', () => {
   assert.equal(snapshot.voxelMips![0].faces[11], 1);
   const emissionAt = 36 + 64 * 64 * 8 + 8 + 8 + 11;
   const graded = bytes.slice();
-  for (const id of [0, 102, 151, 201]) {
+  for (const id of [0, 102, 151, 201, 202, 209, 212]) {
     graded[emissionAt] = id;
     assert.equal(parseSurfaceZoneSnapshot(graded).voxelMips![0].faces[11], id);
   }
-  for (const id of [2, 101, 202, 255]) {
+  for (const id of [2, 101, 213, 255]) {
     graded[emissionAt] = id;
     assert.throws(() => parseSurfaceZoneSnapshot(graded), /face emission/);
   }

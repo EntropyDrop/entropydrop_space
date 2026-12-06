@@ -1,5 +1,6 @@
 import { buildUnifiedInventoryPreviewMesh } from './InventoryPreviewMesh.ts';
 import { createVoxelTextPreviewMaterial } from './VoxelTextPreviewMaterial.ts';
+import { setVoxelMetalLighting } from '@entropydrop/space-engine/render/VoxelMetal.ts';
 import { normalizeColor } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
 export { buildUnifiedInventoryPreviewMesh } from './InventoryPreviewMesh.ts';
 import type { Point3, SelectionFrame, MicroCarvePreview, InventoryPlacementPreview, PreviewInteraction, PreviewForceInteraction, RemotePlayerRecord, SelectionGizmoHit } from './PreviewTypes.ts';
@@ -2282,6 +2283,15 @@ export class SceneRenderer {
     bendDirection(playerPos.x, playerPos.y, playerPos.z, east, east);
     bendDirection(playerPos.x, playerPos.y, playerPos.z, north, north);
     this.skyDomeUniforms.uTime.value += Math.min(Math.max(dt, 0), 0.1);
+    const metalEnvIntensity = this.lightingQuality === 'ultra' ? 1.15 : this.lightingQuality === 'high' ? 1.05 : 0.95;
+    setVoxelMetalLighting(
+      this.bentSurfaceUp,
+      this.bentLightDirection,
+      metalEnvIntensity,
+      east,
+      north,
+      this.skyDomeUniforms.uTime.value,
+    );
     this.sunLight.shadow.camera.up.copy(this.bentSurfaceUp);
     this.bentFillDirection.set(-0.6, 0.5, -0.65).normalize();
     bendDirection(playerPos.x, playerPos.y, playerPos.z, this.bentFillDirection, this.bentFillDirection);
@@ -2324,7 +2334,7 @@ export class SceneRenderer {
       }
     } else {
       this.emissiveBloom ??= new EmissiveBloom(this.renderer);
-      this.emissiveBloom.render(this.scene, this.camera);
+      this.emissiveBloom.render(this.scene, this.camera, this.lightingQuality !== 'low');
     }
   }
 

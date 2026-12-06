@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Space Metal Voxel Mirror &amp; SSR Preview</title>
+<style>
+body { margin: 16px; color: #e7edf3; background: #14202a; font: 14px system-ui; }
+#wrap { display: flex; flex-direction: column; gap: 10px; max-width: 1280px; }
+canvas { width: 100%; height: auto; display: block; border: 1px solid #304556; background: #000; }
+pre { margin: 0; white-space: pre-wrap; }
+</style>
+<div id="wrap">
+  <h1 id="title" style="margin:0;font-size:18px;">Space Metal Voxel Mirror &amp; SSR Preview</h1>
+  <p style="margin:0;color:#b2c4d4;">Left: 5×8 Flat Voxel Matrix (Default / Cast / Brushed / Polished / Chrome × 8 colors). Right: Flat Chrome/Gold/Gunmetal Mirror Floor &amp; Vertical Mirror Wall reflecting colored voxel arches and glowing emissive towers.</p>
+  <pre id="status">Loading…</pre>
+  <div id="mount"></div>
+</div>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { SpaceRenderer } from '../src/engine/render/SpaceRenderer.ts';
+import { EmissiveBloom } from '../src/engine/render/EmissiveBloom.ts';
+import { CinematicEffects } from '../src/engine/render/CinematicEffects.ts';
+import { createSkyMaterial } from '../src/engine/render/CinematicSky.ts';
+import { Chunk } from '@entropydrop/space-engine/voxel/Chunk.ts';
+import { LowPolyMesher } from '@entropydrop/space-engine/mesher/LowPolyMesher.ts';
+import { setVoxelMetalLighting, createVoxelMetalMaterial } from '@entropydrop/space-engine/render/VoxelMetal.ts';
+import { setWorldProjection } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+
+if (!import.meta.env.DEV) throw new Error('Development fixture only');
+setWorldProjection('flat');
+
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'medium'; // 'medium' | 'ultra' | 'direct'
+const view = params.get('view') || 'overview'; // 'overview' | 'mirror'
+document.getElementById('title').textContent =
+  `Space Metal Voxel Mirror & SSR Preview · mode=${mode} · view=${view}`;
+
+const status = document.getElementById('status');
+const renderer = new SpaceRenderer({ antialias: true });
+await renderer.initialize();
+renderer.setPixelRatio(1);
+renderer.setSize(1280, 720);
+renderer.toneMapping = mode === 'ultra' ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = mode === 'ultra' ? 1.08 : 1.15;
+renderer.shadowMap.enabled = true;
+document.getElementById('mount').appendChild(renderer.domElement);
+
+const errors = [];
+renderer.backend.device.addEventListener('uncapturederror', event => errors.push(event.error.message));
+window.addEventListener('error', event => errors.push(String(event.message || event.error)));
+window.addEventListener('unhandledrejection', event => errors.push(String(event.reason)));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#74b9ff');
+
+const sunDir = new THREE.Vector3(0.62, 0.56, 0.55).normalize();
+const upDir = new THREE.Vector3(0, 1, 0);
+const eastDir = new THREE.Vector3(1, 0, 0);
+const northDir = new THREE.Vector3(0, 0, 1);
+
+const skyUniforms = {
+  uSkyColor: { value: new THREE.Color('#74b9ff') },
+  uHoleColor: { value: new THREE.Color('#4a8fd8') },
+  uLimbColor: { value: new THREE.Color('#ffe0b5') },
+  uHoleDir: { value: new THREE.Vector3(0, 1, 0) },
+  uSunDir: { value: sunDir.clone() },
+  uGradientStrength: { value: 0.72 },
+  uSunGlow: { value: 0.25 },
+  uCinematic: { value: 1 },
+  uSurfaceUp: { value: upDir.clone() },
+  uEast: { value: eastDir.clone() },
+  uNorth: { value: northDir.clone() },
+  uTime: { value: 12.0 },
+};
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 20), createSkyMaterial(skyUniforms));
+skyDome.renderOrder = -100;
+scene.add(skyDome);
+
+setVoxelMetalLighting(upDir, sunDir, mode === 'ultra' ? 1.15 : 1.05, eastDir, northDir, skyUniforms.uTime.value);
+
+const camera = new THREE.PerspectiveCamera(46, 16 / 9, 0.1, 600);
+camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
+if (view === 'mirror') {
+  // Close low-angle shot looking straight across the Chrome/Gold mirror plaza & mirror wall.
+  camera.position.set(27.5, 4.2, 16.5);
+  camera.lookAt(21.5, 2.8, 4.5);
+} else {
+  // Overview showing both the 5x8 matrix (left) and the Chrome/Gold mirror courtyard (right).
+  camera.position.set(23.5, 11.2, 26.5);
+  camera.lookAt(13.5, 2.6, 7.5);
+}
+camera.updateProjectionMatrix();
+camera.updateMatrixWorld();
+
+scene.add(new THREE.HemisphereLight(0xb8d9ff, 0x879c61, 0.85));
+const sun = new THREE.DirectionalLight(0xffdfad, mode === 'ultra' ? 3.2 : 1.9);
+sun.position.copy(sunDir).multiplyScalar(45).add(new THREE.Vector3(14, 2, 7));
+sun.target.position.set(14, 2, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -26;
+sun.shadow.camera.right = 26;
+sun.shadow.camera.top = 26;
+sun.shadow.camera.bottom = -26;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 120;
+sun.shadow.bias = -0.0008;
+scene.add(sun, sun.target);
+
+const fill = new THREE.DirectionalLight(0xc7dfff, 0.28);
+fill.position.set(-16, 12, -16);
+scene.add(fill);
+
+const mesher = new LowPolyMesher();
+const materials = [0, 202, 206, 209, 212];
+const colors = [0xdce4ec, 0x8f9aa6, 0xe8be5a, 0xd47c54, 0xa98552, 0x3d4652, 0x48dbfb, 0xeb4d4b];
+
+// Two adjacent 16x16 chunks holding the 5x8 matrix (x=0..17) and the mirror plaza (x=18..31).
+const c0 = new Chunk(0, 0, null);
+const c1 = new Chunk(1, 0, null);
+const put = (x, y, z, color, materialId = 0) => {
+  if (x < 0 || x >= 32 || z < 0 || z >= 16 || y < 0 || y >= 32) return;
+  if (x < 16) c0.setLocalBlock(x, y, z, 1, color, materialId);
+  else c1.setLocalBlock(x - 16, y, z, 1, color, materialId);
+};
+
+// Left pedestal: matte stone checkerboard under the 5x8 matrix.
+for (let x = 0; x < 18; x++) for (let z = 0; z < 16; z++) {
+  put(x, 0, z, (x + z) % 2 === 0 ? 0x5c6852 : 0x525d49, 0);
+}
+
+for (let row = 0; row < materials.length; row++) {
+  const matId = materials[row];
+  const zBase = 1 + row * 3;
+  for (let col = 0; col < colors.length; col++) {
+    const color = colors[col];
+    const xBase = 1 + col * 2;
+    put(xBase, 1, zBase, color, matId);
+    put(xBase, 2, zBase, color, matId);
+    put(xBase, 1, zBase + 1, color, matId);
+  }
+}
+
+// Right mirror courtyard (x=18..30, z=0..15): flat mirror floor strips (Chrome, Gold, Gunmetal).
+for (let x = 18; x <= 30; x++) {
+  for (let z = 0; z < 16; z++) {
+    const matId = x <= 23 ? 212 : x <= 27 ? 212 : 212;
+    const color = x <= 23 ? 0xdce4ec : x <= 27 ? 0xe8be5a : 0x3d4652;
+    put(x, 0, z, color, matId);
+  }
+}
+
+// Tall vertical mirror back wall along z=1..2 showcasing finish progression (Cast -> Brushed -> Polished -> Chrome) + Gold Chrome!
+for (let y = 1; y <= 6; y++) {
+  for (let x = 18; x <= 30; x++) {
+    let matId = 212;
+    let color = 0xdce4ec;
+    if (x <= 19) { matId = 202; color = 0xdce4ec; }      // Cast Chrome
+    else if (x <= 21) { matId = 206; color = 0xdce4ec; } // Brushed Chrome
+    else if (x <= 23) { matId = 209; color = 0xdce4ec; } // Polished Chrome
+    else if (x <= 27) { matId = 212; color = 0xdce4ec; } // Mirror Chrome
+    else { matId = 212; color = 0xe8be5a; }              // Mirror Gold
+    put(x, y, 1, color, matId);
+  }
+}
+
+// Side vertical Chrome mirror wall along x=30 (facing -X at a grazing angle) to verify vertical-wall SSR!
+for (let y = 1; y <= 6; y++) {
+  for (let z = 2; z <= 13; z++) {
+    put(30, y, z, z <= 8 ? 0xdce4ec : 0xe8be5a, 212);
+  }
+}
+
+// Vibrant architectural arch & glowing emissive neon beacons standing on the mirror floor!
+for (let y = 1; y <= 5; y++) {
+  put(21, y, 7, y % 2 === 0 ? 0xff4757 : 0xffdd59, 0);
+  put(26, y, 7, y % 2 === 0 ? 0x1e90ff : 0xffffff, 0);
+}
+for (let x = 21; x <= 26; x++) {
+  put(x, 5, 7, x % 2 === 0 ? 0xff6b81 : 0x2ed573, 0);
+}
+// Glowing cyan & amber emissive beacons in front of the mirror wall and on the mirror floor.
+put(23, 2, 5, 0x00f2ff, 176);
+put(23, 3, 5, 0x00f2ff, 176);
+put(24, 1, 10, 0xffaa00, 181);
+put(24, 2, 10, 0xffaa00, 181);
+put(28, 2, 6, 0xff3f8e, 171);
+put(28, 3, 6, 0xff3f8e, 171);
+
+scene.add(mesher.buildChunkMesh(c0));
+scene.add(mesher.buildChunkMesh(c1));
+
+// One Chrome orb hovering above the courtyard for curved vs flat comparison.
+const chromeOrb = new THREE.Mesh(
+  new THREE.SphereGeometry(1.15, 32, 24),
+  createVoxelMetalMaterial(212, { color: 0xdce4ec, flatShading: false }),
+);
+chromeOrb.position.set(28.2, 3.0, 11.2);
+chromeOrb.castShadow = true;
+scene.add(chromeOrb);
+
+let post = null;
+const renderFrame = () => {
+  if (mode === 'ultra') {
+    post ??= new CinematicEffects();
+    post.render(renderer, scene, camera, sunDir, upDir);
+  } else if (mode === 'medium') {
+    post ??= new EmissiveBloom(renderer);
+    post.render(scene, camera, true);
+  } else {
+    renderer.render(scene, camera);
+  }
+};
+
+renderFrame();
+await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+renderFrame();
+
+status.textContent = errors.length
+  ? `WebGPU errors (${errors.length}):\n${errors.join('\n')}`
+  : `Rendered cleanly · mode=${mode} · view=${view} · samples=${renderer.samples} · 0 WebGPU errors`;
+</script>
+</html>

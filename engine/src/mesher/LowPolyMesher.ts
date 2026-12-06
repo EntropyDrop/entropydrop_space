@@ -5,11 +5,13 @@ import { Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z } from '../voxel/Chunk.
 import { BlockTypes } from '../voxel/BlockTypes.ts';
 import {
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialAlphaByte,
   voxelMaterialRenderBucket,
 } from '../voxel/VoxelMaterials.ts';
 import { createVoxelEmissiveMaterial } from '../render/VoxelEmission.ts';
+import { createVoxelSolidMaterial } from '../render/VoxelMetal.ts';
 import { getTerrainKernels } from '../wasm/TerrainKernels.ts';
 import { linearSrgbLookup } from '../wasm/ColorLookup.ts';
 
@@ -58,13 +60,7 @@ export class LowPolyMesher {
   constructor() {
     this.mode = 'beveled_lowpoly'; // 'beveled_lowpoly' | 'classic_cubes'
 
-    this.solidMaterial = new THREE.MeshStandardNodeMaterial({
-      vertexColors: true,
-      flatShading: true,
-      roughness: 0.65,
-      metalness: 0.15,
-      shadowSide: THREE.DoubleSide
-    });
+    this.solidMaterial = createVoxelSolidMaterial({ shadowSide: THREE.DoubleSide });
     this.emissiveMaterial = createVoxelEmissiveMaterial();
     this.translucentMaterial = createVoxelTranslucentMaterial();
 
@@ -310,9 +306,10 @@ export class LowPolyMesher {
       // Emission decodes sRGB in its shader; converting before byte packing
       // would round the darkest tints to zero. Lit geometry stays linear.
       const emissive = isEmissiveVoxelMaterial(materialId);
+      const metal = isMetalVoxelMaterial(materialId);
       this._tempColor.setHex(color, emissive
         ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace);
-      const shade = emissive
+      const shade = emissive || metal
         ? 1
         : face.face === 'top' ? 1 : face.face === 'bottom' ? 0.6 : cutEdge ? 1 : 0.85;
       const r = this._tempColor.r * shade;

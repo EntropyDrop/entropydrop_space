@@ -10,7 +10,23 @@ export const VoxelMaterialIds = Object.freeze({
   EMISSIVE_MAX: 201,
   // Default glow: 50%, matching the legacy emissive preset (1).
   EMISSIVE: 151,
+  // Metallic PBR surface with 11 discrete polish levels (0%..100% in 10% steps).
+  METAL_MIN: 202,
+  METAL_MAX: 212,
+  // Default metal: 70% polish (brushed/polished satin finish).
+  METAL: 209,
 } as const);
+
+export const VOXEL_METAL_POLISH_STEPS = 10;
+
+export const VOXEL_METAL_COLOR_PRESETS = Object.freeze([
+  { name: 'Chrome', hex: '#dce4ec' },
+  { name: 'Steel', hex: '#8f9aa6' },
+  { name: 'Gold', hex: '#e8be5a' },
+  { name: 'Copper', hex: '#d47c54' },
+  { name: 'Bronze', hex: '#a98552' },
+  { name: 'Gunmetal', hex: '#3d4652' },
+] as const);
 
 export type VoxelMaterialId = number;
 
@@ -21,6 +37,10 @@ export function isTranslucentVoxelMaterial(materialId: number | undefined): bool
 export function isEmissiveVoxelMaterial(materialId: number | undefined): boolean {
   return materialId !== undefined
     && (materialId === VoxelMaterialIds.LEGACY_EMISSIVE || (materialId >= 102 && materialId <= 201));
+}
+
+export function isMetalVoxelMaterial(materialId: number | undefined): boolean {
+  return materialId !== undefined && materialId >= 202 && materialId <= 212;
 }
 
 /** Material IDs 2..101 encode transparency percentages 1..100; other IDs are opaque. */
@@ -39,6 +59,31 @@ export function voxelMaterialEmissionStrength(materialId: number): number {
   return voxelMaterialEmission(materialId) / 50;
 }
 
+/** Material IDs 202..212 encode metal polish percentages 0..100 in 10% steps. */
+export function voxelMaterialMetalPolish(materialId: number): number {
+  return isMetalVoxelMaterial(materialId) ? (materialId - VoxelMaterialIds.METAL_MIN) * 10 : 0;
+}
+
+/** Map 0..100 metal polish percentage to the nearest discrete metal ID (202..212). */
+export function metalVoxelMaterialId(polish: number): VoxelMaterialId {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(polish) ? polish : 70));
+  return (VoxelMaterialIds.METAL_MIN + Math.round(clamped / 10)) as VoxelMaterialId;
+}
+
+/** PBR roughness for a metal material ID: 0.72 (0% cast) down to 0.03 (100% chrome mirror). */
+export function voxelMaterialMetalRoughness(materialId: number): number {
+  if (!isMetalVoxelMaterial(materialId)) return 0.65;
+  const polish = (materialId - VoxelMaterialIds.METAL_MIN) / VOXEL_METAL_POLISH_STEPS;
+  return 0.03 + 0.69 * Math.pow(1 - polish, 1.45);
+}
+
+/** PBR metalness for a metal material ID: 0.82 (0% cast) up to 0.98 (100% chrome). */
+export function voxelMaterialMetalness(materialId: number): number {
+  if (!isMetalVoxelMaterial(materialId)) return 0.15;
+  const polish = (materialId - VoxelMaterialIds.METAL_MIN) / VOXEL_METAL_POLISH_STEPS;
+  return 0.82 + 0.16 * polish;
+}
+
 /** Map 0..100 glow percentage to material ID (0 = DEFAULT, 1..100 = 102..201). */
 export function emissiveVoxelMaterialId(level: number): VoxelMaterialId {
   const clamped = Math.max(0, Math.min(100, Math.round(level)));
@@ -50,17 +95,24 @@ export function migrateLegacyVoxelMaterialId(materialId: number): VoxelMaterialI
   return materialId === VoxelMaterialIds.LEGACY_EMISSIVE ? VoxelMaterialIds.EMISSIVE : materialId;
 }
 
-/** Three render buckets: 0 lit opaque, 1 emissive, 2 translucent. */
+/** Three render buckets: 0 lit opaque (default + metal), 1 emissive, 2 translucent. */
 export function voxelMaterialRenderBucket(materialId: number): number {
   if (isEmissiveVoxelMaterial(materialId)) return 1;
   if (isTranslucentVoxelMaterial(materialId)) return 2;
   return 0;
 }
 
-/** RGBA8 alpha byte carries integer opacity (0..99) for glass, glow level (1..100) for emissive, or 255 for lit. */
+/**
+ * RGBA8 alpha byte carries:
+ * - integer opacity (0..99) for translucent glass (bucket 2),
+ * - glow level (1..100) for emissive (bucket 1),
+ * - metal material ID (202..212) for metal (bucket 0),
+ * - 255 for default lit opaque (bucket 0).
+ */
 export function voxelMaterialAlphaByte(materialId: number): number {
   if (isTranslucentVoxelMaterial(materialId)) return 101 - materialId;
   if (isEmissiveVoxelMaterial(materialId)) return voxelMaterialEmission(materialId);
+  if (isMetalVoxelMaterial(materialId)) return materialId;
   return 255;
 }
 
@@ -86,8 +138,8 @@ export function parseVoxelMaterialId(value: unknown): VoxelMaterialId {
     ? VoxelMaterialIds.DEFAULT
     : Number(value);
   if (!Number.isInteger(materialId)
-    || materialId < VoxelMaterialIds.DEFAULT || materialId > VoxelMaterialIds.EMISSIVE_MAX) {
-    throw new Error('Voxel materialId must be 0 (default), 1 (reserved emissive), 2–101 (1–100% transparency), or 102–201 (1–100% glow).');
+    || materialId < VoxelMaterialIds.DEFAULT || materialId > VoxelMaterialIds.METAL_MAX) {
+    throw new Error('Voxel materialId must be 0 (default), 1 (reserved emissive), 2–101 (1–100% transparency), 102–201 (1–100% glow), or 202–212 (0–100% metal polish).');
   }
   return materialId as VoxelMaterialId;
 }

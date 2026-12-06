@@ -9,12 +9,14 @@ import { DEFAULT_BLOCK_COLOR, normalizeColor } from './BlockTypes.ts';
 import {
   VoxelMaterialIds,
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   normalizeVoxelMaterialId,
   voxelMaterialRenderBucket,
   voxelMaterialAlphaByte,
 } from './VoxelMaterials.ts';
 import { createVoxelEmissiveMaterial } from '../render/VoxelEmission.ts';
+import { createVoxelSolidMaterial } from '../render/VoxelMetal.ts';
 import type { MicroMeshResult, MicroMeshSnapshot } from './MicroMeshSnapshot.ts';
 import {
   computeChunkBentSphere,
@@ -358,12 +360,7 @@ export class MicroVoxelLayer {
     this.recentlyRebuiltMeshes = [];
     this.meshTempColor = new THREE.Color();
     this.renderMaterials = [
-      new THREE.MeshStandardNodeMaterial({
-        vertexColors: true,
-        flatShading: true,
-        roughness: 0.65,
-        metalness: 0.15
-      }),
+      createVoxelSolidMaterial(),
       createVoxelEmissiveMaterial(),
       createVoxelTranslucentMaterial(),
     ];
@@ -1938,9 +1935,10 @@ export class MicroVoxelLayer {
     const color = token & 0xffffff;
     // Keep emissive sRGB bytes intact; its shader converts before normalization.
     const emissive = isEmissiveVoxelMaterial(materialId);
+    const metal = isMetalVoxelMaterial(materialId);
     this.meshTempColor.setHex(color, emissive
       ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace);
-    const shade = emissive
+    const shade = emissive || metal
       ? 1
       : axis === 1 ? (positive ? 1 : 0.6) : 0.85;
     const r = Math.round(this.meshTempColor.r * shade * 255);

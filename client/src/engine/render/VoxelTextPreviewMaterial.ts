@@ -1,10 +1,12 @@
 import * as THREE from 'three/webgpu';
 import { float, output, vec3, vec4 } from 'three/tsl';
 import { createVoxelEmissiveMaterial, voxelEmissionColor, voxelEmissionMask } from '@entropydrop/space-engine/render/VoxelEmission.ts';
+import { createVoxelMetalMaterial } from '@entropydrop/space-engine/render/VoxelMetal.ts';
 import { createVoxelTranslucentMaterial } from '@entropydrop/space-engine/render/VoxelTranslucency.ts';
 import {
   normalizeVoxelMaterialId,
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialEmissionStrength,
   voxelMaterialOpacity,
@@ -28,6 +30,13 @@ export function createVoxelTextPreviewMaterial(materialId: number, color: number
     const material = createVoxelTranslucentMaterial(false, 0.38 * voxelMaterialOpacity(id));
     material.vertexColors = true;
     return material;
+  }
+  if (isMetalVoxelMaterial(id)) {
+    return createVoxelMetalMaterial(id, {
+      vertexColors: true, flatShading: true,
+      transparent: true, opacity: 0.38, depthTest: true, depthWrite: true,
+      side: THREE.FrontSide,
+    });
   }
   return new THREE.MeshStandardNodeMaterial({
     vertexColors: true, flatShading: true, roughness: 0.65, metalness: 0.15,

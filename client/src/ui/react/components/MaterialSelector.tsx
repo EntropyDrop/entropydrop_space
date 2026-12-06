@@ -1,27 +1,41 @@
 import React, { useState } from 'react';
 import {
+  VOXEL_METAL_COLOR_PRESETS,
   VoxelMaterialIds,
   emissiveVoxelMaterialId,
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
+  metalVoxelMaterialId,
   voxelMaterialEmission,
+  voxelMaterialMetalPolish,
   voxelMaterialTransparency,
 } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
 
 type MaterialSelectorProps = {
   materialId: number;
   onChange: (materialId: number) => void;
+  onSelectPresetColor?: (hex: string) => void;
 };
 
-export function MaterialSelector({ materialId, onChange }: MaterialSelectorProps) {
+const METAL_FINISH_PRESETS = [
+  { label: 'Cast', polish: 0 },
+  { label: 'Brushed', polish: 40 },
+  { label: 'Polished', polish: 70 },
+  { label: 'Chrome', polish: 100 },
+] as const;
+
+export function MaterialSelector({ materialId, onChange, onSelectPresetColor }: MaterialSelectorProps) {
   // Zero transparency or zero glow uses the default ID, without hiding the active slider.
   const [editingZeroMode, setEditingZeroMode] = useState<'none' | 'transparent' | 'emissive'>('none');
   const transparent = isTranslucentVoxelMaterial(materialId)
     || (materialId === VoxelMaterialIds.DEFAULT && editingZeroMode === 'transparent');
   const emissive = isEmissiveVoxelMaterial(materialId)
     || (materialId === VoxelMaterialIds.DEFAULT && editingZeroMode === 'emissive');
+  const metal = isMetalVoxelMaterial(materialId);
   const transparency = voxelMaterialTransparency(materialId);
   const emission = voxelMaterialEmission(materialId);
+  const polish = voxelMaterialMetalPolish(materialId);
 
   const changeTransparency = (value: number) => {
     if (!Number.isFinite(value)) return;
@@ -37,6 +51,12 @@ export function MaterialSelector({ materialId, onChange }: MaterialSelectorProps
     onChange(emissiveVoxelMaterialId(percentage));
   };
 
+  const changePolish = (value: number) => {
+    if (!Number.isFinite(value)) return;
+    setEditingZeroMode('none');
+    onChange(metalVoxelMaterialId(value));
+  };
+
   const chooseDefault = () => {
     setEditingZeroMode('none');
     onChange(VoxelMaterialIds.DEFAULT);
@@ -46,8 +66,14 @@ export function MaterialSelector({ materialId, onChange }: MaterialSelectorProps
     <div className="material-selector">
       <span className="material-selector-label">Material</span>
       <div className="material-selector-types" role="group" aria-label="Material type">
-        <button type="button" aria-pressed={!transparent && !emissive && materialId === VoxelMaterialIds.DEFAULT}
+        <button type="button" aria-pressed={!transparent && !emissive && !metal && materialId === VoxelMaterialIds.DEFAULT}
           onClick={chooseDefault}>Default</button>
+        <button type="button" aria-pressed={metal} onClick={() => {
+          if (!metal) {
+            setEditingZeroMode('none');
+            onChange(VoxelMaterialIds.METAL);
+          }
+        }}>Metal</button>
         <button type="button" aria-pressed={emissive} onClick={() => {
           if (!emissive) {
             setEditingZeroMode('none');
@@ -61,6 +87,35 @@ export function MaterialSelector({ materialId, onChange }: MaterialSelectorProps
           }
         }}>Transparent</button>
       </div>
+      {metal && <div className="material-transparency">
+        <label className="material-transparency-value">
+          <span>Polish</span>
+          <span className="material-transparency-number">
+            <input type="number" min={0} max={100} step={10} value={polish}
+              aria-label="Metal polish percentage"
+              onChange={event => changePolish(event.currentTarget.valueAsNumber)} />
+            <span aria-hidden="true">%</span>
+          </span>
+        </label>
+        <input className="material-transparency-slider" type="range" min={0} max={100} step={10}
+          aria-label="Polish" aria-valuetext={`${polish}%`}
+          value={polish} onChange={event => changePolish(event.currentTarget.valueAsNumber)} />
+        <div className="material-metal-presets" role="group" aria-label="Metal finish presets">
+          {METAL_FINISH_PRESETS.map(preset => (
+            <button key={preset.label} type="button" aria-pressed={polish === preset.polish}
+              onClick={() => changePolish(preset.polish)}>{preset.label}</button>
+          ))}
+        </div>
+        {onSelectPresetColor && <div className="material-metal-swatches" role="group" aria-label="Metal color presets">
+          {VOXEL_METAL_COLOR_PRESETS.map(preset => (
+            <button key={preset.name} type="button" className="material-metal-swatch"
+              style={{ backgroundColor: preset.hex }}
+              title={`${preset.name} (${preset.hex.toUpperCase()})`}
+              aria-label={`Apply ${preset.name} metal color`}
+              onClick={() => onSelectPresetColor(preset.hex)} />
+          ))}
+        </div>}
+      </div>}
       {emissive && <div className="material-transparency">
         <label className="material-transparency-value">
           <span>Glow</span>

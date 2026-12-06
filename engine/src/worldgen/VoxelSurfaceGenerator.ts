@@ -1,7 +1,12 @@
 import { Chunk } from '../voxel/Chunk.ts';
 import type { TerrainGenerator } from './TerrainGenerator.ts';
 import { getTerrainKernels } from '../wasm/TerrainKernels.ts';
-import { voxelMaterialEmission } from '../voxel/VoxelMaterials.ts';
+import { isMetalVoxelMaterial, voxelMaterialEmission } from '../voxel/VoxelMaterials.ts';
+
+function surfaceMaterialCode(materialId: number) {
+  if (isMetalVoxelMaterial(materialId)) return materialId - 101;
+  return voxelMaterialEmission(materialId);
+}
 
 export const VOXEL_LOD_SIZES = [1, 2, 4, 8, 16, 32, 64] as const;
 export const VOXEL_FACE_BYTES = 16;
@@ -51,18 +56,21 @@ export function meshVoxelBrick(data: Uint32Array, axis: number, size: number,
 export function reduceVoxelBrick(data: Uint32Array, axis: number): Uint32Array {
   const n = axis / 2, result = new Uint32Array(n ** 3);
   for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-    let count = 0, red = 0, green = 0, blue = 0, emissive = 0, emissionSum = 0;
+    let count = 0, red = 0, green = 0, blue = 0, emissive = 0, emissionSum = 0, metal = 0, metalSum = 0;
     for (let dz = 0; dz < 2; dz++) for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
       const value = data[x * 2 + dx + (y * 2 + dy) * axis + (z * 2 + dz) * axis * axis];
       if (!value) continue;
       count++; red += value >>> 16 & 255; green += value >>> 8 & 255; blue += value & 255;
-      const level = (value >>> 24) & 127;
-      if (level > 0) { emissive++; emissionSum += level; }
+      const code = (value >>> 24) & 127;
+      if (code >= 1 && code <= 100) { emissive++; emissionSum += code; }
+      else if (code >= 101 && code <= 111) { metal++; metalSum += code; }
     }
-    const reducedLevel = emissive > 0 && emissive * 2 >= count
+    const reducedCode = emissive > 0 && emissive * 2 >= count
       ? Math.round(emissionSum / emissive)
-      : 0;
-    if (count) result[x + y * n + z * n * n] = (OCCUPIED | (reducedLevel << 24)
+      : metal > 0 && metal * 2 >= count
+        ? Math.round(metalSum / metal)
+        : 0;
+    if (count) result[x + y * n + z * n * n] = (OCCUPIED | (reducedCode << 24)
       | Math.round(red / count) << 16 | Math.round(green / count) << 8 | Math.round(blue / count)) >>> 0;
   }
   return result;
@@ -134,7 +142,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
         const index = Chunk.getIndex(x, y, z);
         if (!chunk.blocks[index]) continue;
         const by = y >> 6, lx = cx * 16 + x, lz = cz * 16 + z;
-        const level = voxelMaterialEmission(chunk.materials[index]);
+        const level = surfaceMaterialCode(chunk.materials[index]);
         bricks[by][lx + (y & 63) * 64 + lz * 4096] = (OCCUPIED | (chunk.colors[index] & 0xffffff) | (level << 24)) >>> 0;
         occupied[by] = 1;
       }
@@ -144,7 +152,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
         const index = x + (y & 63) * 64 + z * 4096;
         // Keep solids authoritative; use one stable micro representative per cell.
         if (!bricks[by][index]) {
-          const level = voxelMaterialEmission(value >>> 24);
+          const level = surfaceMaterialCode(value >>> 24);
           bricks[by][index] = (OCCUPIED | (value & 0xffffff) | (level << 24)) >>> 0;
         }
         occupied[by] = 1;

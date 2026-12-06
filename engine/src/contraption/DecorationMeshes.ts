@@ -1,5 +1,6 @@
 import {
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialRenderBucket,
   voxelMaterialOpacity,
@@ -11,6 +12,7 @@ import * as THREE from 'three/webgpu';
 import { attribute, mat3, mat4, vec3, vec4, dot, output } from 'three/tsl';
 import { bendPointForView, hookSceneMaterials } from '../torus/TorusWorld.ts';
 import { createVoxelEmissiveMaterial, voxelEmissionColor, voxelEmissionMask } from '../render/VoxelEmission.ts';
+import { applyVoxelMetalNodes, createVoxelMetalMaterial } from '../render/VoxelMetal.ts';
 import type { DecorationDefinition } from './Decorations.ts';
 
 // Keep individual transform handles for picking, editor gizmos and camera bounds.
@@ -91,9 +93,13 @@ function syncInstanceColor(handle: THREE.Mesh) {
       (color & 255) / 255,
       voxelMaterialEmissionStrength(matId),
     );
-  } else {
+  } else if (isTranslucentVoxelMaterial(matId)) {
     tint.setHex(color);
     batch.colors.setXYZW(index, tint.r, tint.g, tint.b, voxelMaterialOpacity(matId));
+  } else {
+    tint.setHex(color);
+    // Bucket 0 packs the material ID (0 for default, 202..212 for metal) in tint.w.
+    batch.colors.setXYZW(index, tint.r, tint.g, tint.b, isMetalVoxelMaterial(matId) ? matId : 0);
   }
   dirtyRange(batch.colors, index * 4, 4);
 }
@@ -118,6 +124,7 @@ function createBatch(materialId: number, capacity: number): Batch {
   } else {
     material.colorNode = color;
     if (materialId === 2) material.opacityNode = tint.w;
+    else applyVoxelMetalNodes(material as THREE.MeshStandardNodeMaterial, tint.w, color, 0.85, 0);
   }
   const mesh = new DecorationBatchMesh(material, capacity);
   const colors = mesh.tintAttribute;
@@ -265,6 +272,7 @@ function createDecorationMesh(value: DecorationDefinition, pivot: THREE.Vector3,
     material = emissive
       ? createVoxelEmissiveMaterial()
       : isTranslucentVoxelMaterial(value.materialId) ? createVoxelTranslucentMaterial(false, voxelMaterialOpacity(value.materialId!))
+      : isMetalVoxelMaterial(value.materialId) ? createVoxelMetalMaterial(value.materialId!, { flatShading: false })
       : new THREE.MeshStandardNodeMaterial({ roughness: 0.85, metalness: 0 });
     if (emissive) {
       // Emission reads sRGB tint + glow alpha byte / 255, matching the voxel shader contract.
@@ -292,8 +300,9 @@ export function editDecorationGroup(group: THREE.Group, id: string, value: Decor
   const state = groups.get(group)!;
   let mesh = state.handles.get(id);
   if (mesh && value && mesh.userData.decorationMaterialId !== (value.materialId || 0)
-    && voxelMaterialRenderBucket(mesh.userData.decorationMaterialId) === voxelMaterialRenderBucket(value.materialId || 0)) {
-    // Opacity-only or glow-level-only edits never move instances or recreate a material/pipeline.
+    && voxelMaterialRenderBucket(mesh.userData.decorationMaterialId) === voxelMaterialRenderBucket(value.materialId || 0)
+    && (instances.has(mesh) || isMetalVoxelMaterial(mesh.userData.decorationMaterialId) === isMetalVoxelMaterial(value.materialId || 0))) {
+    // Opacity-only, glow-level-only, batched bucket-0, or metal-polish-only edits avoid recreating pipelines.
     mesh.userData.decorationMaterialId = value.materialId || 0;
     if (instances.has(mesh)) syncInstanceColor(mesh);
     else if (isEmissiveVoxelMaterial(value.materialId)) {
@@ -303,6 +312,9 @@ export function editDecorationGroup(group: THREE.Group, id: string, value: Decor
         for (let i = 0; i < colors.count; i++) colors.setW(i, alpha);
         colors.needsUpdate = true;
       }
+    } else if (isMetalVoxelMaterial(value.materialId)) {
+      const metalUniform = (mesh.material as THREE.Material).userData?.voxelMetalMaterialId;
+      if (metalUniform) metalUniform.value = value.materialId;
     } else (mesh.material as THREE.Material).opacity = voxelMaterialOpacity(value.materialId || 0);
     updateDecorationMesh(mesh, value, pivot);
     return;

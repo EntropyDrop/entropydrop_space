@@ -667,7 +667,7 @@ def test_terrain_batch_round_trips_all_transparency_levels(client, db):
     assert sorted(block[5] for chunk in chunks for block in chunk["micro"]) == list(range(2, 102))
 
 
-@pytest.mark.parametrize("material_id", [-1, 202])
+@pytest.mark.parametrize("material_id", [-1, 213])
 def test_terrain_batch_rejects_materials_outside_the_supported_range(client, db, material_id):
     user = _user(db, "space-invalid-material", None)
     app.dependency_overrides[get_current_user] = lambda: user
@@ -680,6 +680,30 @@ def test_terrain_batch_rejects_materials_outside_the_supported_range(client, db,
     })
     assert result.status_code == 422
     assert db.query(SpaceTerrainMutationBatch).count() == 0
+
+
+def test_terrain_batches_round_trip_all_metallic_polish_levels(client, db):
+    user = _user(db, "space-metal-materials", None)
+    app.dependency_overrides[get_current_user] = lambda: user
+    world_id = client.post("/space/api/v2/bootstrap").json()["world"]["id"]
+    path = f"/space/api/v2/worlds/{world_id}/terrain-edits"
+    mutations = []
+    for index, material_id in enumerate(range(202, 213)):
+        x = 120 + index
+        mutations.extend([
+            {"kind": "set_standard", "x": x, "y": 50, "z": 120,
+             "block": 1, "color": 0xE8BE5A, "material": material_id},
+            {"kind": "set_micro", "mx": x * 8 + 1, "my": 409, "mz": 120 * 8 + 3,
+             "color": 0xDCE4EC, "material": material_id},
+        ])
+    result = client.post(path + "/batches", json={"batch_id": str(uuid.uuid4()), "mutations": mutations})
+    assert result.status_code == 200, result.text
+    assert result.json()["applied"] == 22
+    loaded = client.get(path)
+    assert loaded.status_code == 200, loaded.text
+    chunks = loaded.json()["chunks"]
+    assert sorted(block[5] for chunk in chunks for block in chunk["standard"]) == list(range(202, 213))
+    assert sorted(block[5] for chunk in chunks for block in chunk["micro"]) == list(range(202, 213))
 
 
 def test_later_terrain_batches_preserve_existing_standard_and_micro_materials(client, db):

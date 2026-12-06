@@ -4,6 +4,7 @@ import { Fn, If, Loop, Continue, uv, texture, uniform, vec2, vec3, vec4, float, 
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
+import { applyVoxelMetalSSR } from './VoxelMetalSSR.ts';
 
 const ATMOSPHERE_BLOOM_STRENGTH = .06;
 const fullscreen = (node: any, name: string) => {
@@ -23,6 +24,7 @@ export class CinematicEffects {
   readonly displayTarget = new THREE.RenderTarget(1,1,{depthBuffer:false});
   readonly resolution = uniform(new THREE.Vector2(1,1));
   readonly secondaryResolution = uniform(new THREE.Vector2(1,1));
+  readonly projection = uniform(new THREE.Matrix4());
   readonly inverseProjection = uniform(new THREE.Matrix4());
   readonly cameraWorld = uniform(new THREE.Matrix4());
   readonly surfaceUp = uniform(new THREE.Vector3(0,1,0));
@@ -127,7 +129,15 @@ export class CinematicEffects {
       return vec2(weight.greaterThan(.0001).select(ao.div(max(weight,.0001)),1),shaft);
     })();
     this.atmosphere = fullscreen(Fn(() => {
-      const scene = colorAt(uv()), color = scene.rgb.toVar(), coverage = clamp(scene.a.sub(1),0,1);
+      const scene = colorAt(uv()), coverage = clamp(scene.a.sub(1),0,1);
+      const color = applyVoxelMetalSSR({
+        scene,
+        sceneTexture: this.sceneTarget.texture,
+        depthTexture: this.sceneTarget.depthTexture!,
+        resolution: this.resolution,
+        projection: this.projection,
+        inverseProjection: this.inverseProjection,
+      }).toVar();
       const p = positionAt(uv()).toVar(), ray = this.cameraWorld.mul(vec4(p,0)).xyz.normalize();
       const effects = secondaryAt(p);
       If(depthAt(uv()).lessThan(.999999).and(p.z.negate().greaterThan(.8)), () => {
@@ -173,6 +183,7 @@ export class CinematicEffects {
   render(renderer: SpaceRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
     sunDirection: THREE.Vector3, surfaceUp: THREE.Vector3) {
     renderer.getDrawingBufferSize(this.size); this.setSize(this.size.x,this.size.y);
+    this.projection.value.copy(camera.projectionMatrix);
     this.inverseProjection.value.copy(camera.projectionMatrixInverse); this.cameraWorld.value.copy(camera.matrixWorld);
     this.surfaceUp.value.copy(surfaceUp); this.sunDirection.value.copy(sunDirection);
     this.projectedSun.copy(camera.position).addScaledVector(sunDirection,1000).applyMatrix4(camera.matrixWorldInverse);

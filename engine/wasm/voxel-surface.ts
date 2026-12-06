@@ -1,8 +1,9 @@
 // Volumetric LOD uses x-fastest 64^3 bricks stacked in a 64x256x64 column.
-// Zero is air; bit 31 marks occupancy, bits 24..30 hold glow level 0..100, and bits 0..23 sRGB.
-@inline function emissionLevel(materialId: u32): u32 {
+// Zero is air; bit 31 marks occupancy, bits 24..30 hold material code (0 default,
+// 1..100 glow 1..100%, 101..111 metal polish 0..100%), and bits 0..23 sRGB.
+@inline function surfaceMaterialCode(materialId: u32): u32 {
   if (materialId == 1) return 50;
-  if (materialId >= 102 && materialId <= 201) return materialId - 101;
+  if (materialId >= 102 && materialId <= 212) return materialId - 101;
   return 0;
 }
 
@@ -14,7 +15,7 @@ export function voxelColumnChunk(column: usize, blocks: usize, colors: usize, ma
     if (load<u8>(blocks + source) == 0) continue;
     const brick = y >> 6;
     const target = brick * 262144 + ox + x + (y & 63) * 64 + (oz + z) * 4096;
-    const level = emissionLevel(u32(load<u8>(materials + source)));
+    const level = surfaceMaterialCode(u32(load<u8>(materials + source)));
     store<u32>(column + target * 4, 0x80000000 | (load<u32>(colors + source * 4) & 0xffffff) | (level << 24));
     occupied |= 1 << brick;
   }
@@ -32,7 +33,7 @@ export function voxelColumnMicro(column: usize, micro: usize, count: i32, ox: i3
     // Solids win; the first micro ornament in an empty 1m cell is stable.
     if (load<u32>(target) == 0) {
       const packed = load<u32>(micro + 12);
-      const level = emissionLevel(packed >> 24);
+      const level = surfaceMaterialCode(packed >> 24);
       store<u32>(target, 0x80000000 | (packed & 0xffffff) | (level << 24));
     }
     occupied |= 1 << brick;
@@ -63,19 +64,22 @@ export function voxelColumnRecords(column: usize, output: usize, occupied: i32):
 export function reduceVoxelBrick(data: usize, axis: i32, output: usize): void {
   const n = axis / 2;
   for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-    let count = 0, red = 0, green = 0, blue = 0, emissive = 0, emissionSum = 0;
+    let count = 0, red = 0, green = 0, blue = 0, emissive = 0, emissionSum = 0, metal = 0, metalSum = 0;
     for (let dz = 0; dz < 2; dz++) for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
       const value = load<u32>(data + (x * 2 + dx + (y * 2 + dy) * axis + (z * 2 + dz) * axis * axis) * 4);
       if (value == 0) continue;
       count++; red += i32(value >> 16 & 255); green += i32(value >> 8 & 255); blue += i32(value & 255);
-      const level = i32((value >> 24) & 127);
-      if (level > 0) { emissive++; emissionSum += level; }
+      const code = i32((value >> 24) & 127);
+      if (code >= 1 && code <= 100) { emissive++; emissionSum += code; }
+      else if (code >= 101 && code <= 111) { metal++; metalSum += code; }
     }
-    const reducedLevel = emissive > 0 && emissive * 2 >= count
+    const reducedCode = emissive > 0 && emissive * 2 >= count
       ? (emissionSum * 2 + emissive) / (emissive * 2)
-      : 0;
+      : metal > 0 && metal * 2 >= count
+        ? (metalSum * 2 + metal) / (metal * 2)
+        : 0;
     // Positive integer ratios match Math.round, including half ties.
-    const value = count == 0 ? 0 : 0x80000000 | (u32(reducedLevel) << 24)
+    const value = count == 0 ? 0 : 0x80000000 | (u32(reducedCode) << 24)
       | ((red * 2 + count) / (count * 2)) << 16
       | ((green * 2 + count) / (count * 2)) << 8 | ((blue * 2 + count) / (count * 2));
     store<u32>(output + (x + y * n + z * n * n) * 4, value);

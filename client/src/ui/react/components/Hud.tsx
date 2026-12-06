@@ -1,7 +1,9 @@
 import {
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialEmission,
+  voxelMaterialMetalPolish,
   voxelMaterialTransparency,
 } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -372,7 +374,8 @@ function PaletteEditor() {
         />
       </div>
       <MaterialSelector key={selectedColorIndex} materialId={entry.materialId}
-        onChange={materialId => spaceUiStore.setPaletteMaterial(selectedColorIndex, materialId)} />
+        onChange={materialId => spaceUiStore.setPaletteMaterial(selectedColorIndex, materialId)}
+        onSelectPresetColor={hex => spaceUiStore.setPaletteStop(selectedColorIndex, stopIndex, { color: hex })} />
       <p className="palette-editor-note">Selector gradients run from point A to B. Brush, shovel, spoon, and non-box selections use the first stop.</p>
     </div>
   );
@@ -425,9 +428,9 @@ function PaletteBar({ isBrush = false }: { isBrush?: boolean }) {
               type="button"
               key={`${item.hex}:${index}`}
               id={isActive ? 'active-palette-color-chip' : undefined}
-              className={`color-chip ${isActive ? 'active' : ''}`}
+              className={`color-chip ${isActive ? 'active' : ''}${isMetalVoxelMaterial(item.materialId) ? ' color-chip-metal' : ''}`}
               style={{ background: gradientCss(item.stops) }}
-              title={`${item.name || 'Custom'} (${item.stops.length > 1 ? `${item.stops.length}-stop gradient` : item.hex.toUpperCase()}) · ${isEmissiveVoxelMaterial(item.materialId) ? `${voxelMaterialEmission(item.materialId)}% glow` : isTranslucentVoxelMaterial(item.materialId) ? `${voxelMaterialTransparency(item.materialId)}% transparent` : 'Default'} · ${altLabel}+${index + 1}${isActive ? ' · I to edit' : ''}`}
+              title={`${item.name || 'Custom'} (${item.stops.length > 1 ? `${item.stops.length}-stop gradient` : item.hex.toUpperCase()}) · ${isEmissiveVoxelMaterial(item.materialId) ? `${voxelMaterialEmission(item.materialId)}% glow` : isTranslucentVoxelMaterial(item.materialId) ? `${voxelMaterialTransparency(item.materialId)}% transparent` : isMetalVoxelMaterial(item.materialId) ? `${voxelMaterialMetalPolish(item.materialId)}% metal` : 'Default'} · ${altLabel}+${index + 1}${isActive ? ' · I to edit' : ''}`}
               onClick={() => {
                 if (isActive) {
                   spaceUiStore.openColorPicker();
@@ -437,7 +440,7 @@ function PaletteBar({ isBrush = false }: { isBrush?: boolean }) {
               }}
             >
               <span className="chip-num">{index + 1}</span>
-              {item.materialId !== 0 && <span className="chip-material">{isEmissiveVoxelMaterial(item.materialId) ? `E${voxelMaterialEmission(item.materialId)}` : `${voxelMaterialTransparency(item.materialId)}%`}</span>}
+              {item.materialId !== 0 && <span className="chip-material">{isEmissiveVoxelMaterial(item.materialId) ? `E${voxelMaterialEmission(item.materialId)}` : isMetalVoxelMaterial(item.materialId) ? `M${voxelMaterialMetalPolish(item.materialId)}` : `${voxelMaterialTransparency(item.materialId)}%`}</span>}
             </button>
           );
         })}
@@ -530,7 +533,7 @@ function SelectorPanel() {
             <span className="mode-tab-hint flex items-center gap-0.5">Tab <LiaExchangeAltSolid style={{ display: 'inline' }} /></span>
           </button>
           <div className="selector-recent-color" id="selector-recent-color" title={`Active palette · Click to edit · ${altLabel}+1~9`}>
-            <button type="button" className="selector-recent-color-chip" style={{ background: activeBackground }} onClick={() => spaceUiStore.openColorPicker()} />
+            <button type="button" className={`selector-recent-color-chip${isMetalVoxelMaterial(activeEntry.materialId) ? ' color-chip-metal' : ''}`} style={{ background: activeBackground }} onClick={() => spaceUiStore.openColorPicker()} />
           </div>
         </div>
         <span className="palette-hotkey-hint"><b>I</b> set color · <b>{altLabel}+1~5</b> shape · <b>Arrows</b> rotate</span>

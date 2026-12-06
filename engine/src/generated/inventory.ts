@@ -124,7 +124,9 @@ export interface Voxel {
    * reserved legacy emissive ID (renders as 50% glow, migrated to 151);
    * IDs 2..101 encode 1..100% transparency inside the AOI
    * (transparency = material_id - 1), opaque outside; IDs 102..201 encode
-   * 1..100% glow (glow = material_id - 101; 151 is the 50% glow default).
+   * 1..100% glow (glow = material_id - 101; 151 is the 50% glow default);
+   * IDs 202..212 encode metallic PBR surfaces with 0..100% polish in 10% steps
+   * (polish = (material_id - 202) * 10; 209 is the 70% polish default).
    * All surfaces use color_rgb as their tint. Other values are rejected.
    */
   materialId?: number | undefined;
@@ -207,7 +209,7 @@ export interface PaletteEntry {
   stops?:
     | GradientStop[]
     | undefined;
-  /** Uses the same Voxel material preset ids (0 default, 1 reserved legacy emissive, 2..101 AOI transparency 1..100%, 102..201 glow 1..100%). */
+  /** Uses the same Voxel material preset ids (0 default, 1 reserved legacy emissive, 2..101 AOI transparency 1..100%, 102..201 glow 1..100%, 202..212 metal polish 0..100%). */
   materialId?: number | undefined;
 }
 
@@ -280,7 +282,7 @@ export interface Decoration {
   colorRgb?:
     | number
     | undefined;
-  /** 0 = default lit material, 1 = reserved legacy emissive, 2..101 = AOI transparency 1..100%, 102..201 = glow 1..100%; see Voxel.material_id. */
+  /** 0 = default lit material, 1 = reserved legacy emissive, 2..101 = AOI transparency 1..100%, 102..201 = glow 1..100%, 202..212 = metal polish 0..100%; see Voxel.material_id. */
   materialId?: number | undefined;
 }
 

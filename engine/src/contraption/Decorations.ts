@@ -23,8 +23,8 @@ export function normalizeDecoration(value: any): DecorationDefinition {
     throw new Error('Decoration color must be 0xRRGGBB.');
   }
   const materialId = value.materialId ?? 0;
-  if (!Number.isInteger(materialId) || materialId < 0 || materialId > 201) {
-    throw new Error('Decoration material must be 0, 1, 2–101, or 102–201.');
+  if (!Number.isInteger(materialId) || materialId < 0 || materialId > 212) {
+    throw new Error('Decoration material must be 0, 1, 2–101, 102–201, or 202–212.');
   }
   if (materialId) result.materialId = materialId;
   for (const field of ['position', 'scale'] as const) {

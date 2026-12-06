@@ -105,9 +105,9 @@ def _micro_offset(value: Any, axis: str) -> int:
 
 def _material_id(value: Any) -> int:
     material_id = int(value)
-    if material_id not in range(202):
+    if material_id not in range(213):
         raise InventoryCodecError(
-            "voxel material_id must be 0 (default), 1 (reserved emissive), 2-101 (1-100% transparency), or 102-201 (1-100% glow)"
+            "voxel material_id must be 0 (default), 1 (reserved emissive), 2-101 (1-100% transparency), 102-201 (1-100% glow), or 202-212 (0-100% metal polish)"
         )
     return material_id
 

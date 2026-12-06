@@ -139,11 +139,12 @@ pub fn greedy_mesh(
                         p[d] += if side == 1 { 1 } else { -1 };
                         let b = sample(p[0], p[1], p[2]);
                         // Preserve interfaces between transparent and opaque cells.
-                        mask[i + j * size[u]] = if a != 0 && (b == 0 || ((b >> 24) > 2 && a != b)) {
-                            a
-                        } else {
-                            0
-                        };
+                        mask[i + j * size[u]] =
+                            if a != 0 && (b == 0 || (matches!(b >> 24, 3..=102) && a != b)) {
+                                a
+                            } else {
+                                0
+                            };
                     }
                 }
                 let mut j = 0;

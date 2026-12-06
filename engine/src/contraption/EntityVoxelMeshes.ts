@@ -7,11 +7,13 @@ import { DEFAULT_BLOCK_COLOR } from '../voxel/BlockTypes.ts';
 import {
   normalizeVoxelMaterialId,
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialRenderBucket,
   voxelMaterialAlphaByte,
 } from '../voxel/VoxelMaterials.ts';
 import { createVoxelEmissiveMaterial } from '../render/VoxelEmission.ts';
+import { createVoxelSolidMaterial } from '../render/VoxelMetal.ts';
 
 export type VoxelMeshIndex = Map<string, RuntimeVoxel | number>;
 /** Mesh ownership lives on the node and survives incremental geometry edits. */
@@ -91,8 +93,12 @@ export function* visibleVoxelFaceQuads(block: RuntimeVoxel, normal: number[], qu
 
 export function createVoxelMesh(blocks: readonly RuntimeVoxel[], coordinateOrigin: THREE.Vector3Like, parentGroup: THREE.Group, externalMeshCellMap: VoxelMeshIndex | null = null, existingMesh: THREE.Mesh | null = null) {
   if (blocks.length === 0) return null;
-  // Keep existing lit-only entity chunks at RGB32F; glass and glow carry alpha.
-  const colorSize = blocks.some(block => isTranslucentVoxelMaterial(block.materialId) || isEmissiveVoxelMaterial(block.materialId)) ? 4 : 3;
+  // Keep existing lit-only entity chunks at RGB32F; glass, glow and metal carry alpha.
+  const hasMaterialAlpha = blocks.some(block =>
+    isTranslucentVoxelMaterial(block.materialId)
+    || isEmissiveVoxelMaterial(block.materialId)
+    || isMetalVoxelMaterial(block.materialId));
+  const colorSize = hasMaterialAlpha ? 4 : 3;
   const buckets = [
     { positions: [] as number[], normals: [] as number[], colors: [] as number[] },
     { positions: [] as number[], normals: [] as number[], colors: [] as number[] },
@@ -119,6 +125,7 @@ export function createVoxelMesh(blocks: readonly RuntimeVoxel[], coordinateOrigi
     const blockSize = b.size || 1;
     const materialId = normalizeVoxelMaterialId(b.materialId);
     const emissive = isEmissiveVoxelMaterial(materialId);
+    const metal = isMetalVoxelMaterial(materialId);
     const bucket = buckets[voxelMaterialRenderBucket(materialId)];
     const alpha = voxelMaterialAlphaByte(materialId) / 255;
 
@@ -132,7 +139,7 @@ export function createVoxelMesh(blocks: readonly RuntimeVoxel[], coordinateOrigi
         if (typeof hexColor === 'string') tempColor.setStyle(hexColor, THREE.LinearSRGBColorSpace);
         else tempColor.setHex(hexColor, THREE.LinearSRGBColorSpace);
       } else tempColor.set(hexColor);
-      const shade = emissive
+      const shade = emissive || metal
         ? 1.0
         : f.face === 'top' ? 1.0 : f.face === 'bottom' ? 0.6 : 0.85;
       const r = tempColor.r * shade;
@@ -172,23 +179,35 @@ export function createVoxelMesh(blocks: readonly RuntimeVoxel[], coordinateOrigi
       groupStart += vertexCount;
     });
 
-    if (existingMesh) {
-      existingMesh.geometry.dispose();
-      existingMesh.geometry = geo;
-      const materials = existingMesh.material as THREE.Material[];
-      if (buckets[2].positions.length && materials.length === 2) {
-        materials.push(createVoxelTranslucentMaterial());
-        hookSceneMaterials(existingMesh);
-      }
-      return existingMesh;
-    }
-    const mat = [
-      new THREE.MeshStandardNodeMaterial({
+    const makeSolidMaterial = () => colorSize === 4
+      ? createVoxelSolidMaterial()
+      : new THREE.MeshStandardNodeMaterial({
         vertexColors: true,
         flatShading: true,
         roughness: 0.65,
         metalness: 0.15
-      }),
+      });
+
+    if (existingMesh) {
+      existingMesh.geometry.dispose();
+      existingMesh.geometry = geo;
+      const materials = existingMesh.material as THREE.Material[];
+      let needsHook = false;
+      const hasSolidNode = Boolean((materials[0] as THREE.MeshStandardNodeMaterial | undefined)?.roughnessNode);
+      if ((colorSize === 4) !== hasSolidNode) {
+        materials[0]?.dispose();
+        materials[0] = makeSolidMaterial();
+        needsHook = true;
+      }
+      if (buckets[2].positions.length && materials.length === 2) {
+        materials.push(createVoxelTranslucentMaterial());
+        needsHook = true;
+      }
+      if (needsHook) hookSceneMaterials(existingMesh);
+      return existingMesh;
+    }
+    const mat = [
+      makeSolidMaterial(),
       createVoxelEmissiveMaterial()
     ];
 
@@ -197,7 +216,7 @@ export function createVoxelMesh(blocks: readonly RuntimeVoxel[], coordinateOrigi
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     parentGroup.add(mesh);
-    if (buckets[2].positions.length) hookSceneMaterials(mesh);
+    if (buckets[2].positions.length || colorSize === 4) hookSceneMaterials(mesh);
     return mesh;
   }
   return null;

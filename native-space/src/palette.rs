@@ -23,11 +23,11 @@ pub fn solid(color: u32, material: u32) -> PaletteEntry {
             color_rgb: color & 0xffffff,
             offset_millis: 0,
         }],
-        material_id: material.min(101),
+        material_id: material.min(212),
     }
 }
 pub fn normalize(entry: &mut PaletteEntry) {
-    entry.material_id = entry.material_id.min(101);
+    entry.material_id = entry.material_id.min(212);
     entry.stops.truncate(5);
     if entry.stops.is_empty() {
         entry.stops.push(GradientStop {

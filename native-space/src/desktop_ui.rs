@@ -704,6 +704,10 @@ impl Game {
                     });
                 }
                 palette::normalize(entry);
+                let is_translucent = (2..=101).contains(&entry.material_id);
+                let is_emissive =
+                    entry.material_id == 1 || (102..=201).contains(&entry.material_id);
+                let is_metal = (202..=212).contains(&entry.material_id);
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(entry.material_id == 0, "Solid")
@@ -711,23 +715,52 @@ impl Game {
                     {
                         entry.material_id = 0;
                     }
-                    if ui
-                        .selectable_label(entry.material_id == 1, "Emissive")
-                        .clicked()
-                    {
-                        entry.material_id = 1;
+                    if ui.selectable_label(is_metal, "Metal").clicked() {
+                        entry.material_id = 209;
+                    }
+                    if ui.selectable_label(is_emissive, "Emissive").clicked() {
+                        entry.material_id = 151;
+                    }
+                    if ui.selectable_label(is_translucent, "Glass").clicked() {
+                        entry.material_id = 61;
                     }
                 });
-                let mut transparency = entry.material_id.saturating_sub(1);
-                if ui
-                    .add(egui::Slider::new(&mut transparency, 0..=100).text("Transparency %"))
-                    .changed()
-                {
-                    entry.material_id = if transparency == 0 {
-                        0
+                if is_metal {
+                    let mut polish = (entry.material_id - 202) * 10;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut polish, 0..=100)
+                                .step_by(10.0)
+                                .text("Polish %"),
+                        )
+                        .changed()
+                    {
+                        entry.material_id = 202 + (polish / 10).min(10);
+                    }
+                } else if is_emissive {
+                    let mut glow = if entry.material_id == 1 {
+                        50
                     } else {
-                        transparency + 1
+                        entry.material_id - 101
                     };
+                    if ui
+                        .add(egui::Slider::new(&mut glow, 0..=100).text("Glow %"))
+                        .changed()
+                    {
+                        entry.material_id = if glow == 0 { 0 } else { glow + 101 };
+                    }
+                } else if is_translucent {
+                    let mut transparency = entry.material_id - 1;
+                    if ui
+                        .add(egui::Slider::new(&mut transparency, 0..=100).text("Transparency %"))
+                        .changed()
+                    {
+                        entry.material_id = if transparency == 0 {
+                            0
+                        } else {
+                            transparency + 1
+                        };
+                    }
                 }
                 if ui.button("Save color set to backpack").clicked() {
                     let r = self
@@ -1561,7 +1594,7 @@ fn decorations_ui(ui: &mut egui::Ui, node: &mut pb::Component, selected: &mut Op
                     ];
                     ui.color_edit_button_srgb(&mut rgb);
                     d.color_rgb = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
-                    ui.add(egui::Slider::new(&mut d.material_id, 0..=101).text("Material"));
+                    ui.add(egui::Slider::new(&mut d.material_id, 0..=212).text("Material"));
                     ui.horizontal(|ui| {
                         if ui.button("Duplicate").clicked() {
                             duplicate = Some(d.clone());

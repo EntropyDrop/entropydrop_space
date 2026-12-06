@@ -126,7 +126,7 @@ test('voxel materials round trip and reject unknown presets', () => {
     blocks: [{ ...portable.blocks[0], block: 1 }],
   });
 
-  for (const materialId of [1, 2, 61, 101, 102, 151, 201]) {
+  for (const materialId of [1, 2, 61, 101, 102, 151, 201, 202, 209, 212]) {
     portable.blocks[0].materialId = materialId;
     const roundTripped = encodeInventoryResource('blockset', portable);
     assert.deepEqual(decodeInventoryResource(roundTripped).portable, {
@@ -135,7 +135,7 @@ test('voxel materials round trip and reject unknown presets', () => {
     });
   }
 
-  portable.blocks[0].materialId = 202;
+  portable.blocks[0].materialId = 213;
   assert.throws(() => encodeInventoryResource('blockset', portable), /materialId/);
 
   const invalidWire = InventoryResource.encode({
@@ -147,7 +147,7 @@ test('voxel materials round trip and reject unknown presets', () => {
         blocks: [{
           dx: 0, dy: 0, dz: 0, isMicro: false,
           microX: 0, microY: 0, microZ: 0,
-          colorRgb: 1, materialId: 202,
+          colorRgb: 1, materialId: 213,
         }],
       },
     },

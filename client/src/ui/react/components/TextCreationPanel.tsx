@@ -54,7 +54,9 @@ export function TextCreationPanel() {
     </div>
     <label className="text-creation-color">Color<input aria-label="Text color" type="color" value={colorToHex(view.color)}
       onChange={event => session?.edit({ color: parseInt(event.target.value.slice(1), 16) })} /><span>{colorToHex(view.color).toUpperCase()}</span></label>
-    <MaterialSelector materialId={view.materialId} onChange={materialId => session?.edit({ materialId })} />
+    <MaterialSelector materialId={view.materialId}
+      onChange={materialId => session?.edit({ materialId })}
+      onSelectPresetColor={hex => session?.edit({ color: parseInt(hex.slice(1), 16) })} />
     <div className="text-creation-metrics" aria-live="polite">
       {view.busy ? <span role="status">Generating preview…</span> : view.error ? <span role="alert">{view.error}</span>
         : <><strong>{view.blockCount.toLocaleString()} voxels</strong><span>{view.width.toFixed(2)} × {view.height.toFixed(2)} m</span></>}

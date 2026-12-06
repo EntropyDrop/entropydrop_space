@@ -15,7 +15,7 @@ pub fn index(x: usize, y: usize, z: usize) -> usize {
     (y * 16 + z) * 16 + x
 }
 pub fn color(rgb: u32, material: u32) -> u32 {
-    (rgb & 0xffffff) | ((material.min(101) + 1) << 24)
+    (rgb & 0xffffff) | ((material.min(212) + 1) << 24)
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

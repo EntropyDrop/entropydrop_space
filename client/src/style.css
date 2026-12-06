@@ -992,6 +992,14 @@ button.palette-title:hover {
   opacity: 0.95;
 }
 
+.color-chip.color-chip-metal::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 42%, rgba(0, 0, 0, 0.22) 60%, rgba(255, 255, 255, 0.28) 100%);
+  pointer-events: none;
+}
+
 .color-chip .chip-material {
   position: absolute;
   right: 2px;
@@ -1197,7 +1205,7 @@ button.palette-title:hover {
 
 .material-selector { margin-top: 12px; font-size: 10px; }
 .material-selector-label { display: block; margin-bottom: 6px; color: var(--text-muted); }
-.material-selector-types { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.material-selector-types { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
 .material-selector-types button {
   min-height: 30px;
   padding: 5px 4px;
@@ -1226,6 +1234,38 @@ button.palette-title:hover {
 .material-transparency-scale { display: flex; justify-content: space-between; margin: 0 7px; color: var(--text-muted); font-size: 9px; }
 .material-transparency-scale span { position: relative; width: 0; display: flex; justify-content: center; padding-top: 7px; }
 .material-transparency-scale span::before { content: ''; position: absolute; top: 0; width: 1px; height: 4px; background: var(--border-subtle); }
+.material-metal-presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 6px; }
+.material-metal-presets button {
+  min-height: 24px;
+  padding: 3px 2px;
+  border: 1px solid var(--border-subtle);
+  background: #202026;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 9px;
+  cursor: pointer;
+}
+.material-metal-presets button[aria-pressed="true"] { border-color: var(--accent-base); background: var(--accent-base); color: #fff; }
+.material-metal-presets button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.material-metal-swatches { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.material-metal-swatch {
+  position: relative;
+  flex: 1 1 0;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  cursor: pointer;
+  overflow: hidden;
+}
+.material-metal-swatch::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0) 48%, rgba(0, 0, 0, 0.22) 66%, rgba(255, 255, 255, 0.3) 100%);
+  pointer-events: none;
+}
+.material-metal-swatch:hover { border-color: #fff; }
+.material-metal-swatch:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .palette-editor-note { margin: 10px 0 0; line-height: 1.45; }
 
 .palette-color-picker-input {
@@ -1503,6 +1543,14 @@ button.palette-title:hover {
   display: block;
   padding: 0;
   transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.selector-recent-color-chip.color-chip-metal::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0) 45%, rgba(0, 0, 0, 0.22) 62%, rgba(255, 255, 255, 0.3) 100%);
+  pointer-events: none;
 }
 
 .selector-recent-color-chip:hover {
@@ -7578,6 +7626,8 @@ button.palette-title:hover {
 .text-creation-panel .material-selector-label { color: #bfd0c9; margin-bottom: 8px; font-size: 13px; }
 .text-creation-panel .material-selector-types button { padding: 7px 4px; }
 .text-creation-panel .material-selector-types button[aria-pressed="true"] { color: #12251d; background: #a6d9b8; border-color: #a6d9b8; }
+.text-creation-panel .material-metal-presets button { background: #142022; border-color: #34443f; color: #bfd0c9; font-size: 11px; }
+.text-creation-panel .material-metal-presets button[aria-pressed="true"] { color: #12251d; background: #a6d9b8; border-color: #a6d9b8; }
 .text-creation-panel .material-transparency { background: #0c1415; border-color: #34443f; border-radius: 6px; }
 .text-creation-panel .material-transparency-value { display: flex; }
 .text-creation-panel .material-transparency-number input { padding: 3px; font-size: 12px; }

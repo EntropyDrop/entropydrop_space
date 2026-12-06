@@ -149,7 +149,7 @@ test('100 distinct emissive material IDs encode 1–100% glow while keeping ID 1
     assert.equal(voxelMaterialAlphaByte(id), level);
   }
   assert.equal(new Set(emissiveIds.map(voxelMaterialEmissionStrength)).size, 100);
-  for (const id of [-1, 202, 2.5, NaN, Infinity]) assert.throws(() => parseVoxelMaterialId(id), /materialId/);
+  for (const id of [-1, 213, 2.5, NaN, Infinity]) assert.throws(() => parseVoxelMaterialId(id), /materialId/);
 });
 
 test('all 100 glow levels survive JS/WASM standard and micro meshing including IDs >= 128', () => {

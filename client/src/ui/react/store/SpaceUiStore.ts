@@ -38,8 +38,10 @@ import { colorToHex, normalizeColor, PRESET_COLORS } from '@entropydrop/space-en
 import {
   normalizeVoxelMaterialId,
   isEmissiveVoxelMaterial,
+  isMetalVoxelMaterial,
   isTranslucentVoxelMaterial,
   voxelMaterialEmission,
+  voxelMaterialMetalPolish,
   voxelMaterialTransparency,
   migrateLegacyVoxelMaterialId,
 } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
@@ -1362,7 +1364,8 @@ export class SpaceUiStore {
     }
     if (notify && this.snapshot.hasStarted) {
       const materialLabel = isEmissiveVoxelMaterial(selectedMaterialId) ? `${voxelMaterialEmission(selectedMaterialId)}% glow`
-        : isTranslucentVoxelMaterial(selectedMaterialId) ? `${voxelMaterialTransparency(selectedMaterialId)}% transparent` : 'Default';
+        : isTranslucentVoxelMaterial(selectedMaterialId) ? `${voxelMaterialTransparency(selectedMaterialId)}% transparent`
+        : isMetalVoxelMaterial(selectedMaterialId) ? `${voxelMaterialMetalPolish(selectedMaterialId)}% metal` : 'Default';
       this.showToast(`${entry.stops.length > 1 ? 'Gradient' : 'Color'}: ${entry.hex.toUpperCase()} · ${materialLabel}`);
     }
   }

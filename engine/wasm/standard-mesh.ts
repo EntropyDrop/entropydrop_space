@@ -9,11 +9,13 @@ const QUADS: usize = memory.data<u8>([
 
 @inline function isTranslucent(id: i32): bool { return id >= 2 && id <= 101; }
 @inline function isEmissive(id: i32): bool { return id == 1 || (id >= 102 && id <= 201); }
+@inline function isMetal(id: i32): bool { return id >= 202 && id <= 212; }
 @inline function materialBucket(id: i32): i32 { return isEmissive(id) ? 1 : isTranslucent(id) ? 2 : 0; }
 @inline function materialAlpha(id: i32): u8 {
   if (isTranslucent(id)) return u8(101 - id);
   if (id == 1) return 50;
   if (id >= 102 && id <= 201) return u8(id - 101);
+  if (isMetal(id)) return u8(id);
   return 255;
 }
 
@@ -77,7 +79,7 @@ export function standardMesh(faces: usize, faceCount: i32, vertexCount: i32,
     const id = load<i32>(p + 24);
     if (materialBucket(id) != material) continue;
     const face = load<i32>(p + 12), color = load<u32>(p + 20);
-    const shade: f64 = material == 1 || face == 0 || load<i32>(p + 16) != 0 ? 1 : face == 1 ? 0.6 : 0.85;
+    const shade: f64 = material == 1 || isMetal(id) || face == 0 || load<i32>(p + 16) != 0 ? 1 : face == 1 ? 0.6 : 0.85;
     for (let v = 0; v < 4; v++) for (let c = 0; c < 3; c++) {
       const offset = (written * 4 + v) * 3 + c;
       const vertex = load<u8>(QUADS + face * 12 + v * 3 + c);

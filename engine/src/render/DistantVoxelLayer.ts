@@ -3,8 +3,10 @@ import { VoxelFaceArena, type ArenaInputs } from './VoxelFaceArena.ts';
 import { StaticTerrainGroup } from './StaticTerrainGroup.ts';
 import { SurfaceBatch } from './SurfaceBatch.ts';
 import { alignedInstanceAttribute, terrainCoverage, terrainDither, discardWhen } from './NodeMaterials.ts';
-import { Fn, If, attribute, uniform, reference, vec2, vec3, vec4, positionGeometry, varying, float, uint, screenCoordinate, output, texture } from 'three/tsl';
+import { Fn, If, attribute, clamp, uniform, reference, vec2, vec3, vec4, positionGeometry, varying, float, uint, screenCoordinate, output, texture } from 'three/tsl';
 import { voxelEmissionColor, voxelEmissionMask } from './VoxelEmission.ts';
+import { applyVoxelMetalNodes } from './VoxelMetal.ts';
+import { VOXEL_METAL_POLISH_STEPS, VoxelMaterialIds } from '../voxel/VoxelMaterials.ts';
 import { computeBentBoundsSphere, getWorldProjection, hookSceneMaterials, projectBentSphereForView, type WorldProjection } from '../torus/TorusWorld.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { VoxelLodPlanner, type VoxelLodTile, type VoxelLodView } from './VoxelLodPlanner.ts';
@@ -99,12 +101,21 @@ export function createVoxelSurfaceMaterial(mask: THREE.DataTexture, coverage: TH
     const range = uniform(new THREE.Vector2(0,1)).onObjectUpdate(({object}) => object?.userData.terrainCoverage ?? coverage);
     discardWhen(result, transition.lessThan(range.x).or(transition.greaterThanEqual(range.y)));
   }
-  const rawEmission = arena?.emission ?? varying(float(attribute<'float'>('voxelEmission', 'float')));
-  const emissionLevel = rawEmission.greaterThanEqual(101.5)
-    .select(rawEmission.sub(101), rawEmission.greaterThan(.5).select(float(50), float(0)));
+  const rawMaterial = arena?.emission ?? varying(float(attribute<'float'>('voxelEmission', 'float')));
+  applyVoxelMetalNodes(result, rawMaterial, surfaceColor, .65, .15, false);
+  const isMetal = rawMaterial
+    .greaterThanEqual(VoxelMaterialIds.METAL_MIN - 0.5)
+    .and(rawMaterial.lessThanEqual(VoxelMaterialIds.METAL_MAX + 0.5));
+  const metalPolish = clamp(rawMaterial.sub(VoxelMaterialIds.METAL_MIN).div(VOXEL_METAL_POLISH_STEPS), 0, 1);
+  const metalOutput = vec4(
+    output.rgb,
+    voxelEmissionMask.greaterThan(0.5).and(isMetal).select(float(-0.1).sub(metalPolish), output.a),
+  );
+  const emissionLevel = rawMaterial.greaterThanEqual(101.5).and(rawMaterial.lessThanEqual(201.5))
+    .select(rawMaterial.sub(101), rawMaterial.greaterThan(.5).and(rawMaterial.lessThan(1.5)).select(float(50), float(0)));
   const emissionStrength = emissionLevel.div(50);
   result.outputNode = emissionLevel.greaterThan(.5)
-    .select(vec4(voxelEmissionColor(surfaceColor, emissionStrength), voxelEmissionMask.mul(emissionStrength).add(1)), output);
+    .select(vec4(voxelEmissionColor(surfaceColor, emissionStrength), voxelEmissionMask.mul(emissionStrength).add(1)), metalOutput);
   result.userData.sharedTerrainMaterial = true;
   // Source tiles draw with these only while they fade; keep their programs.
   result.userData.retainProgram = true;

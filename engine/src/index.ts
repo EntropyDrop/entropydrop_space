@@ -14,10 +14,11 @@ export {
 
 export { MICRO_DIVISIONS, MICRO_SIZE, MICRO_CELLS_PER_BLOCK } from './voxel/MicroGrid.ts';
 export {
-  VoxelMaterialIds, VOXEL_EMISSIVE_INTENSITY,
-  isTranslucentVoxelMaterial, isEmissiveVoxelMaterial,
+  VoxelMaterialIds, VOXEL_EMISSIVE_INTENSITY, VOXEL_METAL_POLISH_STEPS, VOXEL_METAL_COLOR_PRESETS,
+  isTranslucentVoxelMaterial, isEmissiveVoxelMaterial, isMetalVoxelMaterial,
   voxelMaterialTransparency, voxelMaterialEmission, voxelMaterialEmissionStrength,
-  emissiveVoxelMaterialId, migrateLegacyVoxelMaterialId,
+  voxelMaterialMetalPolish, voxelMaterialMetalRoughness, voxelMaterialMetalness,
+  emissiveVoxelMaterialId, metalVoxelMaterialId, migrateLegacyVoxelMaterialId,
   voxelMaterialRenderBucket, voxelMaterialAlphaByte, voxelMaterialOpacityByte, voxelMaterialOpacity,
   normalizeVoxelMaterialId, parseVoxelMaterialId,
 } from './voxel/VoxelMaterials.ts';
