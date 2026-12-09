@@ -1,6 +1,6 @@
 // Procedural Web Audio sound generator and music player for Space.
 
-export const DEFAULT_MUSIC_ENABLED = false;
+export const DEFAULT_MUSIC_ENABLED = true;
 
 const MUSIC_CODEC_PREROLL_SECONDS = 8_192 / 48_000;
 const BACKGROUND_MUSIC_GAIN = 0.5;
@@ -56,7 +56,8 @@ export class SoundManager {
 
   /**
    * Browsers keep Web Audio silent until the page receives a user gesture.
-   * The first click, tap or key press unlocks audio for enabled sounds.
+   * Music is on by default, so the first click, tap or key press anywhere on
+   * the page creates or resumes the context and starts the soundtrack.
    */
   private armGestureUnlock(): void {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -172,7 +173,7 @@ export class SoundManager {
     }
     if (this.musicStartPromise) return;
 
-    const musicUrl = new URL('../../assets/audio/orbital-drift.ogg', import.meta.url).href;
+    const musicUrl = new URL('../../assets/audio/emerald-treehouse.ogg', import.meta.url).href;
     this.musicStartPromise = (async () => {
       const response = await fetch(musicUrl);
       if (!response.ok) throw new Error(`Background music request failed: ${response.status}`);
