@@ -63,7 +63,8 @@ const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 test('two quick component taps start and stop the whole entity, and second mouseup preserves the result', async t => {
   const f = fixture(t);
   f.down(1000, f.entity, 'wheel'); f.up(1050);
-  assert.equal(f.entity.isPhysicsSimulationEnabled(), false, 'one tap only grabs and releases');
+  assert.equal(f.controller.isEntityRunning(f.entity), false, 'one tap only grabs and releases');
+  assert.equal(f.entity.isPhysicsSimulationEnabled(), true);
   f.down(1150, f.entity, 'base'); f.up(1200); await settle();
   assert.equal(f.entity.isPhysicsSimulationEnabled(), true);
   assert.equal(f.controller.isEntityRunning(f.entity), true);
@@ -72,14 +73,14 @@ test('two quick component taps start and stop the whole entity, and second mouse
   assert.equal(f.scriptClicks(), 1, 'the second tap is consumed before script-click dispatch');
   f.down(2000, f.entity, 'wheel'); f.up(2050);
   f.down(2150, f.entity, 'wheel'); f.up(2200); await settle();
-  assert.equal(f.entity.isPhysicsSimulationEnabled(), false);
+  assert.equal(f.entity.isPhysicsSimulationEnabled(), true);
   assert.equal(f.entity.scriptStatus, 'stopped');
   assert.deepEqual(f.actions, ['start-scripts', 'stop-scripts']);
 });
 
 test('Selector double-click stops the whole running entity without consuming selection clicks afterward', async t => {
   const f = fixture(t, SpecialTool.SELECTOR);
-  f.entity.setPhysicsSimulationEnabled(true);
+  f.entity.enableAllNodeScripts();
   let selections = 0;
   f.controller.selectorOnEntityClick = () => { selections++; };
   f.down(1000, f.entity, 'wheel'); f.up(1050);
@@ -87,7 +88,7 @@ test('Selector double-click stops the whole running entity without consuming sel
   assert.equal(selections, 0, 'running geometry is not selected');
   f.down(1150, f.entity, 'base'); f.up(1200); await settle();
   assert.equal(f.controller.isEntityRunning(f.entity), false);
-  assert.equal(f.entity.isPhysicsSimulationEnabled(), false);
+  assert.equal(f.entity.isPhysicsSimulationEnabled(), true);
   assert.deepEqual(f.actions, ['stop-scripts']);
   assert.equal(f.scriptClicks(), 1, 'the second tap is consumed before script-click dispatch');
   f.down(2000, f.entity, 'wheel'); f.up(2050);
@@ -98,7 +99,7 @@ test('Selector double-click stops the whole running entity without consuming sel
 
 test('switching tools cannot combine two unrelated clicks into a playback gesture', async t => {
   const f = fixture(t, SpecialTool.SELECTOR);
-  f.entity.setPhysicsSimulationEnabled(true);
+  f.entity.enableAllNodeScripts();
   f.down(1000); f.up(1050);
   f.controller.clearSelection = () => {};
   f.controller.activeTool = SpecialTool.WRENCH;
@@ -112,8 +113,10 @@ for (const tool of [SpecialTool.WRENCH, SpecialTool.SELECTOR]) {
     test(`${gesture} is excluded from ${tool} double-click playback`, async t => {
       const f = fixture(t, tool);
       const running = tool === SpecialTool.SELECTOR;
-      f.entity.setPhysicsSimulationEnabled(running);
-      f.other.setPhysicsSimulationEnabled(running);
+      if (running) {
+        f.entity.enableAllNodeScripts();
+        f.other.enableAllNodeScripts();
+      }
       if (gesture === 'gizmo') {
         if (tool === SpecialTool.WRENCH) {
           f.controller.updateWrenchPivotGizmo({ contraption: f.entity, entityId: 'base' });
@@ -138,7 +141,7 @@ for (const tool of [SpecialTool.WRENCH, SpecialTool.SELECTOR]) {
         gesture === 'different entity' ? f.other : f.entity);
       f.up(1550); await settle();
       assert.deepEqual(f.actions, []);
-      assert.equal(f.entity.isPhysicsSimulationEnabled(), running);
+      assert.equal(f.controller.isEntityRunning(f.entity), running);
     });
   }
 

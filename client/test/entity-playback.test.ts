@@ -10,21 +10,22 @@ import { ActionDomain, executeBasicAction } from '@entropydrop/space-engine/acti
 
 test('disabled or mixed component switches never create a third entity state', () => {
   const store: any = new SpaceUiStore();
-  let physics = true;
+  let status: 'running' | 'stopped' = 'running';
   store.snapshot.editingContraption = {
     entityNodes: new Map([['root', {}], ['wheel', {}]]),
     isNodeScriptEnabled: () => false,
-    isPhysicsSimulationEnabled: () => physics,
+    isPhysicsSimulationEnabled: () => true,
+    get scriptStatus() { return status; },
   };
   assert.equal(store.getGlobalPlayback(), 'play');
-  physics = false;
+  status = 'stopped';
   assert.equal(store.getGlobalPlayback(), 'stop');
 });
 
-test('script-free physics playback agrees with the world nameplate', () => {
+test('decoupled physics with stopped scripts agrees with the world nameplate', () => {
   const store: any = new SpaceUiStore();
   store.snapshot.editingContraption = { scriptStatus: 'stopped', isPhysicsSimulationEnabled: () => true };
-  assert.equal(store.getGlobalPlayback(), 'play');
+  assert.equal(store.getGlobalPlayback(), 'stop');
 });
 
 test('editor start/stop waits for the server and does not apply a local-only change', async () => {

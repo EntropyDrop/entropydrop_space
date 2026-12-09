@@ -59,6 +59,7 @@ def authorize_entity_poses(db, world_id, candidates, *, now=None):
     m = models.SpaceWorldEntity
     rows = db.query(m.id, m.execution_user_id, m.execution_mode, m.desired_run_state,
                     m.execution_instance_id, m.execution_epoch, m.execution_lease_expires_at,
+                    m.execution_lease_kind,
                     m.revision, m.content_digest, m.hosting_enabled, m.hosting_last_tick_at).filter(
         m.world_id == world_id, m.id.in_({c["entity_id"] for c in candidates})).all()
     by_id = {str(row.id): row for row in rows}
@@ -74,14 +75,27 @@ def authorize_entity_poses(db, world_id, candidates, *, now=None):
                                "lease_expires_at": (last_tick + dt.timedelta(seconds=15)).isoformat()})
             continue
         expiry = _utc(row.execution_lease_expires_at) if row else None
-        if (row is None or row.execution_mode != "browser" or row.desired_run_state != "running"
+        lease_kind = getattr(row, "execution_lease_kind", None) if row is not None else None
+        valid_browser_lease = (
+            row is not None
+            and row.execution_mode == "browser"
+            and (
+                (row.desired_run_state == "running" and lease_kind in ("code", None))
+                or (row.desired_run_state == "stopped" and lease_kind == "physics")
+            )
+        )
+        if (not valid_browser_lease
                 or row.execution_user_id != candidate["user_id"]
                 or str(row.execution_instance_id or "") != candidate["instance_id"]
                 or row.execution_epoch != candidate["execution_epoch"] or expiry is None or expiry <= now):
             continue
-        result.append({**candidate, "revision": row.revision,
-                       "definition_digest": bytes(row.content_digest).hex(),
-                       "lease_expires_at": expiry.isoformat()})
+        result.append({
+            **candidate,
+            "revision": row.revision,
+            **({"lease_kind": "physics"} if row.desired_run_state == "stopped" else {}),
+            "definition_digest": bytes(row.content_digest).hex(),
+            "lease_expires_at": expiry.isoformat(),
+        })
     return result
 
 

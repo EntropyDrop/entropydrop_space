@@ -101,9 +101,10 @@ test('whole-entity deletion remains explicit when the menu captured a child', as
 
 test('local running component deletion stops execution before removing its subtree', async t => {
   const { controller, target } = componentHarness(t);
-  target.setPhysicsSimulationEnabled(true);
+  target.enableAllNodeScripts();
   assert.equal(await controller.performEntityMenuAction(target, 'delete-component', 'arm'), true);
-  assert.equal(target.isPhysicsSimulationEnabled(), false);
+  assert.equal(target.scriptStatus, 'stopped');
+  assert.equal(target.isPhysicsSimulationEnabled(), true);
   assert.equal(target.getEntityNode('arm'), null);
 });
 
@@ -204,7 +205,7 @@ for (const tool of new Set(Object.values(SpecialTool))) {
       assert.equal(controller.handleRightClick({ clientX: 31, clientY: 47, shiftKey: true }), true);
       assert.deepEqual(calls, [['menu', target, { x: 31, y: 47 }]]);
       assert.equal(controller.activeTool, tool);
-      assert.equal(controller.isEntityRunning(target), true, 'opening the menu preserves playback');
+      assert.equal(controller.isEntityActivelySimulating(target), true, 'opening the menu preserves playback');
 
       calls.length = 0;
       controller.hoveredContraptionHit = null;

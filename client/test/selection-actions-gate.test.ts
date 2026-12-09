@@ -36,7 +36,7 @@ function fixture() {
 const operations = [
   'deleteSelectionBlocks', 'copySelectionSmart', 'cutSelectionSmart', 'copySelectionToInventory', 'copySelectionAsBlockSet',
   'copySelectedSubtreeToInventory', 'fillSelectionBlocks', 'paintSelectionBlocks',
-  'createChildFromSelectedBlocks', 'assembleSelection', 'rotateSelection'
+  'createChildFromSelectedBlocks', 'assembleSelection', 'assembleSelectionKinematic', 'rotateSelection'
 ];
 
 for (const selection of ['world-A', 'world-Shift', 'entity-A', 'entity-Shift']) {
@@ -200,6 +200,7 @@ test('player attempts never request server Stop, regardless of ownership or loca
     for (const locallyRunning of [false, true]) {
       const { controller, entity, toasts } = fixture();
       if (locallyRunning) entity.enableAllNodeScripts();
+      else entity.setPhysicsSimulationEnabled(false);
       Object.assign(entity, { serverManaged: true, serverCanControl: owner, serverCanEdit: true, serverDesiredRunState: 'running' });
       controller.serverEntityRunStateHandler = async () => assert.fail('an ignored click must not request server Stop');
       controller.hoveredContraptionHit = { contraption: entity, entityId: 'root' };
@@ -242,10 +243,12 @@ for (const tool of [SpecialTool.SELECTOR, SpecialTool.HAMMER, SpecialTool.WRENCH
       test(`${tool} ${method} leaves a ${serverManaged ? 'server' : 'local'} entity running`, () => {
         const { controller, entity } = fixture();
         entity.setComponentDecorations('root', [{ id: 'cube', color: 0xff0000 }]);
-        if (serverManaged) Object.assign(entity, {
-          serverManaged: true, serverCanControl: true, serverCanEdit: true, serverDesiredRunState: 'running'
-        });
-        else entity.enableAllNodeScripts();
+        if (serverManaged) {
+          Object.assign(entity, {
+            serverManaged: true, serverCanControl: true, serverCanEdit: true, serverDesiredRunState: 'running'
+          });
+          entity.setPhysicsSimulationEnabled(false);
+        } else entity.enableAllNodeScripts();
         entity.getComponentState('root').preserved = 42;
         controller._activeTool = tool;
         controller.currentRaycast = { hit: false };
@@ -302,4 +305,53 @@ test('a click ignores stale internal selection on a newly running entity', () =>
   assert.equal(entity.blocks.length, 2);
   assert.equal(controller.selectedBlockSelection, null);
   assert.equal(controller.selectorRange, null);
+});
+
+test('G assembles world selections as dynamic with gravity while H assembles them as kinematic', () => {
+  const { controller, manager, world, toasts } = fixture();
+  world.setBlock(10, 50, 10, BlockTypes.COLOR_BLOCK, false, 0xffaa00);
+  manager.setCornerA({ x: 10, y: 50, z: 10 });
+  manager.setCornerB({ x: 10, y: 50, z: 10 });
+
+  controller.handleKeyDown({ code: 'KeyG', shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  const dynamicEntity = manager.contraptions.at(-1)!;
+  assert.equal(dynamicEntity.bodyType, 'dynamic');
+  assert.equal(dynamicEntity.useGravity, true);
+  assert.equal(dynamicEntity.isPhysicsSimulationEnabled(), true);
+  assert.equal(dynamicEntity.scriptStatus, 'stopped');
+  assert.ok(toasts.some(m => m.includes('dynamic contraption')));
+
+  world.setBlock(14, 50, 10, BlockTypes.COLOR_BLOCK, false, 0x00aaff);
+  manager.setCornerA({ x: 14, y: 50, z: 10 });
+  manager.setCornerB({ x: 14, y: 50, z: 10 });
+
+  controller.handleKeyDown({ code: 'KeyH', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  const kinematicEntity = manager.contraptions.at(-1)!;
+  assert.notEqual(kinematicEntity, dynamicEntity);
+  assert.equal(kinematicEntity.bodyType, 'kinematic');
+  assert.equal(kinematicEntity.useGravity, false);
+  assert.equal(kinematicEntity.isPhysicsSimulationEnabled(), true);
+  assert.equal(kinematicEntity.scriptStatus, 'stopped');
+  assert.ok(toasts.some(m => m.includes('kinematic contraption')));
+});
+
+test('G and H both keep entity child sub-contraptions kinematic, and H yields to vehicle scripts while driving', () => {
+  const { controller, entity, toasts } = fixture();
+  controller.selectedBlockSelection = {
+    contraption: entity,
+    nodeId: 'root',
+    blocks: [entity.blocks[0]],
+    confirmedRange: { pointA: { x: 0, y: 0, z: 0 }, pointB: { x: 0, y: 0, z: 0 } }
+  };
+
+  controller.isDriving = true;
+  controller.handleKeyDown({ code: 'KeyH', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  assert.equal(entity.childDefinitions.size, 0, 'driving a vehicle yields KeyH to entity scripts');
+  assert.equal(toasts.length, 0);
+  controller.isDriving = false;
+
+  controller.handleKeyDown({ code: 'KeyH', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  assert.equal(entity.childDefinitions.size, 1);
+  const child = [...entity.childDefinitions.values()][0];
+  assert.equal(child.bodyType, 'kinematic');
 });

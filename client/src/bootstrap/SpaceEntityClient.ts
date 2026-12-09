@@ -18,6 +18,7 @@ export const MAX_WORLD_ENTITY_DEFINITION_BYTES = 8 * 1024 * 1024;
 export const MAX_WORLD_ENTITY_SNAPSHOT_BYTES = 4 * 1024 * 1024;
 
 export type SpaceEntityRunState = 'running' | 'stopped';
+export type SpaceEntityLeaseKind = 'none' | 'physics' | 'code';
 
 export interface SpaceEntityHostingStatus {
   entity_id: string;
@@ -58,6 +59,7 @@ export interface SpaceWorldEntityRecord {
   executor_name?: string | null;
   execution_user_id?: string | null;
   execution_lease_expires_at?: string | null;
+  execution_lease_kind?: SpaceEntityLeaseKind;
   execution_epoch?: number;
   name: string;
   schema_version: typeof INVENTORY_PROTOBUF_SCHEMA_VERSION;
@@ -75,6 +77,7 @@ export interface SpaceWorldEntityRecord {
   hosting_core_id?: number | null;
   can_manage_hosting?: boolean;
   revision: number;
+  authored_revision?: number;
   can_control: boolean;
   can_edit: boolean;
   created_at: string;
@@ -107,6 +110,7 @@ export interface SpaceEntityExecutionLease {
   granted: boolean;
   execution_epoch: number;
   lease_expires_at: string | null;
+  lease_kind?: SpaceEntityLeaseKind;
   executor_name?: string | null;
 }
 
@@ -187,6 +191,7 @@ function parseEntity(value: any): SpaceWorldEntityRecord {
     || ![value?.owner_name, value?.executor_name].every(name => name === undefined || name === null || (typeof name === 'string' && name.length <= 100))
     || !(value?.execution_lease_expires_at === undefined || value?.execution_lease_expires_at === null
       || (typeof value.execution_lease_expires_at === 'string' && Number.isFinite(Date.parse(value.execution_lease_expires_at))))
+    || !(value?.execution_lease_kind === undefined || ['none', 'physics', 'code'].includes(value.execution_lease_kind))
     || typeof value?.name !== 'string'
     || !(value?.hosting_core_id === undefined || value?.hosting_core_id === null || (isInteger(value.hosting_core_id) && value.hosting_core_id >= 0 && value.hosting_core_id < 128))
     || !(value?.can_manage_hosting === undefined || typeof value.can_manage_hosting === 'boolean')
@@ -209,6 +214,7 @@ function parseEntity(value: any): SpaceWorldEntityRecord {
     || !['running', 'stopped'].includes(value?.desired_run_state)
     || !isInteger(value?.revision)
     || value.revision < 1
+    || !(value?.authored_revision === undefined || (isInteger(value.authored_revision) && value.authored_revision >= 1))
     || typeof value?.can_control !== 'boolean'
     || typeof value?.can_edit !== 'boolean'
     || typeof value?.created_at !== 'string'
@@ -536,6 +542,7 @@ export class SpaceEntityClient {
       definition?: Uint8Array;
       execution_instance_id?: string;
       execution_epoch?: number;
+      release_execution_lease?: boolean;
     },
   ) {
     const envelope = CheckpointEntityRequest.encode({
@@ -547,6 +554,7 @@ export class SpaceEntityClient {
       position: positionMessage(payload.position),
       desiredRunState: runStateEnum(payload.desired_run_state),
       snapshotJson: encodeSnapshotJson(payload.snapshot),
+      ...(payload.release_execution_lease ? { releaseExecutionLease: true } : {}),
     }).finish();
     const body = await this.request(`/${encodeURIComponent(entityId)}/checkpoint`, {
       method: 'PUT',
@@ -598,7 +606,8 @@ export class SpaceEntityClient {
   }
 
   async setRunState(entityId: string, desiredRunState: SpaceEntityRunState, expectedRevision: number,
-    instanceId?: string, epoch?: number, stopPose?: { position: number[]; quaternion: number[] }) {
+    instanceId?: string, epoch?: number, stopPose?: { position: number[]; quaternion: number[] },
+    options?: { retainPhysicsLease?: boolean; resetPose?: boolean }) {
     const body = await this.request(`/${encodeURIComponent(entityId)}/run-state`, {
       method: 'PUT',
       body: JSON.stringify({
@@ -608,16 +617,29 @@ export class SpaceEntityClient {
         ...(instanceId ? { execution_instance_id: instanceId } : {}),
         ...(epoch ? { execution_epoch: epoch } : {}),
         ...(stopPose ? { stop_pose: stopPose } : {}),
+        ...(options?.retainPhysicsLease ? { retain_physics_lease: true } : {}),
+        ...(options?.resetPose ? { reset_pose: true } : {}),
       }),
     });
     return parseEntity(body);
   }
 
-  async claimExecutionLeases(instanceId: string, entityIds: string[]): Promise<SpaceEntityExecutionLease[]> {
-    if (entityIds.length === 0) return [];
+  async claimExecutionLeases(
+    instanceId: string,
+    entityIds: string[],
+    options?: { physicsEntityIds?: string[]; releaseEntityIds?: string[] },
+  ): Promise<SpaceEntityExecutionLease[]> {
+    const physicsIds = options?.physicsEntityIds || [];
+    const releaseIds = options?.releaseEntityIds || [];
+    if (entityIds.length === 0 && physicsIds.length === 0 && releaseIds.length === 0) return [];
     const body = await this.request('/execution-leases', {
       method: 'PUT',
-      body: JSON.stringify({ instance_id: instanceId, entity_ids: entityIds.slice(0, 256) }),
+      body: JSON.stringify({
+        instance_id: instanceId,
+        entity_ids: entityIds.slice(0, 256),
+        ...(physicsIds.length ? { physics_entity_ids: physicsIds.slice(0, 256) } : {}),
+        ...(releaseIds.length ? { release_entity_ids: releaseIds.slice(0, 256) } : {}),
+      }),
     });
     if (!Array.isArray(body?.items) || body?.instance_id !== instanceId) {
       throw new SpaceEntityApiError(0, 'ENTITY_API_INVALID_RESPONSE', 'Invalid execution lease response.', body);
@@ -628,6 +650,7 @@ export class SpaceEntityClient {
         || typeof item?.granted !== 'boolean'
         || !isInteger(item?.execution_epoch)
         || !(item?.lease_expires_at === null || typeof item?.lease_expires_at === 'string')
+        || !(item?.lease_kind === undefined || ['none', 'physics', 'code'].includes(item.lease_kind))
         || !(item?.executor_name === undefined || item?.executor_name === null || (typeof item.executor_name === 'string' && item.executor_name.length <= 100))
       ) {
         throw new SpaceEntityApiError(0, 'ENTITY_API_INVALID_RESPONSE', 'Invalid execution lease item.', item);

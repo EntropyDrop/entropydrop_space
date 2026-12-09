@@ -17,6 +17,7 @@ export interface EntityPoseFrame {
   revision: number;
   definition_digest: string;
   lease_expires_at: string;
+  lease_kind?: 'physics' | 'code';
   bodies: EntityBodyPose[];
 }
 
@@ -30,6 +31,7 @@ export function parseEntityPose(value: any): EntityPoseFrame | null {
     || !Number.isSafeInteger(value.revision) || value.revision < 1
     || !/^[a-f0-9]{64}$/.test(value.definition_digest || '')
     || typeof value.lease_expires_at !== 'string' || !Number.isFinite(Date.parse(value.lease_expires_at))
+    || (value.lease_kind !== undefined && value.lease_kind !== 'physics' && value.lease_kind !== 'code')
     || !Array.isArray(value.bodies) || !value.bodies.length || value.bodies.length > 128) return null;
   const ids = new Set<string>();
   for (const body of value.bodies) {

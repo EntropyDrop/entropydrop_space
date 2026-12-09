@@ -56,11 +56,15 @@ export interface CheckpointEntityRequest {
     | Uint8Array
     | undefined;
   /**
-   * Required for runtime checkpoints while the entity is running. Stopped
-   * construction edits do not require an execution lease.
+   * Required for runtime checkpoints while the entity holds an execution lease.
+   * Unleased construction edits do not require an execution lease.
    */
   executionInstanceId?: string | undefined;
-  executionEpoch?: number | undefined;
+  executionEpoch?:
+    | number
+    | undefined;
+  /** Atomically release a physics-only lease after saving a settled resting pose. */
+  releaseExecutionLease?: boolean | undefined;
 }
 
 export interface BuildBlocksetRequest {
@@ -284,6 +288,7 @@ function createBaseCheckpointEntityRequest(): CheckpointEntityRequest {
     snapshotJson: new Uint8Array(0),
     executionInstanceId: "",
     executionEpoch: 0,
+    releaseExecutionLease: false,
   };
 }
 
@@ -312,6 +317,9 @@ export const CheckpointEntityRequest: MessageFns<CheckpointEntityRequest> = {
     }
     if (message.executionEpoch !== undefined && message.executionEpoch !== 0) {
       writer.uint32(64).uint64(message.executionEpoch);
+    }
+    if (message.releaseExecutionLease !== undefined && message.releaseExecutionLease !== false) {
+      writer.uint32(72).bool(message.releaseExecutionLease);
     }
     return writer;
   },
@@ -393,6 +401,14 @@ export const CheckpointEntityRequest: MessageFns<CheckpointEntityRequest> = {
             message.executionEpoch = longToNumber(reader.uint64());
             continue;
           }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.releaseExecutionLease = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -420,6 +436,7 @@ export const CheckpointEntityRequest: MessageFns<CheckpointEntityRequest> = {
     message.snapshotJson = object.snapshotJson ?? new Uint8Array(0);
     message.executionInstanceId = object.executionInstanceId ?? "";
     message.executionEpoch = object.executionEpoch ?? 0;
+    message.releaseExecutionLease = object.releaseExecutionLease ?? false;
     return message;
   },
 };

@@ -24,6 +24,12 @@ export const SPACE_ENTITY_POLL_INTERVAL_MS = 2_000;
 export const SPACE_ENTITY_CHECKPOINT_INTERVAL_MS = 6_000;
 const ENTITY_MESSAGE_PROTOCOL = 'space-entity-messages-v1';
 const ENTITY_MESSAGE_MAX_FRAME_BYTES = 8 * 1024;
+const PHYSICS_LEASE_MAX_ACTIVE_MS = 45_000;
+const PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ = 0.08 * 0.08;
+const PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ = 0.15 * 0.15;
+const PHYSICS_LEASE_REST_SETTLE_MS = 500;
+const PHYSICS_OUT_OF_BOUNDS_MIN_Y = -64;
+const PHYSICS_OUT_OF_BOUNDS_MAX_Y = 512;
 
 type EntityMessageConnection = {
   epoch: number;
@@ -71,6 +77,11 @@ export class SpaceEntitySync {
   private readonly instanceId: string;
   private readonly loading = new Set<string>();
   private readonly leasedUntil = new Map<string, number>();
+  private readonly leaseKinds = new Map<string, 'physics' | 'code'>();
+  private readonly physicsActiveSince = new Map<string, number>();
+  private readonly physicsRestingSince = new Map<string, number>();
+  private readonly physicsClaimInFlight = new Set<string>();
+  private readonly physicsSettleInFlight = new Set<string>();
   private readonly executionEpochs = new Map<string, number>();
   private readonly executorNames = new Map<string, string | null>();
   private readonly latestRevisions = new Map<string, number>();
@@ -80,7 +91,11 @@ export class SpaceEntitySync {
   private readonly entityAliases = new Map<string, string>();
   private readonly localIdByServerId = new Map<string, string>();
   private readonly saveChains = new Map<string, Promise<void>>();
-  private readonly pendingSaves = new Map<string, { record: EntityStreamState; definitionChanged: boolean }>();
+  private readonly pendingSaves = new Map<string, {
+    record: EntityStreamState;
+    definitionChanged: boolean;
+    releaseExecutionLease?: boolean;
+  }>();
   private saveRetryAt = 0;
   private saveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly savingKeys = new Set<string>();
@@ -169,6 +184,11 @@ export class SpaceEntitySync {
     if (this.leaseTimer) clearTimeout(this.leaseTimer);
     this.leaseTimer = null;
     this.leasedUntil.clear();
+    this.leaseKinds.clear();
+    this.physicsActiveSince.clear();
+    this.physicsRestingSince.clear();
+    this.physicsClaimInFlight.clear();
+    this.physicsSettleInFlight.clear();
     this.executionEpochs.clear();
     this.poseBuffers.clear();
     this.enforceExecutionLeases();
@@ -178,15 +198,176 @@ export class SpaceEntitySync {
     this.contraptions?.setRemoteEntityPersistence?.(null);
   }
 
+  private clearLocalLease(id: string) {
+    this.leasedUntil.delete(id);
+    this.executionEpochs.delete(id);
+    this.leaseKinds.delete(id);
+    this.physicsActiveSince.delete(id);
+    this.physicsRestingSince.delete(id);
+  }
+
+  private setEntityPhysicsEnabled(entity: any, enabled: boolean) {
+    const current = entity?.isPhysicsSimulationEnabled?.() ?? entity?.physicsSimulationEnabled !== false;
+    if (current === enabled) return;
+    entity?.setPhysicsSimulationEnabled?.(enabled);
+    if (entity && typeof entity.setPhysicsSimulationEnabled !== 'function') {
+      entity.physicsSimulationEnabled = enabled;
+    }
+  }
+
+  private hasDynamicBodies(entity: any): boolean {
+    if (entity?.bodyType === 'dynamic') return true;
+    for (const body of entity?.rigidBodies?.values?.() || []) {
+      if (body?.bodyType === 'dynamic') return true;
+    }
+    if (Array.isArray(entity?.bodies)) {
+      return entity.bodies.some((body: any) => body?.bodyType === 'dynamic');
+    }
+    return false;
+  }
+
+  private hasAwakeDynamicMotion(entity: any): boolean {
+    if (!this.hasDynamicBodies(entity)) return false;
+    if (this.contraptions?.physics?.isSleeping?.(entity) === true) return false;
+    for (const body of entity?.rigidBodies?.values?.() || []) {
+      if (body?.bodyType !== 'dynamic') continue;
+      const linSq = typeof body.velocity?.lengthSq === 'function' ? body.velocity.lengthSq() : 0;
+      const angSq = typeof body.angularVelocity?.lengthSq === 'function' ? body.angularVelocity.lengthSq() : 0;
+      if (linSq > PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ || angSq > PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ) {
+        return true;
+      }
+    }
+    const rootLinSq = entity?.bodyType === 'dynamic' && typeof entity?.velocity?.lengthSq === 'function'
+      ? entity.velocity.lengthSq() : 0;
+    const rootAngSq = entity?.bodyType === 'dynamic' && typeof entity?.angularVelocity?.lengthSq === 'function'
+      ? entity.angularVelocity.lengthSq() : 0;
+    return rootLinSq > PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ || rootAngSq > PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ;
+  }
+
+  private zeroEntityMotion(entity: any) {
+    entity?.velocity?.set?.(0, 0, 0);
+    entity?.angularVelocity?.set?.(0, 0, 0);
+    for (const body of entity?.rigidBodies?.values?.() || []) {
+      body.velocity?.set?.(0, 0, 0);
+      body.angularVelocity?.set?.(0, 0, 0);
+    }
+  }
+
+  private reconcileLocalPhysicsLeases() {
+    if (this.stopped) return;
+    const now = Date.now();
+    const wakeIds: string[] = [];
+    for (const entity of this.contraptions.contraptions || []) {
+      if (!entity?.serverManaged || entity.serverExecutionMode === 'hosted'
+        || entity.serverDesiredRunState !== 'stopped' || this.isWrenchManipulating(entity)) continue;
+      const id = String(entity.publicId || '');
+      if (!id || this.deletedEntityIds.has(id) || this.deletingKeys.has(this.queueKey(id))) continue;
+      const localActive = (this.leasedUntil.get(id) || 0) > now;
+      const localKind = localActive ? (this.leaseKinds.get(id) || 'code') : 'none';
+      if (localActive && localKind === 'physics') {
+        this.checkLocalPhysicsLeaseSettle(entity, id, now);
+        continue;
+      }
+      if (localActive) continue;
+      const remoteActive = (entity.serverExecutionLeaseKind === 'physics' || entity.serverExecutionLeaseKind === 'code')
+        && Date.parse(entity.serverExecutionLeaseExpiresAt || '') > now;
+      if (remoteActive || this.physicsClaimInFlight.has(id) || this.physicsSettleInFlight.has(id)) continue;
+      if (this.hasAwakeDynamicMotion(entity)) {
+        wakeIds.push(id);
+      }
+    }
+    if (wakeIds.length > 0) {
+      void this.claimPhysicsLeasesForWake(wakeIds);
+    }
+  }
+
+  private checkLocalPhysicsLeaseSettle(entity: any, id: string, now: number) {
+    if (this.physicsSettleInFlight.has(id)) return;
+    const y = Number(entity.position?.y ?? 0);
+    const outOfBounds = y < PHYSICS_OUT_OF_BOUNDS_MIN_Y || y > PHYSICS_OUT_OF_BOUNDS_MAX_Y;
+    const timedOut = now - (this.physicsActiveSince.get(id) || now) >= PHYSICS_LEASE_MAX_ACTIVE_MS;
+    let sleeping = false;
+    if (typeof this.contraptions?.physics?.isSleeping === 'function') {
+      sleeping = this.contraptions.physics.isSleeping(entity) === true;
+    } else if (entity.isPhysicsSleeping === true) {
+      sleeping = true;
+    } else if (!this.hasAwakeDynamicMotion(entity)) {
+      const restStart = this.physicsRestingSince.get(id) ?? now;
+      this.physicsRestingSince.set(id, restStart);
+      sleeping = now - restStart >= PHYSICS_LEASE_REST_SETTLE_MS;
+    } else {
+      this.physicsRestingSince.delete(id);
+    }
+    if (!sleeping && !timedOut && !outOfBounds) return;
+    this.zeroEntityMotion(entity);
+    void this.settleLocalPhysicsLease(entity, id);
+  }
+
+  private async claimPhysicsLeasesForWake(entityIds: string[]) {
+    const ids = entityIds.filter(id => !this.physicsClaimInFlight.has(id) && !this.deletedEntityIds.has(id));
+    if (!ids.length || this.stopped) return;
+    for (const id of ids) this.physicsClaimInFlight.add(id);
+    const requestedAt = Date.now();
+    try {
+      const leases = await this.client.claimExecutionLeases(this.instanceId, [], { physicsEntityIds: ids });
+      if (this.stopped) return;
+      this.acceptLeases(leases, requestedAt, 'physics');
+      for (const lease of leases) {
+        const active = this.contraptions.findActiveContraptionByPublicId?.(lease.entity_id)
+          || this.contraptions.contraptions?.find((item: any) => String(item.publicId) === lease.entity_id);
+        if (!active || active.serverDesiredRunState !== 'stopped') continue;
+        if (lease.granted && (this.leasedUntil.get(lease.entity_id) || 0) > Date.now()) {
+          active.serverExecutesLocally = true;
+          active.serverExecutionEpoch = lease.execution_epoch;
+          active.serverExecutionLeaseKind = 'physics';
+          active.serverExecutorName = lease.executor_name || active.serverExecutorName || null;
+          active.serverExecutionLeaseExpiresAt = new Date(this.leasedUntil.get(lease.entity_id)!).toISOString();
+          this.setEntityPhysicsEnabled(active, true);
+        }
+      }
+    } catch (error) {
+      console.warn('Space entity physics lease claim failed.', error);
+    } finally {
+      for (const id of ids) this.physicsClaimInFlight.delete(id);
+    }
+  }
+
+  private async settleLocalPhysicsLease(entity: any, id: string) {
+    if (this.physicsSettleInFlight.has(id) || this.stopped) return;
+    this.physicsSettleInFlight.add(id);
+    try {
+      const record = this.contraptions.captureContraptionStreamingState?.(entity);
+      if (record && !this.deletedEntityIds.has(id)) {
+        await this.queueSave(record, { definitionChanged: false, releaseExecutionLease: true });
+      } else if ((this.leasedUntil.get(id) || 0) > Date.now()) {
+        await this.client.claimExecutionLeases(this.instanceId, [], { releaseEntityIds: [id] });
+      }
+      if ((this.leaseKinds.get(id) || 'physics') === 'physics' && entity.serverDesiredRunState === 'stopped') {
+        this.clearLocalLease(id);
+        entity.serverExecutesLocally = false;
+        entity.serverExecutionLeaseKind = 'none';
+        entity.serverExecutionLeaseExpiresAt = null;
+        this.enforceExecutionLeases();
+      }
+    } catch (error) {
+      console.warn(`Space entity ${id} physics lease could not be released cleanly.`, error);
+    } finally {
+      this.physicsSettleInFlight.delete(id);
+    }
+  }
+
   /** Called after the authoritative fixed tick, never from render interpolation. */
   publishPoses() {
-    if (this.stopped || !this.realtime) return;
+    if (this.stopped) return;
     this.enforceExecutionLeases();
+    this.reconcileLocalPhysicsLeases();
+    if (!this.realtime) return;
     const sequence = ++this.poseSequence;
+    const now = Date.now();
     for (const entity of this.contraptions.contraptions || []) {
       const id = String(entity.publicId);
       const epoch = this.executionEpochs.get(id);
-      if (!entity.serverManaged || !epoch || (this.leasedUntil.get(id) || 0) <= Date.now()) continue;
+      if (!entity.serverManaged || !epoch || (this.leasedUntil.get(id) || 0) <= now) continue;
       const bodies = [...(entity.rigidBodies?.values?.() || [])].map((body: any) => ({
         id: String(body.id), position: body.position.toArray(), quaternion: body.quaternion.toArray(),
         velocity: body.velocity.toArray(), angularVelocity: body.angularVelocity.toArray(),
@@ -212,8 +393,7 @@ export class SpaceEntitySync {
     const localEpoch = this.executionEpochs.get(frame.entity_id);
     if (localEpoch && frame.execution_epoch === localEpoch) return; // Never correct the executor with its own echo.
     if (localEpoch && frame.execution_epoch > localEpoch) {
-      this.leasedUntil.delete(frame.entity_id);
-      this.executionEpochs.delete(frame.entity_id);
+      this.clearLocalLease(frame.entity_id);
       this.enforceExecutionLeases();
     }
     let entry = this.poseBuffers.get(frame.entity_id);
@@ -229,14 +409,24 @@ export class SpaceEntitySync {
     while (this.poseBuffers.size > 256) this.poseBuffers.delete(this.poseBuffers.keys().next().value!);
     if (active) {
       active.serverExecutionEpoch = frame.execution_epoch;
-      active.serverCanControl = active.serverCanEdit = false;
-      // Packets sent before Stop may arrive during or after a local drag.
-      // Only a newer server intent may resume a released, stopped entity.
-      if (!this.isWrenchManipulating(active)
-        && !(active.serverDesiredRunState === 'stopped' && frame.revision <= (active.serverRevision || 0))) {
-        active.serverDesiredRunState = 'running';
-      }
       active.serverExecutionLeaseExpiresAt = frame.lease_expires_at;
+      if (frame.lease_kind === 'physics') {
+        active.serverExecutionLeaseKind = 'physics';
+        if (!this.isWrenchManipulating(active)) {
+          active.serverExecutesLocally = false;
+          active.scriptStatus = 'stopped';
+          this.setEntityPhysicsEnabled(active, false);
+        }
+      } else {
+        active.serverExecutionLeaseKind = 'code';
+        active.serverCanControl = active.serverCanEdit = false;
+        // Packets sent before Stop may arrive during or after a local drag.
+        // Only a newer server intent may resume a released, stopped entity.
+        if (!this.isWrenchManipulating(active)
+          && !(active.serverDesiredRunState === 'stopped' && frame.revision <= (active.serverRevision || 0))) {
+          active.serverDesiredRunState = 'running';
+        }
+      }
     } else if (this.metadataLoading.size < 8 && !this.metadataLoading.has(frame.entity_id)
       && Date.now() >= (this.metadataRetryAt.get(frame.entity_id) || 0)) {
       // A fast moving entity can enter realtime AOI before its next durable
@@ -300,7 +490,8 @@ export class SpaceEntitySync {
       if (!entry || entry.frame.execution_epoch < (entity.serverExecutionEpoch || 0)
         || entry.frame.revision < (entity.serverRevision || 0)
         || entry.frame.definition_digest !== entity.serverDefinitionDigest
-        || entity.serverDesiredRunState !== 'running') continue;
+        || (entity.serverDesiredRunState !== 'running'
+          && !(entry.frame.lease_kind === 'physics' && entity.serverExecutionLeaseKind === 'physics'))) continue;
       const bodies = entry.buffer.sample(now, entity.position);
       if (bodies) {
         entity.applyReplicaBodyPoses?.(bodies, dt, { resetHistory: entity.serverReplicaEpoch !== entry.frame.execution_epoch });
@@ -380,27 +571,44 @@ export class SpaceEntitySync {
   /** Also called before each simulation frame, including after tab suspension. */
   enforceExecutionLeases() {
     const now = Date.now();
-    const freeze = (entity: any) => {
-      if (!entity?.serverManaged || entity.serverExecutionMode === 'hosted'
-        || entity.serverDesiredRunState !== 'running'
-        || (entity.serverExecutesLocally === true
-          && (this.leasedUntil.get(String(entity.publicId)) || 0) > now)) return;
-      const physicsEnabled = entity.isPhysicsSimulationEnabled?.() ?? entity.physicsSimulationEnabled !== false;
-      entity.serverExecutesLocally = false;
-      if (entity.scriptStatus === 'stopped' && !physicsEnabled) return;
-      entity.scriptStatus = 'stopped';
-      entity.setPhysicsSimulationEnabled?.(false);
-      if (typeof entity.setPhysicsSimulationEnabled !== 'function') entity.physicsSimulationEnabled = false;
-    };
-    for (const entity of this.contraptions.contraptions || []) freeze(entity);
-    for (const records of this.contraptions.dormantContraptions?.values?.() || []) {
-      for (const record of records.values()) freeze(record);
-    }
     for (const [id, expires] of this.leasedUntil) {
-      if (expires <= now) {
-        this.leasedUntil.delete(id);
-        this.executionEpochs.delete(id);
+      if (expires <= now) this.clearLocalLease(id);
+    }
+    const reconcile = (entity: any) => {
+      if (!entity?.serverManaged || this.isWrenchManipulating(entity)) return;
+      if (entity.serverExecutionMode === 'hosted') {
+        entity.serverExecutesLocally = false;
+        entity.scriptStatus = 'stopped';
+        this.setEntityPhysicsEnabled(entity, false);
+        return;
       }
+      const id = String(entity.publicId || '');
+      const localActive = (this.leasedUntil.get(id) || 0) > now;
+      const localKind = localActive ? (this.leaseKinds.get(id) || 'code') : 'none';
+      if (entity.serverDesiredRunState === 'running') {
+        if (localActive && localKind === 'code' && entity.serverExecutesLocally === true) return;
+        entity.serverExecutesLocally = false;
+        entity.scriptStatus = 'stopped';
+        this.setEntityPhysicsEnabled(entity, false);
+        return;
+      }
+      if (localActive && localKind === 'physics' && entity.serverExecutesLocally === true) {
+        if (entity.scriptStatus === 'running') entity.scriptStatus = 'stopped';
+        this.setEntityPhysicsEnabled(entity, true);
+        return;
+      }
+      entity.serverExecutesLocally = false;
+      if (entity.scriptStatus === 'running') entity.scriptStatus = 'stopped';
+      const remotePhysicsActive = entity.serverExecutionLeaseKind === 'physics'
+        && Date.parse(entity.serverExecutionLeaseExpiresAt || '') > now;
+      if (!remotePhysicsActive && entity.serverExecutionLeaseKind === 'physics') {
+        entity.serverExecutionLeaseKind = 'none';
+      }
+      this.setEntityPhysicsEnabled(entity, !remotePhysicsActive && this.hasDynamicBodies(entity));
+    };
+    for (const entity of this.contraptions.contraptions || []) reconcile(entity);
+    for (const records of this.contraptions.dormantContraptions?.values?.() || []) {
+      for (const record of records.values()) reconcile(record);
     }
     this.syncEntityMessageConnections();
   }
@@ -582,7 +790,11 @@ export class SpaceEntitySync {
     entry.socket = null;
   }
 
-  private acceptLeases(leases: Awaited<ReturnType<SpaceEntityClient['claimExecutionLeases']>>, requestedAt: number) {
+  private acceptLeases(
+    leases: Awaited<ReturnType<SpaceEntityClient['claimExecutionLeases']>>,
+    requestedAt: number,
+    defaultKind: 'physics' | 'code' = 'code',
+  ) {
     if (this.stopped) return;
     for (const lease of leases) {
       if (requestedAt < (this.leaseRequestsAt.get(lease.entity_id) || 0)) continue;
@@ -592,13 +804,25 @@ export class SpaceEntitySync {
       // response must not extend an eight-second lease on this browser.
       const expires = Math.min(Date.parse(lease.lease_expires_at || ''), requestedAt + 8_000);
       if (lease.granted && expires > Date.now()) {
+        const kind: 'physics' | 'code' = lease.lease_kind === 'physics'
+          || (lease.lease_kind === undefined && defaultKind === 'physics')
+          ? 'physics'
+          : 'code';
         this.leasedUntil.set(lease.entity_id, expires);
+        this.leaseKinds.set(lease.entity_id, kind);
+        if (kind === 'physics') {
+          if (!this.physicsActiveSince.has(lease.entity_id)) {
+            this.physicsActiveSince.set(lease.entity_id, Date.now());
+          }
+        } else {
+          this.physicsActiveSince.delete(lease.entity_id);
+          this.physicsRestingSince.delete(lease.entity_id);
+        }
         this.executionEpochs.set(lease.entity_id, lease.execution_epoch);
         this.executorNames.set(lease.entity_id, lease.executor_name || null);
         this.latestEpochs.set(lease.entity_id, lease.execution_epoch);
       } else {
-        this.leasedUntil.delete(lease.entity_id);
-        this.executionEpochs.delete(lease.entity_id);
+        this.clearLocalLease(lease.entity_id);
       }
     }
     this.enforceExecutionLeases();
@@ -625,13 +849,35 @@ export class SpaceEntitySync {
     return Math.max(this.latestRevisions.get(entity.id) || 0, Number(active?.serverRevision) || 0) > entity.revision;
   }
 
+  private effectiveServerLeaseKind(entity: SpaceWorldEntityRecord, remoteLeaseActive: boolean): 'none' | 'physics' | 'code' {
+    if (entity.execution_lease_kind === 'code' || entity.execution_lease_kind === 'physics' || entity.execution_lease_kind === 'none') {
+      if (entity.execution_lease_kind !== 'none' && !remoteLeaseActive && entity.execution_mode !== 'hosted') {
+        return 'none';
+      }
+      return entity.execution_lease_kind;
+    }
+    if (remoteLeaseActive) {
+      return entity.desired_run_state === 'running' ? 'code' : 'none';
+    }
+    return 'none';
+  }
+
   private metadata(entity: SpaceWorldEntityRecord) {
+    const now = Date.now();
+    const localLeaseActive = (this.leasedUntil.get(entity.id) || 0) > now;
+    const localKind = localLeaseActive ? (this.leaseKinds.get(entity.id) || 'code') : 'none';
+    const expectedKind = entity.desired_run_state === 'running' ? 'code' : 'physics';
     const executesLocally = entity.execution_mode !== 'hosted'
+      && localLeaseActive
+      && localKind === expectedKind
       && (entity.execution_user_id == null || entity.execution_user_id === this.currentUserId)
-      && (entity.execution_epoch === undefined || this.executionEpochs.get(entity.id) === entity.execution_epoch)
-      && (this.leasedUntil.get(entity.id) || 0) > Date.now();
+      && (entity.execution_epoch === undefined || this.executionEpochs.get(entity.id) === entity.execution_epoch);
+    const remoteLeaseActive = Date.parse(entity.execution_lease_expires_at || '') > now;
+    const serverLeaseKind = executesLocally
+      ? localKind
+      : this.effectiveServerLeaseKind(entity, remoteLeaseActive);
     const occupiedElsewhere = entity.execution_mode === 'hosted'
-      || (!executesLocally && Date.parse(entity.execution_lease_expires_at || '') > Date.now());
+      || (!executesLocally && remoteLeaseActive && serverLeaseKind === 'code');
     return {
       serverManaged: true,
       serverExecutionMode: entity.execution_mode || 'browser',
@@ -643,11 +889,13 @@ export class SpaceEntitySync {
       serverExecutorName: (executesLocally ? this.executorNames.get(entity.id) : null) || entity.executor_name || null,
       serverExecutionLeaseExpiresAt: executesLocally
         ? new Date(this.leasedUntil.get(entity.id)!).toISOString() : entity.execution_lease_expires_at || null,
+      serverExecutionLeaseKind: serverLeaseKind,
       serverCanControl: entity.can_control && !occupiedElsewhere,
       serverCanEdit: entity.can_edit && !occupiedElsewhere,
       serverExecutesLocally: executesLocally,
       serverExecutionEpoch: entity.execution_epoch || 0,
       serverRevision: entity.revision,
+      serverAuthoredRevision: entity.authored_revision ?? entity.revision,
       serverDesiredRunState: entity.desired_run_state,
       serverDefinitionDigest: entity.definition_digest,
       serverSnapshotDigest: entity.snapshot_digest,
@@ -656,15 +904,19 @@ export class SpaceEntitySync {
 
   private dormantMetadata(entity: SpaceWorldEntityRecord) {
     const metadata = this.metadata(entity);
-    const running = metadata.serverExecutesLocally && entity.desired_run_state === 'running';
+    const runningCode = metadata.serverExecutesLocally && entity.desired_run_state === 'running';
+    const localPhysics = metadata.serverExecutionMode !== 'hosted'
+      && (runningCode
+        || (entity.desired_run_state === 'stopped' && metadata.serverExecutesLocally)
+        || (entity.desired_run_state === 'stopped' && metadata.serverExecutionLeaseKind === 'none'));
     return {
       ...metadata,
       ...(!entity.snapshot_digest ? {
         constructorOrigin: [entity.position.x_cm / 100, entity.position.y_cm / 100, entity.position.z_cm / 100],
         quaternion: new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), entity.yaw_quarter_turns * Math.PI / 2).toArray(),
       } : {}),
-      physicsSimulationEnabled: running,
-      scriptStatus: running ? 'running' : 'stopped',
+      physicsSimulationEnabled: localPhysics,
+      scriptStatus: runningCode ? 'running' : 'stopped',
     };
   }
 
@@ -675,26 +927,44 @@ export class SpaceEntitySync {
       && entity.execution_mode !== 'hosted'
       && (this.contraptions.findActiveContraptionByPublicId?.(entity.id) || this.isEntityInCurrentAoi(entity))
     ));
-    const runningIds = new Set(running.map(entity => entity.id));
+    const activePhysics = entities.filter(entity => (
+      !this.isStale(entity) && entity.desired_run_state === 'stopped'
+      && entity.execution_mode !== 'hosted'
+      && (this.leasedUntil.get(entity.id) || 0) > now
+      && this.leaseKinds.get(entity.id) === 'physics'
+      && !this.physicsSettleInFlight.has(entity.id)
+      && (entity.execution_epoch === undefined || entity.execution_epoch <= (this.executionEpochs.get(entity.id) || 0))
+    ));
+    const retainedIds = new Set([...running.map(entity => entity.id), ...activePhysics.map(entity => entity.id)]);
     for (const entity of entities) {
-      if (!this.isStale(entity) && !runningIds.has(entity.id)) this.leasedUntil.delete(entity.id);
+      if (!this.isStale(entity) && !retainedIds.has(entity.id)) this.clearLocalLease(entity.id);
     }
-    const due = running.filter(entity => (this.leasedUntil.get(entity.id) || 0) <= now + 4_000
-      && (this.leasedUntil.has(entity.id) || !(Date.parse(entity.execution_lease_expires_at || '') > now)));
-    if (due.length === 0) return;
-    const leases = await this.client.claimExecutionLeases(
-      this.instanceId,
-      due.map(entity => entity.id),
-    );
-    this.acceptLeases(leases, now);
+    const dueCode = running.filter(entity => (this.leasedUntil.get(entity.id) || 0) <= now + 4_000
+      && ((this.leasedUntil.has(entity.id) && this.leaseKinds.get(entity.id) === 'code')
+        || !(Date.parse(entity.execution_lease_expires_at || '') > now)
+        || entity.execution_lease_kind === 'physics'));
+    const duePhysics = activePhysics.filter(entity => (this.leasedUntil.get(entity.id) || 0) <= now + 4_000);
+    if (dueCode.length === 0 && duePhysics.length === 0) return;
+    const leases = duePhysics.length > 0
+      ? await this.client.claimExecutionLeases(
+        this.instanceId,
+        dueCode.map(entity => entity.id),
+        { physicsEntityIds: duePhysics.map(entity => entity.id) },
+      )
+      : await this.client.claimExecutionLeases(
+        this.instanceId,
+        dueCode.map(entity => entity.id),
+      );
+    this.acceptLeases(leases, now, dueCode.length === 0 && duePhysics.length > 0 ? 'physics' : 'code');
     // A grant can advance the epoch after the list was read. Merge that grant
     // into its record instead of discarding the whole initial AOI as stale.
-    for (const entity of running) {
+    for (const entity of [...running, ...activePhysics]) {
       if (entity.execution_epoch !== undefined && (this.leasedUntil.get(entity.id) || 0) > Date.now()) {
         entity.execution_epoch = this.executionEpochs.get(entity.id)!;
         entity.execution_user_id = this.currentUserId;
         entity.executor_name = this.executorNames.get(entity.id) || null;
         entity.execution_lease_expires_at = new Date(this.leasedUntil.get(entity.id)!).toISOString();
+        entity.execution_lease_kind = this.leaseKinds.get(entity.id) || 'code';
       }
     }
   }
@@ -711,32 +981,56 @@ export class SpaceEntitySync {
       // Freeze the latest server pose. Global Stop would reset component state and
       // construction transforms, destroying the authoritative runtime snapshot.
       contraption.scriptStatus = 'stopped';
-      if (contraption.isPhysicsSimulationEnabled?.() !== false) contraption.setPhysicsSimulationEnabled?.(false);
+      this.setEntityPhysicsEnabled(contraption, false);
       return;
     }
-    const shouldRun = this.metadata(entity).serverExecutesLocally
+    const meta = this.metadata(entity);
+    const shouldRunScripts = meta.serverExecutesLocally
       && entity.desired_run_state === 'running'
       && contraption.serverDesiredRunState !== 'stopped';
-    if (entity.desired_run_state === 'running' && !shouldRun) {
+    if (entity.desired_run_state === 'running' && !shouldRunScripts) {
       // Losing execution is NOT the entity's Stop operation. Keep its latest
       // root/child runtime pose and state, without resetting to construction.
       contraption.scriptStatus = 'stopped';
-      if (contraption.isPhysicsSimulationEnabled?.() !== false) contraption.setPhysicsSimulationEnabled?.(false);
+      this.setEntityPhysicsEnabled(contraption, false);
       return;
     }
-    const physicsEnabled = contraption.isPhysicsSimulationEnabled?.() !== false;
-    const scriptStatus = contraption.scriptStatus;
-    // A body can be simulating with no runnable scripts. Stop must freeze its
-    // physics as well before the Wrench can treat it as editable.
-    if (shouldRun
-      ? scriptStatus === 'running' || (scriptStatus !== 'stopped' && physicsEnabled)
-      : scriptStatus === 'stopped' && !physicsEnabled) return;
-    this.contraptions.performBasicAction({
-      domain: ActionDomain.ENTITY,
-      action: shouldRun ? 'start-scripts' : 'stop-scripts',
-      target: { contraption },
-      actor: { source: 'server-sync' },
-    });
+    if (shouldRunScripts) {
+      this.setEntityPhysicsEnabled(contraption, true);
+      const hasScripts = typeof contraption.hasRunnableScripts === 'function'
+        ? contraption.hasRunnableScripts()
+        : true;
+      if (hasScripts && contraption.scriptStatus === 'stopped') {
+        this.contraptions.performBasicAction({
+          domain: ActionDomain.ENTITY,
+          action: 'start-scripts',
+          target: { contraption },
+          actor: { source: 'server-sync' },
+        });
+      }
+      return;
+    }
+    const remotePhysicsActive = meta.serverExecutionLeaseKind === 'physics'
+      && !meta.serverExecutesLocally
+      && Date.parse(meta.serverExecutionLeaseExpiresAt || '') > Date.now();
+    const shouldSimulatePhysics = (meta.serverExecutesLocally && meta.serverExecutionLeaseKind === 'physics')
+      || (!remotePhysicsActive && this.hasDynamicBodies(contraption));
+    if (contraption.scriptStatus !== 'stopped') {
+      this.contraptions.performBasicAction({
+        domain: ActionDomain.ENTITY,
+        action: 'stop-scripts',
+        target: { contraption },
+        actor: { source: 'server-sync' },
+      });
+    } else if (!shouldSimulatePhysics && contraption.isPhysicsSimulationEnabled?.() !== false) {
+      this.contraptions.performBasicAction({
+        domain: ActionDomain.ENTITY,
+        action: 'stop-scripts',
+        target: { contraption },
+        actor: { source: 'server-sync' },
+      });
+    }
+    this.setEntityPhysicsEnabled(contraption, shouldSimulatePhysics);
   }
 
   private async applyRecord(entity: SpaceWorldEntityRecord) {
@@ -847,7 +1141,10 @@ export class SpaceEntitySync {
       // Durable checkpoints are recovery data, not a second pose timeline.
       // Applying an older six-second save over a live stream causes jumps.
       const stream = this.poseBuffers.get(entity.id);
-      if (entity.desired_run_state === 'running' && (active.serverExecutesLocally
+      const liveCodeOrPhysics = entity.desired_run_state === 'running'
+        || entity.execution_lease_kind === 'physics'
+        || active.serverExecutionLeaseKind === 'physics';
+      if (liveCodeOrPhysics && (active.serverExecutesLocally
         || (stream && stream.frame.execution_epoch === entity.execution_epoch
           && Date.now() - stream.receivedAt < 500))) {
         // The pose stream carries rigid bodies only. Remote visual overrides
@@ -902,17 +1199,27 @@ export class SpaceEntitySync {
     delete snapshot.serverCanManageHosting;
     delete snapshot.serverExecutorName;
     delete snapshot.serverExecutionLeaseExpiresAt;
+    delete snapshot.serverExecutionLeaseKind;
     delete snapshot.serverCanControl;
     delete snapshot.serverCanEdit;
     delete snapshot.serverExecutesLocally;
     delete snapshot.serverExecutionEpoch;
     delete snapshot.serverReplicaEpoch;
     delete snapshot.serverRevision;
+    delete snapshot.serverAuthoredRevision;
     delete snapshot.serverPlaybackRevision;
     delete snapshot.serverDesiredRunState;
     delete snapshot.serverDefinitionDigest;
     delete snapshot.serverSnapshotDigest;
     const position = Array.isArray(record.position) ? record.position : [0, 0, 0];
+    const scriptActive = record.scriptStatus !== undefined
+      ? record.scriptStatus !== 'stopped' && record.physicsSimulationEnabled !== false
+      : record.physicsSimulationEnabled !== false;
+    const desiredRunState = record.serverManaged
+      ? (record.serverDesiredRunState === 'running' && scriptActive ? 'running' : 'stopped')
+      : (record.scriptStatus !== undefined
+        ? (record.scriptStatus !== 'stopped' ? 'running' : 'stopped')
+        : (record.physicsSimulationEnabled === false ? 'stopped' : 'running'));
     return {
       snapshot,
       position: {
@@ -920,7 +1227,7 @@ export class SpaceEntitySync {
         y_cm: Math.round((Number(position[1]) || 0) * 100),
         z_cm: wrappedCentimetres(Number(position[2]) || 0, wrapZ, TORUS_SIZE_Z),
       },
-      desired_run_state: record.physicsSimulationEnabled === false ? 'stopped' : 'running',
+      desired_run_state: desiredRunState,
     } as const;
   }
 
@@ -933,17 +1240,25 @@ export class SpaceEntitySync {
     this.saveRetryTimer = setTimeout(() => {
       this.saveRetryTimer = null;
       for (const pending of this.pendingSaves.values()) {
-        void this.queueSave(pending.record, { definitionChanged: pending.definitionChanged });
+        void this.queueSave(pending.record, {
+          definitionChanged: pending.definitionChanged,
+          releaseExecutionLease: pending.releaseExecutionLease,
+        });
       }
     }, Math.max(1, Math.min(2_147_483_647, this.saveRetryAt - Date.now())));
     this.saveRetryTimer.unref?.();
   }
 
-  private queueSave(record: EntityStreamState, options: { definitionChanged?: boolean } = {}) {
+  private queueSave(
+    record: EntityStreamState,
+    options: { definitionChanged?: boolean; releaseExecutionLease?: boolean } = {},
+  ) {
     if (this.stopped) return;
     if (!record?.publicId || !record?.slot) return;
-    if (record.serverManaged === true && record.serverCanEdit !== true) return;
     const publicId = String(record.publicId);
+    const holdsLeaseForSettle = options.releaseExecutionLease === true
+      && (this.leasedUntil.get(publicId) || 0) > Date.now();
+    if (record.serverManaged === true && record.serverCanEdit !== true && !holdsLeaseForSettle) return;
     const key = this.queueKey(publicId);
     if (this.deletingKeys.has(key) || this.deletedEntityIds.has(publicId)) return;
     if (record.serverManaged !== true) {
@@ -954,6 +1269,7 @@ export class SpaceEntitySync {
     this.pendingSaves.set(key, {
       record,
       definitionChanged: previousPending?.definitionChanged === true || options.definitionChanged !== false,
+      releaseExecutionLease: previousPending?.releaseExecutionLease === true || options.releaseExecutionLease === true,
     });
     if (Date.now() < this.saveRetryAt) {
       this.schedulePendingSaves();
@@ -969,7 +1285,7 @@ export class SpaceEntitySync {
           const pending = this.pendingSaves.get(key)!;
           this.pendingSaves.delete(key);
           try {
-            await this.persistRecord(pending.record, pending.definitionChanged);
+            await this.persistRecord(pending.record, pending.definitionChanged, pending.releaseExecutionLease === true);
           } catch (error) {
             if (error instanceof SpaceEntityApiError && error.status === 429) {
               // The route budget is shared by all entities for this credential.
@@ -978,6 +1294,7 @@ export class SpaceEntitySync {
               if (!this.deletingKeys.has(key)) this.pendingSaves.set(key, {
                 record: latest?.record || pending.record,
                 definitionChanged: latest?.definitionChanged === true || pending.definitionChanged,
+                releaseExecutionLease: latest?.releaseExecutionLease === true || pending.releaseExecutionLease === true,
               });
               this.saveRetryAt = Math.max(this.saveRetryAt, Date.now() + Math.max(1000, error.retryAfterMs ?? 60_000));
               this.schedulePendingSaves();
@@ -1023,7 +1340,7 @@ export class SpaceEntitySync {
     return encoded;
   }
 
-  private async persistRecord(record: any, _definitionChanged: boolean) {
+  private async persistRecord(record: any, _definitionChanged: boolean, releaseExecutionLease = false) {
     const originalPublicId = String(record.publicId);
     const serverId = this.entityAliases.get(originalPublicId)
       || (record.serverManaged === true ? originalPublicId : null);
@@ -1054,7 +1371,8 @@ export class SpaceEntitySync {
       return;
     }
 
-    const executing = (this.leasedUntil.get(serverId) || 0) > Date.now();
+    const now = Date.now();
+    const executing = (this.leasedUntil.get(serverId) || 0) > now;
     // Frozen replicas keep the durable running intent. They must never publish
     // their local stopped pose as an owner/admin checkpoint.
     if (record.serverDesiredRunState === 'running' && !executing) return;
@@ -1073,13 +1391,26 @@ export class SpaceEntitySync {
     const sendDefinition = record.serverDesiredRunState !== 'running'
       && (!currentDefinitionDigest || definitionDigest !== currentDefinitionDigest);
     if (record.serverDesiredRunState === 'running' && (this.leasedUntil.get(serverId) || 0) <= Date.now()) return;
-    if (!sendDefinition && this.lastSnapshotJson.get(serverId) === snapshotJson) return;
+    if (record.serverDesiredRunState !== 'running' && !sendDefinition && !releaseExecutionLease) {
+      // L1 physics leases stream live poses over realtime and only checkpoint
+      // once when settling to sleep (or unloading), preserving checkpoint quota.
+      if ((executing && this.leaseKinds.get(serverId) === 'physics') || this.physicsClaimInFlight.has(serverId)) {
+        return;
+      }
+      const remoteLeaseKind = active?.serverExecutionLeaseKind ?? record.serverExecutionLeaseKind;
+      const remoteLeaseExpiry = active?.serverExecutionLeaseExpiresAt ?? record.serverExecutionLeaseExpiresAt;
+      if (!executing && remoteLeaseKind === 'physics' && Date.parse(remoteLeaseExpiry || '') > now) {
+        return;
+      }
+    }
+    if (!sendDefinition && !releaseExecutionLease && this.lastSnapshotJson.get(serverId) === snapshotJson) return;
     let updated: SpaceWorldEntityRecord;
     try {
       updated = await this.client.checkpointBrowser(serverId, revision, {
         ...payload,
         ...(executing ? { execution_instance_id: this.instanceId, execution_epoch: this.executionEpochs.get(serverId) } : {}),
         ...(sendDefinition ? { definition } : {}),
+        ...(releaseExecutionLease ? { release_execution_lease: true } : {}),
       });
     } catch (error: any) {
       if (error?.code === 'ENTITY_REVISION_CONFLICT' && error?.detail?.current) {
@@ -1088,6 +1419,7 @@ export class SpaceEntitySync {
       }
       throw error;
     }
+    if (releaseExecutionLease) this.clearLocalLease(serverId);
     this.applyServerMetadata(serverId, updated);
     this.lastSnapshotJson.set(serverId, snapshotJson);
   }
@@ -1197,11 +1529,23 @@ export class SpaceEntitySync {
   }
 
   private removeEntitiesOutsideAoi(currentIds: Set<string>, position: { x: number; z: number }, radiusCm: number) {
+    const now = Date.now();
     for (const entityId of this.previousAoiIds) {
       if (currentIds.has(entityId)) continue;
       const active = this.contraptions.findActiveContraptionByPublicId?.(entityId);
-      this.leasedUntil.delete(entityId);
-      this.executionEpochs.delete(entityId);
+      if (active?.serverManaged === true
+        && (this.leasedUntil.get(entityId) || 0) > now
+        && this.leaseKinds.get(entityId) === 'physics') {
+        const record = this.contraptions.captureContraptionStreamingState?.(active);
+        if (record) {
+          void this.queueSave(record, { definitionChanged: false, releaseExecutionLease: true });
+        } else {
+          void this.client.claimExecutionLeases(this.instanceId, [], { releaseEntityIds: [entityId] }).catch(() => {});
+          this.clearLocalLease(entityId);
+        }
+      } else {
+        this.clearLocalLease(entityId);
+      }
       this.poseBuffers.delete(entityId);
       this.closeEntityMessageConnection(entityId);
       if (active?.serverManaged === true) {
@@ -1228,15 +1572,32 @@ export class SpaceEntitySync {
       if (this.pendingSaves.has(key)) throw new Error('Entity code is still saving; try Start again shortly');
     }
     const requestedAt = Date.now();
-    const updated = await this.client.setRunState(
-      String(contraption.publicId),
-      desiredState,
-      Number(contraption.serverRevision),
-      this.instanceId,
-      this.executionEpochs.get(String(contraption.publicId)),
-      desiredState === 'stopped' && contraption.serverExecutesLocally === true
-        ? { position: contraption.position.toArray(), quaternion: contraption.quaternion.toArray() } : undefined,
-    );
+    const id = String(contraption.publicId);
+    const retainPhysicsLease = desiredState === 'stopped'
+      && contraption.serverExecutesLocally === true
+      && !this.isWrenchManipulating(contraption)
+      && this.hasAwakeDynamicMotion(contraption);
+    const stopPose = desiredState === 'stopped' && contraption.serverExecutesLocally === true && !retainPhysicsLease
+      ? { position: contraption.position.toArray(), quaternion: contraption.quaternion.toArray() }
+      : undefined;
+    const updated = retainPhysicsLease
+      ? await this.client.setRunState(
+        id,
+        desiredState,
+        Number(contraption.serverRevision),
+        this.instanceId,
+        this.executionEpochs.get(id),
+        undefined,
+        { retainPhysicsLease: true },
+      )
+      : await this.client.setRunState(
+        id,
+        desiredState,
+        Number(contraption.serverRevision),
+        this.instanceId,
+        this.executionEpochs.get(id),
+        stopPose,
+      );
     // A failed request must leave the current intent and valid execution lease
     // untouched. A delayed old Stop must not revoke a newer Start's lease.
     if (this.isStale(updated)) return updated;
@@ -1246,17 +1607,27 @@ export class SpaceEntitySync {
       if (updated.execution_epoch !== undefined) {
         this.acceptLeases([{
           entity_id: updated.id, granted: true,
+          lease_kind: 'code',
           execution_epoch: updated.execution_epoch,
           lease_expires_at: updated.execution_lease_expires_at || null,
           executor_name: updated.executor_name || null
-        }], requestedAt);
+        }], requestedAt, 'code');
       } else {
         // Compatibility with older servers during a rolling deployment.
-        this.acceptLeases(await this.client.claimExecutionLeases(this.instanceId, [updated.id]), requestedAt);
+        this.acceptLeases(await this.client.claimExecutionLeases(this.instanceId, [updated.id]), requestedAt, 'code');
       }
+    } else if (retainPhysicsLease
+      && (updated.execution_lease_kind === 'physics' || Date.parse(updated.execution_lease_expires_at || '') > Date.now())) {
+      this.acceptLeases([{
+        entity_id: updated.id,
+        granted: true,
+        lease_kind: 'physics',
+        execution_epoch: updated.execution_epoch ?? (this.executionEpochs.get(updated.id) || 1),
+        lease_expires_at: updated.execution_lease_expires_at || new Date(requestedAt + 8_000).toISOString(),
+        executor_name: updated.executor_name || null,
+      }], requestedAt, 'physics');
     } else {
-      this.leasedUntil.delete(updated.id);
-      this.executionEpochs.delete(updated.id);
+      this.clearLocalLease(updated.id);
     }
     if (this.isStale(updated)) return updated;
     this.latestRevisions.set(updated.id, updated.revision);
@@ -1305,8 +1676,7 @@ export class SpaceEntitySync {
   private async refreshAfterHosting(entityId: string) {
     // Mutation success must not be reported as failure if a later metadata read
     // fails: retrying a new paid operation would grant an unintended budget.
-    this.leasedUntil.delete(entityId);
-    this.executionEpochs.delete(entityId);
+    this.clearLocalLease(entityId);
     try {
       const record = await this.client.get(entityId);
       if (!this.isStale(record)) {

@@ -6,6 +6,7 @@ import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.t
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import { BlockTypes } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
 import { PlayerController, SpecialTool, MAX_MICRO_SELECTION_CELLS } from '../src/engine/controls/PlayerController.ts';
+import { executeBasicAction, ActionDomain } from '@entropydrop/space-engine/actions/BasicActions.ts';
 import { ChunkedVoxelIndex } from '@entropydrop/space-engine/physics/EntityVoxelIndex.ts';
 import { bendPoint } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 
@@ -214,4 +215,127 @@ test('micro cells away from an interface retain the neighboring standard face tr
   const node: any = entity.entityNodes.get('root');
   assert.equal(node.voxelChunks.get('-1,0,0').geometry.attributes.position.count, 36,
     'an untouched face must not change triangulation when a distant micro cell is added or removed');
+});
+
+test('consecutive spoon micro removals never remove the (0,0,0) corner or leave ghost picked voxels', () => {
+  const { entity, manager } = setup([standard(0, 0, 0)]);
+  const node: any = entity.entityNodes.get('root');
+  const ctx = { world: null, manager };
+
+  // 1. First spoon LMB subdivides (0,0,0) and carves [4, 7, 4].
+  const sub = executeBasicAction(ctx, {
+    domain: ActionDomain.ENTITY,
+    action: 'subdivide-standard',
+    target: { contraption: entity },
+    nodeId: 'root',
+    cell: { x: 0, y: 0, z: 0 },
+    micro: [4, 7, 4],
+    actor: { source: 'player' }
+  });
+  assert.equal(sub.ok, true);
+  assert.equal(sub.removed, 1);
+  assert.equal(entity.blocks.length, 511);
+
+  const cornerBlock = entity.blocks.find((b: any) => b.localX === 0 && b.localY === 0 && b.localZ === 0);
+  assert.ok(cornerBlock, 'corner micro voxel at (0,0,0) must exist');
+
+  // 2. Repeated spoon LMB clicks down the carved column must remove the exact clicked voxel every time.
+  for (const my of [6, 5, 4]) {
+    const rayHit = entity.raycastCollisionCells(new THREE.Vector3(0.5625, 10, 0.5625), new THREE.Vector3(0, -1, 0), 20);
+    assert.ok(rayHit, `raycast must hit micro voxel at y=${my * 0.125}`);
+    assert.equal(rayHit.kind, 'micro');
+    assert.ok(Math.abs(rayHit.block.localY - my * 0.125) < 1e-6);
+
+    const res = executeBasicAction(ctx, {
+      domain: ActionDomain.ENTITY,
+      action: 'remove-micro',
+      target: { contraption: entity },
+      nodeId: 'root',
+      micro: [4, my, 4],
+      actor: { source: 'player' }
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.removed, 1);
+    assert.equal(node.meshCellMap.has(`4,${my},4,1`), false, 'removed voxel must leave meshCellMap immediately');
+    assert.equal(node.meshCellMap.get('0,0,0,1'), cornerBlock, '(0,0,0) corner must stay untouched');
+    assert.equal(entity.lastBlocksSet.has(cornerBlock), true);
+  }
+
+  // 3. Fallback rebuildAfterBlockChange without explicit changes must also honor event.microOffset.
+  const target3 = entity.blocks.find((b: any) => Math.abs(b.localX - 0.5) < 1e-4 && Math.abs(b.localY - 0.375) < 1e-4 && Math.abs(b.localZ - 0.5) < 1e-4);
+  assert.ok(target3);
+  entity.blocks.splice(entity.blocks.indexOf(target3), 1);
+  entity.rebuildAfterBlockChange('remove', 'root', { cell: [0, 0, 0], microOffset: [4, 3, 4], size: 0.125 } as any);
+  assert.equal(node.meshCellMap.has('4,3,4,1'), false);
+  assert.equal(node.meshCellMap.get('0,0,0,1'), cornerBlock);
+
+  const nextHit = entity.raycastCollisionCells(new THREE.Vector3(0.5625, 10, 0.5625), new THREE.Vector3(0, -1, 0), 20);
+  assert.ok(nextHit);
+  assert.ok(Math.abs(nextHit.block.localY - 0.25) < 1e-6, 'raycast must advance to y=0.25 with zero ghost voxels');
+});
+
+test('standard-face edge hits clamp tangential placeMicroPos inside the hit standard cell', () => {
+  const { entity } = setup([standard(0, 0, 0)]);
+  const node: any = entity.entityNodes.get('root');
+  // Hit exactly at the +X/+Z boundary of the top (+Y) face with floating-point overshoot.
+  const localPoint = new THREE.Vector3(1 + 1e-7, 1, 1 + 1e-7).sub(node.pivotLocal);
+  const hit = entity.buildCollisionRaycastHit(
+    entity.blocks[0], node, localPoint, localPoint.clone(), 1, new THREE.Vector3(0, 1, 0)
+  );
+  assert.equal(hit.placeMicroPos.localX, 0.875);
+  assert.equal(hit.placeMicroPos.localY, 1);
+  assert.equal(hit.placeMicroPos.localZ, 0.875);
+});
+
+test('dense micro-entity spoon edits stay incremental and flush lazy collision boxes accurately', () => {
+  const blocks: any[] = [];
+  for (let x = 0; x < 2; x++) {
+    for (let y = 0; y < 2; y++) {
+      for (let z = 0; z < 2; z++) {
+        for (let mx = 0; mx < 8; mx++) {
+          for (let my = 0; my < 8; my++) {
+            for (let mz = 0; mz < 8; mz++) {
+              blocks.push({ ...standard(x + mx * 0.125, y + my * 0.125, z + mz * 0.125), size: 0.125 });
+            }
+          }
+        }
+      }
+    }
+  }
+  const { entity, manager } = setup(blocks);
+  const ctx = { world: null, manager };
+  entity.setHighlighted(true);
+  entity.setFocusHighlight('root');
+  const initialFocus = entity.focusHighlightEntries[0];
+
+  // Carve an interior top micro voxel; focus highlight must not rebuild since bounds did not change.
+  const rem = executeBasicAction(ctx, {
+    domain: ActionDomain.ENTITY,
+    action: 'remove-micro',
+    target: { contraption: entity },
+    nodeId: 'root',
+    micro: [4, 15, 4],
+    actor: { source: 'player' }
+  });
+  assert.equal(rem.ok, true);
+  assert.equal(entity.focusHighlightEntries[0], initialFocus, 'unchanged bounds must retain existing focus highlight');
+
+  // Reading collisionPhysicsBoxes flushes the deferred region merge and excludes the carved voxel.
+  const physicsBoxes = entity.collisionPhysicsBoxes;
+  const coversCarved = physicsBoxes.some((b: any) =>
+    4 >= b.x && 4 < b.x + b.spanX && 15 >= b.y && 15 < b.y + b.spanY && 4 >= b.z && 4 < b.z + b.spanZ
+  );
+  assert.equal(coversCarved, false, 'lazy collision flush must reflect the carved micro voxel');
+
+  // Re-place the micro voxel and verify collision boxes merge back cleanly into one 2x2x2 cube.
+  const place = executeBasicAction(ctx, {
+    domain: ActionDomain.ENTITY,
+    action: 'place-micro',
+    target: { contraption: entity },
+    nodeId: 'root',
+    micro: [4, 15, 4],
+    actor: { source: 'player' }
+  });
+  assert.equal(place.ok, true);
+  assert.equal(entity.collisionPhysicsBoxes.length, 1, 'restoring the carved voxel re-merges into 1 box');
 });

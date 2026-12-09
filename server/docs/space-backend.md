@@ -17,23 +17,23 @@ hosted entity runtimes carry the same identity into `ctx.world.getInfo()`.
 See [world API details](../space/agent/worlds.md).
 
 Entity responses include creator attribution `owner_user_id`/`owner_name`, actual
-holder `execution_user_id`/`executor_name`, and `execution_lease_expires_at` display
-metadata. Any world member may operate an unoccupied entity regardless of author.
-Author/publisher permissions apply only to market resources, not placed copies.
-Browser executor metadata is returned only while
-a browser execution lease is live and the entity's desired state is running.
+holder `execution_user_id`/`executor_name`, `execution_lease_expires_at`,
+`execution_lease_kind` (`none`, `physics`, or `code`), and `authored_revision` display
+metadata. Any world member may operate an unoccupied entity (or preempt a physics-only
+L1 lease) regardless of author. Author/publisher permissions apply only to market
+resources, not placed copies. Browser executor metadata is returned while a browser
+execution lease (`code` or `physics`) is live.
 Hosted entities identify their mode through `execution_mode`/`hosting_enabled`,
 never a browser executor. AOI listing batches creator/executor-name lookup in one bounded
 query. Execution instance IDs and other lease proofs are not included.
 
-The current execution contract is endpoint-exclusive per entity: Browser Start
-atomically acquires an eight-second instance lease, and only that endpoint runs
-its code/physics. Account ownership or administrator access does not bypass a live
-holder for Stop, Delete, configuration edits or checkpoint publication. Another tab
-of the same account remains a replica. Live body poses (position, quaternion,
+Entity physics simulation is decoupled from script playback (`desired_run_state`):
+- **L0 (`execution_lease_kind = 'none'`)**: Scripts stopped and dynamic bodies sleeping (or kinematic). Consumes no running quota and blocks no edits.
+- **L1 (`execution_lease_kind = 'physics'`)**: Scripts stopped (`desired_run_state = 'stopped'`) while one browser simulates awake dynamic bodies and broadcasts 20 Hz poses (`lease_kind: 'physics'`). L1 leases use a separate physics lease quota, skip periodic 6-second DB checkpoints (persisting one resting checkpoint with `release_execution_lease = true` when the assembly sleeps or unloads), do not bump `authored_revision` on pose-only saves, do not invalidate hosted neighbor static-scene fingerprints, and are immediately preemptible by L2 code Start, Hosting Start, `PATCH /configuration`, authored `PUT /checkpoint`, or `DELETE`.
+- **L2 (`execution_lease_kind = 'code'`)**: Browser Start (`desired_run_state = 'running'`) atomically acquires an eight-second exclusive L2 instance lease (preempting any active L1 physics lease and bumping `execution_epoch`), so code and physics always run in the same environment. Stopping L2 code while dynamic bodies are still moving can downgrade in place (`retain_physics_lease = true`) to L1 `'physics'` until the entity settles to rest. Account ownership or administrator access does not bypass a live L2 holder for Stop, Delete, configuration edits or checkpoint publication. Another tab of the same account remains a replica. Live body poses (position, quaternion,
 linear/angular velocity, sequence and execution epoch) use the fenced 20 Hz relay;
 replicas interpolate collidable trajectories rather than simulate scripts/forces.
-Six-second runtime checkpoints are recovery data, not the realtime pose channel.
+Six-second L2 runtime checkpoints are recovery data, not the realtime pose channel.
 Hosted body trajectories are published only after the one-second snapshot/billing
 transaction commits and replayed at 20 Hz with one batch of intentional latency.
 Hosting is funded by the requesting account's own explicit credit authorization;

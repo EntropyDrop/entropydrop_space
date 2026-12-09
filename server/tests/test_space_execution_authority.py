@@ -368,7 +368,7 @@ def test_holder_stop_persists_current_pose_instead_of_reverting_to_a_checkpoint(
     assert stopped.json()['position'] == {'x_cm': 450, 'y_cm': 2150, 'z_cm': 750}
     snapshot = client.get(f'{base}/{entity["id"]}/snapshot').json()
     assert snapshot['position'] == [4.5, 21.5, 7.5]
-    assert snapshot['states'] == {} and snapshot['physicsSimulationEnabled'] is False
+    assert snapshot['states'] == {} and snapshot['physicsSimulationEnabled'] is True
 
 
 def test_two_live_realtime_tabs_share_presence_but_only_the_holder_can_publish_poses(client, db, monkeypatch):
@@ -436,3 +436,132 @@ def test_two_live_realtime_tabs_share_presence_but_only_the_holder_can_publish_p
         assert released == [], 'closing one endpoint must not release another endpoint admission'
         leave(a)
     assert len(released) == 1
+
+
+def test_physics_lease_authorizes_poses_preempts_cleanly_for_code_and_edits_and_releases_on_settle(client, db):
+    author, world, base, entity = setup_entity(client, db)
+    url = f'{base}/{entity["id"]}'
+    stopped = client.put(url + '/run-state', json={
+        'operation_id': str(uuid.uuid4()), 'desired_run_state': 'stopped',
+    }).json()
+    authored_rev = stopped['authored_revision']
+    assert stopped['execution_lease_kind'] == 'none'
+
+    # Player A claims an L1 physics lease on the stopped dynamic entity.
+    phys_instance = str(uuid.uuid4())
+    claim_resp = client.put(base + '/execution-leases', json={
+        'instance_id': phys_instance, 'entity_ids': [], 'physics_entity_ids': [entity['id']],
+    })
+    assert claim_resp.status_code == 200, claim_resp.text
+    phys_lease = claim_resp.json()['items'][0]
+    assert phys_lease['granted'] is True and phys_lease['lease_kind'] == 'physics'
+
+    # L1 physics poses are authorized and tagged with lease_kind == 'physics'.
+    candidate = {**parse_entity_pose(pose(entity, phys_instance, phys_lease['execution_epoch'])), 'user_id': author.id}
+    authorized = authorize_entity_poses(db, world, [candidate])
+    assert len(authorized) == 1 and authorized[0]['lease_kind'] == 'physics'
+
+    # Even if an L1 pose checkpoint increments revision, authored_revision stays stable.
+    pose_ckpt = client.put(url + '/checkpoint', json={
+        'operation_id': str(uuid.uuid4()),
+        'expected_revision': stopped['revision'],
+        'execution_instance_id': phys_instance,
+        'execution_epoch': phys_lease['execution_epoch'],
+        'position': {'x_cm': 200, 'y_cm': 2100, 'z_cm': 300},
+        'desired_run_state': 'stopped',
+        'snapshot': {'position': [2.0, 21.0, 3.0], 'constructorOrigin': [1, 20, 1], 'quaternion': [0, 0, 0, 1]},
+    })
+    assert pose_ckpt.status_code == 200, pose_ckpt.text
+    assert pose_ckpt.json()['revision'] > stopped['revision']
+    assert pose_ckpt.json()['authored_revision'] == authored_rev
+    assert pose_ckpt.json()['execution_lease_kind'] == 'physics'
+
+    # Player B can preempt Player A's active L1 physics lease to Start L2 code using the pre-physics authored_rev!
+    operator = _user(db, 'code-preemptor')
+    app.dependency_overrides[get_current_user] = lambda: operator
+    assert client.post('/space/api/v2/bootstrap').status_code == 200
+    code_instance = str(uuid.uuid4())
+    started = client.put(url + '/run-state', json={
+        'operation_id': str(uuid.uuid4()),
+        'expected_revision': authored_rev,
+        'desired_run_state': 'running',
+        'execution_instance_id': code_instance,
+    })
+    assert started.status_code == 200, started.text
+    running = started.json()
+    assert running['desired_run_state'] == 'running'
+    assert running['execution_lease_kind'] == 'code'
+    assert running['execution_epoch'] > phys_lease['execution_epoch']
+    assert running['execution_user_id'] == operator.id
+
+    # Old L1 physics poses from Player A are immediately fenced out.
+    assert not authorize_entity_poses(db, world, [candidate])
+    # L2 code poses omit lease_kind to preserve relay wire compatibility.
+    code_candidate = {**parse_entity_pose(pose(entity, code_instance, running['execution_epoch'])), 'user_id': operator.id}
+    code_authorized = authorize_entity_poses(db, world, [code_candidate])
+    assert len(code_authorized) == 1 and 'lease_kind' not in code_authorized[0]
+
+    # Stop with retain_physics_lease downgrades L2 -> L1 in place while preserving snapshot motion.
+    downgraded = client.put(url + '/run-state', json={
+        'operation_id': str(uuid.uuid4()),
+        'expected_revision': running['revision'],
+        'desired_run_state': 'stopped',
+        'execution_instance_id': code_instance,
+        'execution_epoch': running['execution_epoch'],
+        'retain_physics_lease': True,
+    })
+    assert downgraded.status_code == 200, downgraded.text
+    l1_after_stop = downgraded.json()
+    assert l1_after_stop['desired_run_state'] == 'stopped'
+    assert l1_after_stop['execution_lease_kind'] == 'physics'
+
+    # Settling checkpoint with release_execution_lease=True saves resting pose and drops L1 -> L0 ('none').
+    settled = client.put(url + '/checkpoint', json={
+        'operation_id': str(uuid.uuid4()),
+        'expected_revision': l1_after_stop['revision'],
+        'execution_instance_id': code_instance,
+        'execution_epoch': l1_after_stop['execution_epoch'],
+        'position': {'x_cm': 250, 'y_cm': 2000, 'z_cm': 350},
+        'desired_run_state': 'stopped',
+        'release_execution_lease': True,
+        'snapshot': {'position': [2.5, 20.0, 3.5], 'constructorOrigin': [1, 20, 1], 'quaternion': [0, 0, 0, 1]},
+    })
+    assert settled.status_code == 200, settled.text
+    assert settled.json()['execution_lease_kind'] == 'none'
+    assert settled.json()['execution_user_id'] is None
+
+    # Re-claim L1 on operator, then verify author can PATCH /configuration preempting L1 using earlier authored_revision.
+    reclaim = client.put(base + '/execution-leases', json={
+        'instance_id': code_instance, 'entity_ids': [], 'physics_entity_ids': [entity['id']],
+    }).json()['items'][0]
+    assert reclaim['granted'] and reclaim['lease_kind'] == 'physics'
+    app.dependency_overrides[get_current_user] = lambda: author
+    patched = client.patch(url + '/configuration', json={
+        'operation_id': str(uuid.uuid4()),
+        'expected_revision': l1_after_stop['authored_revision'],
+        'components': [{'id': 'root', 'name': 'Edited during physics'}],
+    })
+    assert patched.status_code == 200, patched.text
+    assert patched.json()['execution_lease_kind'] == 'none'
+    assert patched.json()['execution_epoch'] > reclaim['execution_epoch']
+
+
+def test_hosting_fingerprint_ignores_physics_only_neighbor_revisions(client, db):
+    from space.hosting_worker import fingerprint
+    author, world, base, actor = setup_entity(client, db)
+    neighbor = client.post(base, json={
+        'operation_id': str(uuid.uuid4()), 'position': actor['position'],
+        'definition_base64': base64.b64encode(encode_inventory_resource('entity', _entity())).decode(),
+        'desired_run_state': 'stopped',
+    }).json()
+    actor_row = db.get(SpaceWorldEntity, (world, actor['id']))
+    neighbor_row = db.get(SpaceWorldEntity, (world, neighbor['id']))
+    neighbor_row.execution_lease_kind = 'physics'
+    neighbor_row.execution_instance_id = str(uuid.uuid4())
+    neighbor_row.execution_lease_expires_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=8)
+    db.commit()
+    before = fingerprint([actor_row, neighbor_row], actors={str(actor_row.id)})
+    neighbor_row.revision += 5
+    db.commit()
+    after = fingerprint([actor_row, neighbor_row], actors={str(actor_row.id)})
+    assert before == after, 'L1 physics pose checkpoints on a neighbor must not starve hosted simulation commits'

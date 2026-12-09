@@ -99,7 +99,8 @@ test('streaming preserves runtime BodyConfig overrides without replacing PB defa
   assert.equal(requireValue(restored).getNodeCollisionEnabled('root'), true);
 
   const stoppedRecord = managerB.captureContraptionForStreaming(requireValue(restored), { id: '0,0' });
-  assert.equal(stoppedRecord.physicsSimulationEnabled, false);
+  assert.equal(stoppedRecord.physicsSimulationEnabled, true);
+  assert.equal(stoppedRecord.scriptStatus, 'stopped');
   const managerC = new ContraptionManager(new THREE.Scene(), null, null, null);
   const stoppedRestored = managerC.buildFromSlot(
     stoppedRecord.slot,
@@ -107,8 +108,8 @@ test('streaming preserves runtime BodyConfig overrides without replacing PB defa
     stoppedRecord,
     false
   );
-  assert.equal(requireValue(stoppedRestored).isPhysicsSimulationEnabled(), false);
-  assert.equal(requireValue(requireValue(stoppedRestored).getRigidBody('root')).simulationEnabled, false);
+  assert.equal(requireValue(stoppedRestored).isPhysicsSimulationEnabled(), true);
+  assert.equal(requireValue(requireValue(stoppedRestored).getRigidBody('root')).simulationEnabled, true);
   assert.equal(requireValue(stoppedRestored).canEditInternalSelection(), true);
 });
 
@@ -253,7 +254,7 @@ test('a wrench-held autosave restores as a motionless stopped pose', () => {
 
   const record = manager.captureContraptionForStreaming(entity, { id: '0,0' });
   assert.equal(record.scriptStatus, 'stopped');
-  assert.equal(record.physicsSimulationEnabled, false);
+  assert.equal(record.physicsSimulationEnabled, true);
   assert.deepEqual(record.velocity, [0, 0, 0]);
   assert.deepEqual(record.angularVelocity, [0, 0, 0]);
   assert.deepEqual(record.bodies[0].velocity, [0, 0, 0]);
@@ -268,7 +269,7 @@ test('a wrench-held autosave restores as a motionless stopped pose', () => {
     false
   );
   assert.ok(restored);
-  assert.equal(restored.isPhysicsSimulationEnabled(), false);
+  assert.equal(restored.isPhysicsSimulationEnabled(), true);
   assert.deepEqual(restored.velocity.toArray(), [0, 0, 0]);
   assert.deepEqual(requireValue(restored.getRigidBody('root')).velocity.toArray(), [0, 0, 0]);
   assert.deepEqual(restored.previousPosition.toArray(), restored.position.toArray());

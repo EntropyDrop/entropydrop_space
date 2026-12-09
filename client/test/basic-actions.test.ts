@@ -181,12 +181,12 @@ test('entity start and stop use the canonical entity action dispatcher', async (
   });
   assert.equal(stopped.ok, true);
   assert.equal(stopped.status, 'stopped');
-  assert.equal(stopped.physicsEnabled, false);
+  assert.equal(stopped.physicsEnabled, true);
   assert.equal(contraption.scriptStatus, 'stopped');
-  assert.equal(contraption.isPhysicsSimulationEnabled(), false);
-  assert.equal(contraption.getRigidBody('root').simulationEnabled, false);
-  assert.deepEqual(contraption.velocity.toArray(), [0, 0, 0]);
-  assert.deepEqual(contraption.angularVelocity.toArray(), [0, 0, 0]);
+  assert.equal(contraption.isPhysicsSimulationEnabled(), true);
+  assert.equal(contraption.getRigidBody('root').simulationEnabled, true);
+  assert.deepEqual(contraption.velocity.toArray(), [3, 4, 5]);
+  assert.deepEqual(contraption.angularVelocity.toArray(), [1, 2, 3]);
 
   const started = executeBasicAction({ contraption }, {
     domain: ActionDomain.ENTITY,
@@ -202,7 +202,7 @@ test('entity start and stop use the canonical entity action dispatcher', async (
   assert.equal(contraption.getRigidBody('root').simulationEnabled, true);
 });
 
-test('an entity without scripts can still stop and restart its physics', () => {
+test('an entity without scripts keeps physics active across start and stop script actions', () => {
   const contraption = new Contraption(
     100,
     [block(0)],
@@ -212,15 +212,6 @@ test('an entity without scripts can still stop and restart its physics', () => {
   assert.equal(contraption.scriptStatus, 'stopped');
   assert.equal(contraption.isPhysicsSimulationEnabled(), true);
 
-  const stopped = executeBasicAction({ contraption }, {
-    domain: ActionDomain.ENTITY,
-    action: 'stop-scripts',
-    target: { contraption }
-  });
-  assert.equal(stopped.ok, true);
-  assert.equal(stopped.physicsEnabled, false);
-  assert.equal(contraption.canEditInternalSelection(), true);
-
   const started = executeBasicAction({ contraption }, {
     domain: ActionDomain.ENTITY,
     action: 'start-scripts',
@@ -228,8 +219,18 @@ test('an entity without scripts can still stop and restart its physics', () => {
   });
   assert.equal(started.ok, true);
   assert.equal(started.physicsEnabled, true);
-  assert.equal(contraption.scriptStatus, 'stopped', 'no synthetic script status is needed');
+  assert.equal(contraption.scriptStatus, 'running');
   assert.equal(contraption.canEditInternalSelection(), false);
+
+  const stopped = executeBasicAction({ contraption }, {
+    domain: ActionDomain.ENTITY,
+    action: 'stop-scripts',
+    target: { contraption }
+  });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.physicsEnabled, true);
+  assert.equal(contraption.scriptStatus, 'stopped');
+  assert.equal(contraption.canEditInternalSelection(), true);
 });
 
 test('ctx.selection exposes world box, sparse cells, deletion and assembly commands', () => {
@@ -272,7 +273,8 @@ test('ctx.selection exposes world box, sparse cells, deletion and assembly comma
   assert.equal(manager.contraptions[0].restitution, 0.1);
   assert.equal(manager.contraptions[0].friction, 0.7);
   assert.equal(manager.contraptions[0].useGravity, false);
-  assert.equal(manager.contraptions[0].isPhysicsSimulationEnabled(), false);
+  assert.equal(manager.contraptions[0].scriptStatus, 'stopped');
+  assert.equal(manager.contraptions[0].isPhysicsSimulationEnabled(), true);
 });
 
 test('ctx.selection rejects invalid assembly modes before consuming world voxels', () => {

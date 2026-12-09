@@ -506,7 +506,7 @@ test('getNodeProperties splits persisted defaults from live runtime values', () 
   assert.equal(restored.runtimeBody.bodyType, 'dynamic');
   assert.equal(restored.runtimeBody.mass, 30);
   assert.equal(restored.runtimeBody.restitution, 0.25);
-  assert.equal(restored.runtimeBody.simulationEnabled, false);
+  assert.equal(restored.runtimeBody.simulationEnabled, true);
 });
 
 test('shovel and spoon can directly modify running entities and append blocks to child components', () => {
@@ -1472,4 +1472,115 @@ test('ctx.world uses separate standard and micro voxel read namespaces', () => {
   const std = api.voxels.get([5, 1, 5]);
   assert.equal(std.block, 1);
   assert.equal(std.color, 0x3366ff);
+});
+
+function collectSelectionOutlines(root: THREE.Object3D) {
+  const outlines: Array<{ name: string; width: number; height: number; depth: number; pos: number[] }> = [];
+  root.traverse((obj: any) => {
+    if (obj?.name === 'OccludedSelectionOutline') return;
+    const params = obj?.geometry?.parameters;
+    if (obj?.geometry?.type === 'SelectionOutlineGeometry' && params) {
+      const worldOffset = obj.position.clone();
+      if (obj.parent && obj.parent.name !== 'Contraption_77' && obj.parent.position) {
+        worldOffset.add(obj.parent.position);
+      }
+      outlines.push({
+        name: obj.parent?.name || obj.name || 'highlightBox',
+        width: params.width,
+        height: params.height,
+        depth: params.depth,
+        pos: worldOffset.toArray()
+      });
+    }
+  });
+  return outlines;
+}
+
+test('placing or removing blocks refreshes focus and subtree highlight boxes with no stale remnants', () => {
+  const scene = new THREE.Scene();
+  const contraption = new Contraption(
+    77,
+    [standardBlock(0, 0, 0)],
+    new THREE.Vector3(0, 5, 0),
+    scene,
+    { mode: ContraptionMode.PROGRAMMABLE }
+  );
+  contraption.stopAllNodeScripts();
+
+  // Hover root with both entity highlightBox and component focusHighlight active.
+  contraption.setHighlighted(true);
+  contraption.setFocusHighlight('root');
+  assert.equal(contraption.focusHighlightEntries.length, 1);
+  assert.equal(collectSelectionOutlines(contraption.rootGroup).length, 2);
+
+  // Place a standard block extending +X: both highlightBox and FocusedNodeHighlight must resize to 2x1x1.
+  const addedStd = standardBlock(1, 0, 0);
+  contraption.blocks.push(addedStd);
+  contraption.rebuildAfterBlockChange('place', 'root', { cell: [1, 0, 0], size: 1 });
+
+  let outlines = collectSelectionOutlines(contraption.rootGroup);
+  assert.equal(outlines.length, 2, 'must not leave behind old bounding-box meshes');
+  for (const outline of outlines) {
+    assert.ok(Math.abs(outline.width - 2) < 1e-6, `${outline.name} width should be 2, got ${outline.width}`);
+    assert.ok(Math.abs(outline.height - 1) < 1e-6);
+    assert.ok(Math.abs(outline.depth - 1) < 1e-6);
+    assert.ok(Math.abs(outline.pos[0] - 0.5) < 1e-6, `${outline.name} x-offset should be 0.5, got ${outline.pos[0]}`);
+  }
+
+  // Place a micro block extending +Y by 0.125: both outlines must resize to 2x1.125x1.
+  const addedMicro = { localX: 0, localY: 1, localZ: 0, size: 0.125, color: 0xffffff, block: BlockTypes.COLOR_BLOCK, entityId: 'root' };
+  contraption.blocks.push(addedMicro);
+  contraption.rebuildAfterBlockChange('place', 'root', { cell: [0, 1, 0], size: 0.125 });
+
+  outlines = collectSelectionOutlines(contraption.rootGroup);
+  assert.equal(outlines.length, 2);
+  for (const outline of outlines) {
+    assert.ok(Math.abs(outline.width - 2) < 1e-6);
+    assert.ok(Math.abs(outline.height - 1.125) < 1e-6, `${outline.name} height should be 1.125, got ${outline.height}`);
+    assert.ok(Math.abs(outline.depth - 1) < 1e-6);
+  }
+
+  // Remove the added blocks: bounding boxes shrink cleanly back to 1x1x1.
+  contraption.blocks = contraption.blocks.filter(b => b !== addedStd && b !== addedMicro);
+  contraption.rebuildAfterBlockChange('remove', 'root');
+
+  outlines = collectSelectionOutlines(contraption.rootGroup);
+  assert.equal(outlines.length, 2);
+  for (const outline of outlines) {
+    assert.ok(Math.abs(outline.width - 1) < 1e-6);
+    assert.ok(Math.abs(outline.height - 1) < 1e-6);
+    assert.ok(Math.abs(outline.depth - 1) < 1e-6);
+  }
+
+  // Child component focus highlight and subtree highlight refresh on child edits and hierarchy rebuilds.
+  contraption.blocks.push(standardBlock(1, 0, 0));
+  contraption.rebuildAfterBlockChange('place', 'root', { cell: [1, 0, 0], size: 1 });
+  contraption.createChildEntity('root', new Set(['1,0,0']), 'arm');
+  contraption.setFocusHighlight('arm');
+  contraption.highlightSubtree(['arm']);
+
+  contraption.blocks.push({ ...standardBlock(2, 0, 0), entityId: 'arm' });
+  contraption.rebuildAfterBlockChange('place', 'arm', { cell: [2, 0, 0], size: 1 });
+
+  assert.equal(contraption.focusHighlightEntries.length, 1);
+  assert.ok(Math.abs((contraption.focusHighlightGeometries[0] as any).parameters.width - 2) < 1e-6);
+  assert.equal(contraption.subtreeHighlightBoxes.length, 1);
+  assert.ok(Math.abs(contraption.subtreeHighlightBoxes[0].geometries.box.parameters.width - 2) < 1e-6);
+
+  // Renaming a focused child component preserves its focus and subtree highlights cleanly.
+  assert.equal(contraption.renameChildEntity('arm', 'wing'), true);
+  assert.equal(contraption.focusedHighlightNodeId, 'wing');
+  assert.equal(contraption.focusHighlightEntries.length, 1);
+  assert.equal(contraption.focusHighlightEntries[0].ownerNode.id, 'wing');
+  assert.equal(contraption.subtreeHighlightBoxes.length, 1);
+  assert.equal(contraption.subtreeHighlightBoxes[0].nodeId, 'wing');
+
+  // Moving the root pivot keeps highlightBox aligned with the root node pivot.
+  contraption.setBodyType('kinematic');
+  const pivotRes = contraption.setComponentPivot('root', [2, 0.5, 0.5], { requireStopped: true });
+  assert.equal(pivotRes.ok, true);
+  // Blocks span x=[0, 3], center x=1.5; root pivot is x=2 -> highlightBox x offset is -0.5.
+  assert.ok(Math.abs(contraption.highlightBox.position.x - (-0.5)) < 1e-6);
+
+  contraption.dispose();
 });

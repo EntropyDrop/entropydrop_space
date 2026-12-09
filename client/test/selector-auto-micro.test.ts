@@ -125,7 +125,7 @@ test('running Entities and rejected cross-domain corners do not change the selec
   const { controller, scene, manager } = makeController();
   const entity = makeEntity(scene);
   try {
-    entity.setPhysicsSimulationEnabled(true);
+    entity.enableAllNodeScripts();
     focusEntityBlock(controller, entity, 1, 'micro');
     controller.handleLeftClick();
     assert.equal(controller.selectorMicroMode, false);

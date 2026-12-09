@@ -18,9 +18,9 @@ export interface EntityRunStatus {
 }
 
 export function entityRunStatus(entity: any, currentUserName: string | null = null, now = Date.now()): EntityRunStatus {
-  const running = entity.serverManaged && !entity.serverExecutesLocally
-    ? entity.serverDesiredRunState === 'running'
-    : !entity.isWrenchGrabbed && (entity.scriptStatus === 'running' || entity.isPhysicsSimulationEnabled?.() === true);
+  const running = entity.serverManaged
+    ? entity.serverDesiredRunState === 'running' && !entity.isWrenchGrabbed
+    : !entity.isWrenchGrabbed && entity.scriptStatus === 'running';
   if (entity.serverExecutionMode === 'hosted') {
     return { running, tone: 'hosted', icon: !running ? 'stop' : entity.serverHostingEnabled ? 'play' : 'pause',
       caption: 'Server hosting', text: running && entity.serverHostingEnabled
@@ -28,7 +28,7 @@ export function entityRunStatus(entity: any, currentUserName: string | null = nu
   }
   if (!running) return { running: false, tone: 'stopped', icon: 'stop', caption: '', text: 'Stopped' };
   if (entity.serverManaged && !entity.serverExecutesLocally
-    && !(Date.parse(entity.serverExecutionLeaseExpiresAt || '') > now)) {
+    && (entity.serverExecutionLeaseKind === 'physics' || !(Date.parse(entity.serverExecutionLeaseExpiresAt || '') > now))) {
     return { running: true, tone: 'waiting', icon: 'waiting', caption: 'Waiting for executor', text: 'Starting · waiting for an execution endpoint' };
   }
   const executor = entity.serverExecutorName || (entity.serverExecutesLocally ? currentUserName : null)

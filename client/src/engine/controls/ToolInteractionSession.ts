@@ -28,6 +28,7 @@ export interface ToolInteractionSessionPort {
   focusBlockPreview: PlayerController['focusBlockPreview'];
   handleBrushRightClick: PlayerController['handleBrushRightClick'];
   handleRunningEntityInteraction: PlayerController['handleRunningEntityInteraction'];
+  isEntityActivelySimulating?: PlayerController['isEntityActivelySimulating'];
   handleEntityPlaybackClick: PlayerController['handleEntityPlaybackClick'];
   tryClickRunningEntity: PlayerController['tryClickRunningEntity'];
   hoveredContraption: PlayerController['hoveredContraption'];
@@ -669,9 +670,13 @@ export class ToolInteractionSession {
     if (this.worldPickingSuspended) return false;
     if (this.host.hammerPlacementActive) return this.host.cancelHammerPlacement();
     if (this.host.ui?.tryOpenEntityContextMenuAtPointer?.(e)) return true;
-    // Every tool uses Wrench RMB actions when pointing at a running entity.
+    // Every tool uses Wrench RMB actions when pointing at a running or moving entity.
     const target = this.host.hoveredContraptionHit?.contraption || this.host.hoveredContraption;
-    if (this.activeTool === SpecialTool.WRENCH || this.host.handleRunningEntityInteraction(target)) {
+    const targetActivelySimulating = this.host.handleRunningEntityInteraction(target)
+      || (typeof this.host.isEntityActivelySimulating === 'function'
+        ? this.host.isEntityActivelySimulating(target)
+        : (!!target && typeof target.canEditInternalSelection === 'function' && !target.canEditInternalSelection()));
+    if (this.activeTool === SpecialTool.WRENCH || targetActivelySimulating) {
       if (!target) {
         this.host.ui?.showToast?.('Wrench: point at an entity to open its actions');
         return false;

@@ -28,17 +28,19 @@ numeric ceiling or used/total capacity. Assigned core IDs remain visible.
   slot remains occupied while its old process is killed/waited for before reuse.
   Core leases last 25 seconds, longer than the 15-second world lease and bounded
   10-second runtime IPC timeout. A dead coordinator cannot publish after lease expiry.
-- World members may host any unoccupied entity regardless of authorship. Only the
-  initiating account may change/stop its active paid hosting. A live browser executor
-  must Stop first; the initiating browser automatically Stops its own execution
-  before the confirmed handoff, but never stops another endpoint's execution.
+- World members may host any unoccupied entity (or preempt an active L1 `physics`
+  lease) regardless of authorship. Only the initiating account may change/stop its
+  active paid hosting. A live browser L2 `code` executor must Stop first; the initiating
+  browser automatically Stops its own execution before the confirmed handoff, but
+  never stops another endpoint's L2 execution.
 - Hosted capacity does not consume the browser's 8-per-executor / 64-per-world
   running allowance. Existing bounds remain: 512 blocks, 8 components, bounded
   local geometry/activity area, 36 scene entities and terrain/storage/script quotas.
 - Poses commit with billing and terrain state before 20 Hz realtime trajectory
   fanout. Other clients interpolate collidable proxies and do not compute scripts
   or physics for the hosted actor. Each core runs only its actor; independently
-  simulated neighbors' pose-only commits are not static-scene revision conflicts.
+  simulated neighbors' pose-only commits (including L1 `physics` neighbors) are not
+  static-scene revision conflicts.
 
 ## REST
 

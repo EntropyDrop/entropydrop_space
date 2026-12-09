@@ -648,6 +648,10 @@ export class ContraptionManager {
             }
           }
         }
+        if (!record.serverManaged && record.physicsSimulationEnabled === false) {
+          record.physicsSimulationEnabled = true;
+          migrated = true;
+        }
         const origin = new THREE.Vector3().fromArray(record.constructorOrigin || record.position || [0, 0, 0]);
         const contraption = this.buildFromSlot(record.slot, origin, record, false);
         if (contraption) {
@@ -1778,9 +1782,16 @@ export class ContraptionManager {
       options
     );
 
-    // New assemblies are ready to edit/carry until explicitly started. Keep
-    // callers' opt-in to running physics and the separate restoration path.
-    if (customOptions.physicsSimulationEnabled !== true) contraption.stopAllNodeScripts();
+    // New assemblies keep physics active automatically while scripts remain
+    // stopped until explicitly started.
+    if (customOptions.scriptRunning === true) {
+      contraption.enableAllNodeScripts();
+    } else {
+      contraption.stopAllNodeScripts({ resetDynamicPoses: true });
+    }
+    if (customOptions.physicsSimulationEnabled === false) {
+      contraption.setPhysicsSimulationEnabled(false);
+    }
 
     this.lastAssemblyDecorations = this.adoptTerrainDecorations(contraption, liftedDecorations);
     this.registerContraption(contraption);
@@ -1884,8 +1895,10 @@ export class ContraptionManager {
       contraption.serverCanControl = restoreState.serverCanControl === true;
       contraption.serverCanEdit = restoreState.serverCanEdit === true;
       contraption.serverExecutesLocally = restoreState.serverExecutesLocally === true;
+      contraption.serverExecutionLeaseKind = restoreState.serverExecutionLeaseKind || 'none';
       contraption.serverExecutionEpoch = Number(restoreState.serverExecutionEpoch) || 0;
       contraption.serverRevision = Number(restoreState.serverRevision) || 0;
+      contraption.serverAuthoredRevision = Number(restoreState.serverAuthoredRevision) || 0;
       contraption.serverPlaybackRevision = Number(restoreState.serverPlaybackRevision) || 0;
       contraption.serverDesiredRunState = restoreState.serverDesiredRunState || null;
       contraption.serverDefinitionDigest = restoreState.serverDefinitionDigest || null;
@@ -1923,14 +1936,21 @@ export class ContraptionManager {
       new THREE.Vector3().fromArray(snapshot.constructorOrigin).add(offset), {
         position: translate(snapshot.position),
         quaternion: snapshot.quaternion,
+        velocity: [0, 0, 0],
+        angularVelocity: [0, 0, 0],
         localCenter: snapshot.localCenter,
         rootPivotOverride: snapshot.rootPivotOverride,
         nodes: snapshot.nodes,
-        bodies: snapshot.bodies.map(body => ({ ...body, position: translate(body.position) })),
+        bodies: snapshot.bodies.map(body => ({
+          ...body,
+          position: translate(body.position),
+          velocity: [0, 0, 0],
+          angularVelocity: [0, 0, 0],
+        })),
         behaviorPrompt: snapshot.behaviorPrompt,
         agentInterpretation: snapshot.agentInterpretation,
         scriptStatus: 'stopped',
-        physicsSimulationEnabled: false
+        physicsSimulationEnabled: true
       });
   }
 
@@ -1967,7 +1987,9 @@ export class ContraptionManager {
 
     // Ensure running entities are stopped and reset to base rest pose before converting to voxels
     if (contraption.scriptStatus !== 'stopped') {
-      contraption.stopAllNodeScripts?.();
+      contraption.stopAllNodeScripts?.({ resetDynamicPoses: true });
+    } else {
+      contraption.resetConstructionPose?.();
     }
 
     const affectedChunks = new Set<Chunk>();

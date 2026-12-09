@@ -272,11 +272,11 @@ test('Wrench ignores running entities and lifts only after an explicit stop', as
   assert.equal(entity.isCollisionSimulationEnabled(), false);
   assert.ok(controller.wrenchGrab);
 
-  // Release grab: stops scripts, disables physics simulation, and restores collision
+  // Release grab: keeps scripts stopped, leaves physics active, and restores collision
   assert.equal(controller.releaseWrenchGrab(), true);
   assert.equal(controller.wrenchGrab, null);
   assert.equal(entity.scriptStatus, 'stopped');
-  assert.equal(entity.isPhysicsSimulationEnabled(), false, 'releasing left click disables physics simulation');
+  assert.equal(entity.isPhysicsSimulationEnabled(), true, 'releasing left click keeps decoupled physics simulation active');
   assert.equal(entity.isCollisionSimulationEnabled(), true, 'releasing left click restores collision simulation');
 
   // Right click opens entity action menu
@@ -479,10 +479,10 @@ test('Wrench grabs a stopped server entity without starting its scripts', async 
   assert.equal(actionResult.ok, false);
   assert.equal(entity.scriptStatus, 'stopped');
 
-  // Releasing grab keeps it stopped
+  // Releasing grab keeps scripts stopped while leaving local L0 physics active
   controller.releaseWrenchGrab();
   assert.equal(entity.scriptStatus, 'stopped');
-  assert.equal(entity.isPhysicsSimulationEnabled(), false);
+  assert.equal(entity.isPhysicsSimulationEnabled(), true);
   assert.equal(entity.serverDesiredRunState, 'stopped');
 });
 

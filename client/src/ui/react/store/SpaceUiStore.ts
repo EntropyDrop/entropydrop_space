@@ -186,6 +186,8 @@ export interface SelectorView {
   details: string;
   hasSelection: boolean;
   canAssemble: boolean;
+  canAssembleKinematic: boolean;
+  isSubContraptionAssembly: boolean;
   assembleLabel: string;
   canCopy: boolean;
   canModify: boolean;
@@ -347,6 +349,8 @@ const EMPTY_SELECTOR: SelectorView = {
   details: '',
   hasSelection: false,
   canAssemble: false,
+  canAssembleKinematic: false,
+  isSubContraptionAssembly: false,
   assembleLabel: 'Assemble (G)',
   canCopy: false,
   canModify: false,
@@ -1791,8 +1795,8 @@ export class SpaceUiStore {
     this.snapshot.sceneRenderer?.renderEntityPreview?.(contraption);
     if (!silent) {
       const message = value === 'play'
-        ? 'STARTED: entity physics active; component scripts running'
-        : 'STOPPED: physics disabled; PB defaults and construction pose restored';
+        ? 'STARTED: component scripts running'
+        : 'STOPPED: component scripts stopped; PB BodyConfig defaults restored';
       this.showToast(message);
     }
     if (value === 'play') {
@@ -2324,6 +2328,8 @@ export class SpaceUiStore {
         details: `Entity #${child.contraption.id} [${child.parentId}] · ${child.count} cells · confirm A/B before using selection actions${child.existingChildCount > 0 ? ` · ${child.existingChildCount} children attached` : ''}`,
         hasSelection: true,
         canAssemble: canDelete && !!child.ready,
+        canAssembleKinematic: false,
+        isSubContraptionAssembly: true,
         assembleLabel: 'Assemble Sub-Contraption (G)',
         canCopy: canDelete,
         canModify: canDelete,
@@ -2342,6 +2348,8 @@ export class SpaceUiStore {
           : `Entity #${contraption.id} [${rootId}] · stop the entity, then confirm A/B before using selection actions`,
         hasSelection: true,
         canAssemble: false,
+        canAssembleKinematic: false,
+        isSubContraptionAssembly: true,
         assembleLabel: 'Assemble Sub-Contraption (G)',
         canCopy: canDelete,
         canModify: canDelete,
@@ -2360,6 +2368,8 @@ export class SpaceUiStore {
           : 'confirm A/B before using selection actions'}`,
         hasSelection: true,
         canAssemble: canDelete,
+        canAssembleKinematic: false,
+        isSubContraptionAssembly: true,
         assembleLabel: 'Assemble Sub-Contraption (G)',
         canCopy: canDelete,
         canModify: canDelete,
@@ -2375,8 +2385,8 @@ export class SpaceUiStore {
       } else if (worldSelection.ready) {
         const bounds = contraptions.getSelectionBounds?.();
         details = bounds
-          ? `Box [2/2] · ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${worldSelection.count} cells) · G assemble · R copy · X cut · Del delete`
-          : `Box [2/2] · ${worldSelection.count} cells · G assemble · R copy · X cut · Del delete`;
+          ? `Box [2/2] · ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${worldSelection.count} cells) · G assemble · H kinematic · R copy · X cut · Del delete`
+          : `Box [2/2] · ${worldSelection.count} cells · G assemble · H kinematic · R copy · X cut · Del delete`;
       } else {
         details = `${isMicro ? 'Micro box' : 'Box'} [${worldSelection.pointCount}/2] · preview ${worldSelection.count} cells · need ${2 - worldSelection.pointCount} more clicks`;
       }
@@ -2387,6 +2397,8 @@ export class SpaceUiStore {
         details,
         hasSelection: true,
         canAssemble: canDelete && !!worldSelection.ready,
+        canAssembleKinematic: canDelete && !!worldSelection.ready,
+        isSubContraptionAssembly: false,
         assembleLabel: 'Assemble (G)',
         canCopy: canDelete,
         canModify: canDelete,
@@ -2401,10 +2413,12 @@ export class SpaceUiStore {
         shape,
         title: 'Selection Ready',
         details: bounds
-          ? `Region: ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${count} blocks) · G assemble · R copy · X cut`
-          : `Selected structure (${count} blocks) · G assemble · R copy · X cut`,
+          ? `Region: ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${count} blocks) · G assemble · H kinematic · R copy · X cut`
+          : `Selected structure (${count} blocks) · G assemble · H kinematic · R copy · X cut`,
         hasSelection: true,
         canAssemble: canDelete,
+        canAssembleKinematic: canDelete,
+        isSubContraptionAssembly: false,
         assembleLabel: 'Assemble (G)',
         canCopy: canDelete,
         canModify: canDelete,

@@ -225,7 +225,8 @@ test('installing a converted Entity keeps its hierarchy, authored size and exact
     }));
     assert.ok(actual.min.distanceTo(expected.min) < 1e-8);
     assert.ok(actual.max.distanceTo(expected.max) < 1e-8);
-    assert.equal(target.isPhysicsSimulationEnabled(), false);
+    assert.equal(target.scriptStatus, 'stopped');
+    assert.equal(target.isPhysicsSimulationEnabled(), true);
   } finally { target.dispose(); }
 });
 

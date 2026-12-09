@@ -217,7 +217,7 @@ export function EntityContextMenu() {
             aria-describedby="entity-body-type-tooltip">?</button>
           <div id="entity-body-type-tooltip" className="entity-body-type-tooltip" role="tooltip">
             <p><b>kinematic</b>: Moved by scripts; unaffected by gravity and forces. Collision-enabled movement is clipped against other entities.</p>
-            <p><b>dynamic</b>: Simulated by physics; responds to forces, and to gravity and collisions when enabled. Switching from kinematic enables gravity.</p>
+            <p><b>dynamic</b>: Simulated by physics automatically; responds immediately to forces, and to gravity and collisions when enabled. Switching from kinematic enables gravity.</p>
             <p>Applies to the entity's root body. Child bodies keep their own types.</p>
           </div>
         </div>
@@ -226,12 +226,13 @@ export function EntityContextMenu() {
         <EntityActionButton label="Start entity" caption="Start" icon={FaPlay} className="entity-action-start" disabled={busy || !canControl || status.running
           || (entity.serverExecutionMode === 'hosted' && !SPACE_HOSTING_UI_ENABLED)}
           title={entity.serverExecutionMode === 'hosted' && !SPACE_HOSTING_UI_ENABLED
-            ? 'Server hosting is currently unavailable' : 'Start entity · physics and scripts'}
+            ? 'Server hosting is currently unavailable' : 'Start entity · run component scripts'}
           onClick={() => void run('start')} />
         <EntityActionButton label="Stop entity" caption="Stop" icon={FaStop} className="entity-action-stop"
+          title="Stop entity · halt component scripts and restore BodyConfig defaults"
           disabled={busy || !canControl || !status.running} onClick={() => void run('stop')} />
         <EntityActionButton label="Reset entity rotation" caption="Reset rotation" icon={FaUndo} disabled={busy || !canResetRotation}
-          title={isHosted ? 'Hosted entities cannot be rotated from this client' : 'Stops execution and resets orientation while keeping position'}
+          title={isHosted ? 'Hosted entities cannot be rotated from this client' : 'Stops scripts and resets orientation and component poses while keeping position'}
           onClick={() => void run('reset-rotation')} />
         <EntityActionButton label="Disassemble entity" caption="Disassemble" icon={LiaObjectUngroupSolid} disabled={busy || !canDisassemble}
           title={isHosted ? 'Hosted entities cannot be disassembled from this client' : 'Align to the nearest grid orientation, then convert the entity to terrain voxels'}

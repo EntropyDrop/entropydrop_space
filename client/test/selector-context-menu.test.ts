@@ -237,6 +237,7 @@ test('Selector context menu exposes mode, every shape, rotation, and all selecti
   for (const action of [
     'rotateSelection',
     'assembleCurrentSelection',
+    'assembleKinematicSelection',
     'fillSelectionBlocks',
     'paintSelectionBlocks',
     'copySelectionSmart',
@@ -267,9 +268,13 @@ test('Selector UI enables every selection action only for confirmed A/B', () => 
 
   manager.setCornerA({ x: 1, y: 80, z: 1 });
   assert.equal(selector().canDelete, false, 'A alone leaves both Delete buttons disabled');
+  assert.equal(selector().canAssembleKinematic, false, 'A alone leaves kinematic assembly disabled');
 
   manager.setCornerB({ x: 2, y: 80, z: 1 });
   assert.equal(selector().canDelete, true, 'confirmed A/B enables both Delete buttons');
+  assert.equal(selector().canAssemble, true);
+  assert.equal(selector().canAssembleKinematic, true);
+  assert.equal(selector().isSubContraptionAssembly, false);
   store.showSelectorContextMenu();
   assert.equal(store.getSnapshot().selector.canDelete, true, 'opening the menu refreshes deletion readiness immediately');
 
@@ -278,4 +283,16 @@ test('Selector UI enables every selection action only for confirmed A/B', () => 
   assert.equal(selector().canModify, false, 'Fill and Paint also require A/B');
   assert.equal(selector().canCopy, false);
   assert.equal(selector().canAssemble, false);
+  assert.equal(selector().canAssembleKinematic, false);
+
+  controller.selectedBlockSelection = {
+    contraption: { id: 1, entityNodes: new Map([['root', {}]]) },
+    nodeId: 'root',
+    blocks: [{}],
+    confirmedRange: { pointA: { x: 0, y: 0, z: 0 }, pointB: { x: 0, y: 0, z: 0 } }
+  };
+  controller.canEditEntityInternals = () => true;
+  assert.equal(selector().isSubContraptionAssembly, true);
+  assert.equal(selector().canAssemble, true);
+  assert.equal(selector().canAssembleKinematic, false, 'entity internal selection hides standalone kinematic root assembly');
 });

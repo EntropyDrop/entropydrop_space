@@ -110,7 +110,9 @@ def pause(entity, reason):
     entity.hosting_core_id = None
     entity.hosting_reason = reason
     entity.desired_run_state = "stopped"
+    entity.execution_lease_kind = "none"
     entity.revision += 1
+    entity.authored_revision = entity.revision
 
 
 def charge_time(db, entity, user, elapsed_ms):
@@ -141,11 +143,13 @@ def scene_rows(db, world_id, chunks):
 
 
 def fingerprint(rows, actors=None):
-    # Independently simulated neighbours are collision replicas. Their routine
-    # pose commits must not invalidate/starve every other core in the same area.
-    # Static edits and the actor's own revision remain transactional fences.
+    # Independently simulated neighbours (L1 physics or L2 code) are collision
+    # replicas. Their routine pose commits must not invalidate/starve every
+    # other core in the same area. Static definition edits and the actor's own
+    # revision remain transactional fences.
     return [(str(e.id), bytes(e.content_digest).hex() if actors is not None
-             and str(e.id) not in actors and e.desired_run_state == 'running'
+             and str(e.id) not in actors
+             and (e.desired_run_state == 'running' or getattr(e, 'execution_lease_kind', 'none') == 'physics')
              else int(e.revision)) for e in rows]
 
 

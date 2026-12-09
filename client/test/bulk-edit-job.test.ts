@@ -201,9 +201,10 @@ test('large world assembly extracts through BulkEditJob and commits one complete
 
   assert.equal(manager.contraptions.length, 1);
   assert.equal(manager.contraptions[0].blocks.length, 2);
-  assert.equal(manager.contraptions[0].bodyType, 'kinematic');
-  assert.equal(manager.contraptions[0].useGravity, false);
-  assert.equal(manager.contraptions[0].isPhysicsSimulationEnabled(), false);
+  assert.equal(manager.contraptions[0].bodyType, 'dynamic');
+  assert.equal(manager.contraptions[0].useGravity, true);
+  assert.equal(manager.contraptions[0].scriptStatus, 'stopped');
+  assert.equal(manager.contraptions[0].isPhysicsSimulationEnabled(), true);
   assert.equal(manager.contraptions[0].canEditInternalSelection(), true);
   assert.match(controller.__toasts.at(-1), /2 blocks assembled.*press C/,
     'successful assembly must not be replaced by a missing programming target error');
@@ -211,6 +212,16 @@ test('large world assembly extracts through BulkEditJob and commits one complete
   assert.equal(world.getBlock(20, 80, 20), BlockTypes.AIR);
   assert.equal(world.getBlock(27, 87, 24), BlockTypes.AIR);
   assert.equal(controller.__progress.at(-1).phase, 'complete');
+
+  world.setBlock(20, 80, 20, BlockTypes.COLOR_BLOCK, false, 0xff0000);
+  world.setBlock(27, 87, 24, BlockTypes.COLOR_BLOCK, false, 0x00ff00);
+  manager.setCornerA({ x: 20, y: 80, z: 20 });
+  manager.setCornerB({ x: 27, y: 87, z: 24 });
+  assert.equal(controller.assembleSelectionKinematic(), true);
+  while (controller.bulkEditJob) controller.processBulkEditFrame(128, Infinity);
+  assert.equal(manager.contraptions.length, 2);
+  assert.equal(manager.contraptions[1].bodyType, 'kinematic');
+  assert.equal(manager.contraptions[1].useGravity, false);
 });
 
 test('large world assembly carries the decorations of the extracted voxels', () => {

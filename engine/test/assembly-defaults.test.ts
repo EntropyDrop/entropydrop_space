@@ -7,7 +7,7 @@ import type { ContraptionOptions } from '../src/contraption/EntityTypes.ts';
 
 const blocks = [{ localX: 0, localY: 0, localZ: 0, size: 1, block: 1, color: 0x123456 }];
 
-test('new assemblies default to stopped and kinematic while explicit body and gravity options are respected', t => {
+test('new assemblies default to stopped scripts, active physics, and kinematic while explicit body and gravity options are respected', t => {
   const manager = new ContraptionManager(new THREE.Scene(), null, null, null);
   manager.setEntityPersistenceMode('none');
   t.after(() => { for (const entity of manager.contraptions) entity.dispose(); });
@@ -24,42 +24,47 @@ test('new assemblies default to stopped and kinematic while explicit body and gr
     assert.equal(entity.bodyType, bodyType);
     assert.equal(entity.useGravity, useGravity);
     assert.equal(entity.scriptStatus, 'stopped');
-    assert.equal(entity.isPhysicsSimulationEnabled(), false);
+    assert.equal(entity.isPhysicsSimulationEnabled(), true);
     assert.equal(entity.isNodeScriptEnabled(), false);
     assert.equal(entity.canEditInternalSelection(), true);
     assert.equal(entity.collisionSimulationEnabled, true);
-    assert.ok([...entity.rigidBodies.values()].every(body => !body.simulationEnabled));
+    assert.ok([...entity.rigidBodies.values()].every(body => body.simulationEnabled));
     assert.equal(entity.serializeSubtree(entity.rootComponentId)!.bodyType, bodyType);
   }
 });
 
-test('assembly with code starts stopped unless explicitly opted into running, and streaming preserves that state', async t => {
+test('assembly with code starts with scripts stopped and physics active unless explicitly opted into running, and streaming preserves that state', async t => {
   const manager = new ContraptionManager(new THREE.Scene(), null, null, null);
   const restoredManager = new ContraptionManager(new THREE.Scene(), null, null, null);
   manager.setEntityPersistenceMode('none');
   restoredManager.setEntityPersistenceMode('none');
   t.after(() => { for (const entity of [...manager.contraptions, ...restoredManager.contraptions]) entity.dispose(); });
-  for (const physicsSimulationEnabled of [undefined, false, true]) {
+  for (const [options, expectedRunning, expectedPhysics] of [
+    [{}, false, true],
+    [{ scriptRunning: false }, false, true],
+    [{ scriptRunning: true }, true, true],
+    [{ physicsSimulationEnabled: false }, false, false],
+  ] as const) {
     const entity = manager.commitPreparedAssembly(blocks.map(block => ({ ...block })),
       new THREE.Vector3(0, 20, 0), ContraptionMode.PROGRAMMABLE,
-      { physicsSimulationEnabled, scriptCode: 'self.setSpinYAxisRPM(30);' })!;
+      { ...options, scriptCode: 'self.setSpinYAxisRPM(30);' })!;
     await entity.scriptRuntimeClient.ready();
-    const running = physicsSimulationEnabled === true;
-    assert.equal(entity.scriptStatus, running ? 'running' : 'stopped');
-    assert.equal(entity.isPhysicsSimulationEnabled(), running);
-    assert.equal(entity.isNodeScriptEnabled(), running);
+    assert.equal(entity.scriptStatus, expectedRunning ? 'running' : 'stopped');
+    assert.equal(entity.isPhysicsSimulationEnabled(), expectedPhysics);
+    assert.equal(entity.isNodeScriptEnabled(), expectedRunning);
     const record = manager.captureContraptionForStreaming(entity, { id: '0,0' });
     const restored = restoredManager.buildFromSlot(record.slot,
       new THREE.Vector3(...record.constructorOrigin), record, false)!;
     await restored.scriptRuntimeClient.ready();
-    assert.equal(restored.scriptStatus, running ? 'running' : 'stopped');
-    assert.equal(restored.isPhysicsSimulationEnabled(), running);
-    assert.equal(restored.isNodeScriptEnabled(), running);
+    assert.equal(restored.scriptStatus, expectedRunning ? 'running' : 'stopped');
+    assert.equal(restored.isPhysicsSimulationEnabled(), expectedPhysics);
+    assert.equal(restored.isNodeScriptEnabled(), expectedRunning);
     const initialRotation = restored.quaternion.clone();
-    if (!running) {
+    if (!expectedRunning) {
       restored.update(.05, null, {});
       assert.deepEqual(restored.quaternion.toArray(), initialRotation.toArray());
     }
+    restored.setPhysicsSimulationEnabled(true);
     restored.enableAllNodeScripts();
     restored.update(.05, null, {});
     assert.equal(restored.isPhysicsSimulationEnabled(), true);

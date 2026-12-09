@@ -46,7 +46,7 @@ import {
   validateEntityScriptSyntax
 } from '../scripting/EntityScriptRuntime.ts';
 import { PLAYER_MASS_KG } from '../physics/PlayerPhysics.ts';
-import { buildEntityVoxelIndexes, transformVoxelBounds, type ChunkedVoxelIndex, type IndexedVoxel } from '../physics/EntityVoxelIndex.ts';
+import { buildEntityVoxelIndexes, transformVoxelBounds, ChunkedVoxelIndex, type IndexedVoxel } from '../physics/EntityVoxelIndex.ts';
 import { collisionShapeSpans, collisionBoundsOverlap, type CollisionBounds, mergeCollisionCells, type CollisionBox, CollisionBoxIndex } from '../physics/CollisionGeometry.ts';
 import { decorationColumnBudget, isRotatedDecoration, splitCollisionBoxes, voxelizeDecoration } from '../physics/DecorationCollision.ts';
 import { createCollisionSampleTemplate, type CollisionSampleTemplate } from '../physics/CollisionSamples.ts';
@@ -425,9 +425,11 @@ export class Contraption {
   serverCanControl?: boolean;
   serverCanEdit?: boolean;
   serverExecutesLocally?: boolean;
+  serverExecutionLeaseKind?: 'none' | 'physics' | 'code';
   serverExecutionEpoch?: number;
   serverReplicaEpoch?: number;
   serverRevision?: number;
+  serverAuthoredRevision?: number;
   serverPlaybackRevision?: number;
   serverDesiredRunState?: 'running' | 'stopped' | null;
   serverDefinitionDigest?: string | null;
@@ -450,11 +452,12 @@ export class Contraption {
   glueHighlightEntries: Array<{ container: THREE.Group; role: string; cell: { x: number; y: number; z: number }; entityId: string }>;
   glueHighlightMaterials: { selectedLine: THREE.MeshStandardNodeMaterial } | null;
   glueHighlightGeometries: { boxGeometry: SelectionOutlineGeometry } | null;
-  focusHighlightEntries: Array<{ container: THREE.Group; ownerNode: EntityNode; isChild: boolean }> = [];
+  focusHighlightEntries: Array<{ container: THREE.Group; ownerNode: EntityNode; isChild: boolean; bounds?: NodeBlockBounds }> = [];
   focusHighlightGeometries: THREE.BufferGeometry[] = [];
   focusHighlightMaterials: Map<number, THREE.MeshStandardNodeMaterial> | null = null;
   focusedHighlightNodeId: string | null = null;
   nodeHighlightBox: THREE.Group | null;
+  nodeHighlightBounds: NodeBlockBounds | null = null;
   nodeHighlightGeometries: { box: SelectionOutlineGeometry } | null;
   nodeHighlightMaterials: { lineMat: THREE.MeshStandardNodeMaterial; pivotMat?: any } | null;
   subtreeHighlightBoxes: any[];
@@ -512,8 +515,10 @@ export class Contraption {
   private _collisionSurfaceEntries: Array<{ x: number; y: number; z: number; span: number; entityId: string }> | null = null;
   private _collisionSurfaceEntriesDirty: boolean = false;
   /** Voxel boxes merged per collision region; decoration footprints are kept apart. */
-  private voxelPhysicsBoxes!: CollisionBox[];
-  private voxelTerrainBoxes!: CollisionBox[];
+  private voxelPhysicsBoxes: CollisionBox[] = [];
+  private voxelTerrainBoxes: CollisionBox[] = [];
+  private dirtyCollisionRegions = new Set<string>();
+  private voxelCollisionRegionsAllDirty = false;
   /** Decoration footprints on the micro grid, per component (see DecorationCollision). */
   private decorationCollisionNodes = new Map<string, { values: DecorationDefinition[]; rotated: number;
     boxes: CollisionBox[]; index: CollisionBoxIndex<DecorationIndexBox> | null }>();
@@ -537,20 +542,65 @@ export class Contraption {
 
   /** Entity-entity colliders: merged voxel boxes, then decoration footprints. */
   get collisionPhysicsBoxes(): CollisionBox[] { return this.composeCollisionBoxes().physics; }
-  set collisionPhysicsBoxes(value: CollisionBox[]) { this.voxelPhysicsBoxes = value; }
+  set collisionPhysicsBoxes(value: CollisionBox[]) {
+    this.voxelCollisionRegionsAllDirty = false;
+    this.dirtyCollisionRegions.clear();
+    this.voxelPhysicsBoxes = value;
+  }
   /** Terrain colliders: merged surface voxel boxes, then decoration footprints
    * split into the same bounded pieces. */
   get collisionTerrainBoxes(): CollisionBox[] { return this.composeCollisionBoxes().terrain; }
-  set collisionTerrainBoxes(value: CollisionBox[]) { this.voxelTerrainBoxes = value; }
+  set collisionTerrainBoxes(value: CollisionBox[]) {
+    this.voxelCollisionRegionsAllDirty = false;
+    this.dirtyCollisionRegions.clear();
+    this.voxelTerrainBoxes = value;
+  }
 
   /** Full voxel volume, shared by resident rigid-body colliders across pose changes. */
   getVoxelPhysicsCollisionBoxes(): readonly CollisionBox[] {
+    this.flushVoxelCollisionRegions();
     return this.voxelPhysicsBoxes;
   }
 
   /** Keep the original array until the authored voxel collision is rebuilt. */
   getVoxelTerrainCollisionBoxes(): readonly CollisionBox[] {
+    this.flushVoxelCollisionRegions();
     return this.voxelTerrainBoxes;
+  }
+
+  /** Merge only collision regions modified since the last physics/terrain query. */
+  private flushVoxelCollisionRegions() {
+    if (!this.voxelCollisionRegionsAllDirty && this.dirtyCollisionRegions.size === 0) return;
+    if (this.voxelCollisionRegionsAllDirty) {
+      this.collisionRegionPhysicsBoxes.clear();
+      for (const [regKey, groupMap] of this.collisionRegionEntries) {
+        this.collisionRegionPhysicsBoxes.set(regKey, mergeCollisionCells([...groupMap.values()]));
+      }
+      this.collisionRegionTerrainBoxes.clear();
+      for (const [regKey, groupMap] of this.collisionRegionSurfaceEntries) {
+        this.collisionRegionTerrainBoxes.set(regKey, mergeCollisionCells([...groupMap.values()], 4 * MICRO_DIVISIONS));
+      }
+      this.voxelCollisionRegionsAllDirty = false;
+      this.dirtyCollisionRegions.clear();
+    } else {
+      for (const regKey of this.dirtyCollisionRegions) {
+        const regEntriesMap = this.collisionRegionEntries?.get(regKey);
+        if (regEntriesMap && regEntriesMap.size > 0) {
+          this.collisionRegionPhysicsBoxes.set(regKey, mergeCollisionCells([...regEntriesMap.values()]));
+        } else {
+          this.collisionRegionPhysicsBoxes.delete(regKey);
+        }
+        const regSurfaceMap = this.collisionRegionSurfaceEntries?.get(regKey);
+        if (regSurfaceMap && regSurfaceMap.size > 0) {
+          this.collisionRegionTerrainBoxes.set(regKey, mergeCollisionCells([...regSurfaceMap.values()], 4 * MICRO_DIVISIONS));
+        } else {
+          this.collisionRegionTerrainBoxes.delete(regKey);
+        }
+      }
+      this.dirtyCollisionRegions.clear();
+    }
+    this.voxelPhysicsBoxes = [...this.collisionRegionPhysicsBoxes.values()].flat();
+    this.voxelTerrainBoxes = [...this.collisionRegionTerrainBoxes.values()].flat();
   }
 
   /** Use the same bounded footprints as the terrain solver, independently of voxel edits. */
@@ -566,6 +616,7 @@ export class Contraption {
   }
 
   private composeCollisionBoxes() {
+    this.flushVoxelCollisionRegions();
     this.flushDecorationCollision();
     const decoration = this.decorationCollision;
     let composed = this.composedCollisionBoxes;
@@ -1585,7 +1636,7 @@ export class Contraption {
     this.compilePendingNodeScripts();
     this.latchedScriptCommands = [];
     this.setPhysicsSimulationEnabled(true);
-    if (this.compiledScript || this.compiledNodeScripts.size > 0) {
+    if (this.scriptStatus !== 'compiling' && this.scriptStatus !== 'error') {
       this.scriptStatus = 'running';
     }
     this.log(`[ON] All component scripts enabled`);
@@ -1611,12 +1662,18 @@ export class Contraption {
     this.log(`[OFF] All component scripts disabled`);
   }
 
+  hasRunnableScripts() {
+    return [...this.nodeScripts.values()].some(code => typeof code === 'string' && code.trim().length > 0);
+  }
+
   /**
    * Reset all component state: clear component-owned state and the script clock,
-   * stop child rotations, restore child transforms, and clear pending forces.
-   * Script content and component switches are preserved.
+   * stop child rotations, restore kinematic child transforms, and clear pending forces.
+   * When `preserveDynamicPoses` is true, live dynamic bodies retain their world poses
+   * and velocities so stopping scripts lets physics settle naturally.
    */
-  resetAllComponentState() {
+  resetAllComponentState(options: { preserveDynamicPoses?: boolean } = {}) {
+    const preserveDynamicPoses = options.preserveDynamicPoses === true;
     this.recentClickedBlockIds.clear();
     this.clearRuntimeDecorations();
     for (const state of this.componentVariables.values()) {
@@ -1626,6 +1683,7 @@ export class Contraption {
       node.localAngularVelocity.set(0, 0, 0);
       node.commandedThisFrame = false;
       if (node.parentId === null) continue;
+      if (preserveDynamicPoses && this.getRigidBody(node.id)?.type === BodyType.DYNAMIC) continue;
       node.localPosition.copy(node.initialLocalPosition ?? node.localPosition);
       node.localQuaternion.copy(node.initialLocalQuaternion ?? node.localQuaternion);
       node.group.position.copy(node.localPosition);
@@ -1636,6 +1694,7 @@ export class Contraption {
       body.appliedForces.set(0, 0, 0);
       body.appliedTorques.set(0, 0, 0);
       if (body.id === this.rootComponentId) continue;
+      if (preserveDynamicPoses && body.type === BodyType.DYNAMIC) continue;
       const node = this.entityNodes.get(body.id);
       if (!node) continue;
       body.position.copy(node.group.localToWorld(body.centerOfMassLocal.clone()));
@@ -1673,20 +1732,74 @@ export class Contraption {
     return true;
   }
 
-  /** The single implementation used by both the UI Stop button and root self.stop(). */
-  stopAllNodeScripts() {
-    // Freeze this entity before restoring its construction pose. The manager
-    // may already have prepared other entities for the current physics frame;
-    // body-level flags ensure this entity cannot receive a late impulse from
-    // that frame while its transforms are being reset.
-    this.setPhysicsSimulationEnabled(false);
+  /**
+   * Restore every child component to its authored construction-grid pose and
+   * zero residual body motion without disabling automatic physics simulation.
+   */
+  resetConstructionPose(options: { zeroRootVelocity?: boolean } = {}) {
+    this.restoreRuntimeBodyConfigDefaults({ preserveMotion: false });
+    for (const node of this.entityNodes.values()) {
+      node.localAngularVelocity.set(0, 0, 0);
+      node.commandedThisFrame = false;
+      if (node.parentId === null) continue;
+      node.localPosition.copy(node.initialLocalPosition ?? node.localPosition);
+      node.localQuaternion.copy(node.initialLocalQuaternion ?? node.localQuaternion);
+      node.group.position.copy(node.localPosition);
+      node.group.quaternion.copy(node.localQuaternion);
+    }
+    this.rootGroup.updateMatrixWorld(true);
+    if (options.zeroRootVelocity !== false) {
+      this.velocity.set(0, 0, 0);
+      this.angularVelocity.set(0, 0, 0);
+    }
+    this.appliedForces.set(0, 0, 0);
+    this.appliedTorques.set(0, 0, 0);
+    this.lastAppliedForce.set(0, 0, 0);
+    this.lastAppliedTorque.set(0, 0, 0);
+    for (const body of this.rigidBodies.values()) {
+      body.appliedForces.set(0, 0, 0);
+      body.appliedTorques.set(0, 0, 0);
+      if (body.id === this.rootComponentId) {
+        body.position.copy(this.position);
+        body.quaternion.copy(this.quaternion);
+        if (options.zeroRootVelocity !== false) {
+          body.velocity.set(0, 0, 0);
+          body.angularVelocity.set(0, 0, 0);
+        }
+      } else {
+        const node = this.entityNodes.get(body.id);
+        if (node) {
+          body.position.copy(node.group.localToWorld(body.centerOfMassLocal.clone()));
+          body.quaternion.copy(node.group.getWorldQuaternion(new THREE.Quaternion()));
+        }
+        body.velocity.set(0, 0, 0);
+        body.angularVelocity.set(0, 0, 0);
+      }
+      body.previousKinematicPosition.copy(body.position);
+      body.previousKinematicQuaternion.copy(body.quaternion);
+    }
+    this.physicsWakeVersion++;
+    this.updateTransform();
+    this.capturePreviousEntityTransforms();
+    this.invalidateCollisionPoseCache();
+    return true;
+  }
+
+  /** The single implementation used by both the UI Stop button and root self.stop().
+   * Stops component scripts and restores persisted BodyConfig defaults while
+   * keeping physics simulation active and decoupled from script execution. */
+  stopAllNodeScripts(options: { resetDynamicPoses?: boolean } = {}) {
+    const resetDynamicPoses = options.resetDynamicPoses === true;
     this.disableAllNodeScripts();
-    this.restoreRuntimeBodyConfigDefaults();
-    this.resetAllComponentState();
+    this.restoreRuntimeBodyConfigDefaults({ preserveMotion: !resetDynamicPoses });
+    this.resetAllComponentState({ preserveDynamicPoses: !resetDynamicPoses });
+    if (resetDynamicPoses) {
+      this.resetConstructionPose();
+    }
     this.scriptStatus = 'stopped';
-    this.setPhysicsSimulationEnabled(false);
     this.setCollisionSimulationEnabled(true);
-    this.log('[STOP] Entity physics disabled; component scripts stopped and runtime BodyConfig restored');
+    this.physicsWakeVersion++;
+    this.log('[STOP] Component scripts stopped and runtime BodyConfig restored; physics remains active');
     return true;
   }
 
@@ -1772,14 +1885,39 @@ export class Contraption {
     this.invalidateCollisionPoseCache();
   }
 
+  isConstructionPoseAligned(tolerance = 1e-3) {
+    for (const node of this.entityNodes.values()) {
+      if (node.parentId === null) continue;
+      if (node.initialLocalPosition && node.localPosition.distanceTo(node.initialLocalPosition) > tolerance) {
+        return false;
+      }
+      if (node.initialLocalQuaternion && 1 - Math.abs(node.localQuaternion.dot(node.initialLocalQuaternion)) > tolerance) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  isAtRestForEditing(maxLinearSpeed = 0.1, maxAngularSpeed = 0.1) {
+    if (this.isWrenchGrabbed) return false;
+    const maxLinSq = maxLinearSpeed * maxLinearSpeed;
+    const maxAngSq = maxAngularSpeed * maxAngularSpeed;
+    for (const body of this.rigidBodies.values()) {
+      if (body.type !== BodyType.DYNAMIC || body.simulationEnabled === false) continue;
+      if (body.velocity.lengthSq() > maxLinSq || body.angularVelocity.lengthSq() > maxAngSq) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
-   * Structural edits use authored node-local voxel coordinates. Only Stop
-   * restores every child to that construction pose; Individual code switches keep
-   * the current runtime pose and therefore is not safe for component/block
-   * selection.
+   * Structural edits operate in each component's live local frame. Code must be
+   * stopped and any live dynamic bodies must be at rest.
    */
   canEditInternalSelection() {
-    return this.scriptStatus === 'stopped' && !this.isPhysicsSimulationEnabled();
+    return this.scriptStatus === 'stopped'
+      && this.isAtRestForEditing();
   }
 
   /**
@@ -2306,9 +2444,10 @@ export class Contraption {
         if (!this.setNodeScript(script.id, script.code)) throw new Error('script_install_failed');
         this.setNodeScriptEnabled(script.id, script.enabled);
       }
-      // Structural edits are allowed only while stopped. Installing scripts
-      // must not implicitly start the target entity.
-      this.stopAllNodeScripts();
+      // Structural edits are allowed only while scripts are stopped. Installing
+      // scripts must not implicitly start the target entity's code.
+      this.stopAllNodeScripts({ resetDynamicPoses: true });
+      this.setPhysicsSimulationEnabled(previous.physicsSimulationEnabled);
       return Object.freeze({
         ok: true,
         rootId: installedRootId,
@@ -2562,10 +2701,23 @@ export class Contraption {
       if (constraint.bodyB === oldId) constraint.bodyB = cleanNewId;
     }
 
+    const wasSelected = this.selectedNodeId === oldId;
+    const wasFocused = this.focusedHighlightNodeId === oldId;
+    const renamedSubtreeIds = this.subtreeHighlightBoxes.length > 0
+      && this.subtreeHighlightBoxes.every(entry => typeof entry.nodeId === 'string')
+      && this.subtreeHighlightBoxes.some(entry => entry.nodeId === oldId)
+      ? this.subtreeHighlightBoxes.map(entry => entry.nodeId === oldId ? cleanNewId : entry.nodeId)
+      : null;
     this.rebuildEntityHierarchy();
-    if (this.selectedNodeId === oldId) {
-      this.selectedNodeId = cleanNewId;
+    if (wasSelected) {
       this.setHighlightedNode(cleanNewId);
+    }
+    if (wasFocused) {
+      this.setFocusHighlight(cleanNewId, true);
+      this.updateGlueSelectionPulse();
+    }
+    if (renamedSubtreeIds) {
+      this.highlightSubtree(renamedSubtreeIds);
     }
     return true;
   }
@@ -2750,32 +2902,18 @@ export class Contraption {
       }
     }
 
-    this.rebuildCollisionRegions();
+    this.voxelCollisionRegionsAllDirty = true;
+    this.dirtyCollisionRegions.clear();
     this.collisionCellCount = this.collisionCellMap.size;
     this.invalidateCollisionPoseCache?.();
   }
 
-  private rebuildCollisionRegions() {
-    this.collisionRegionPhysicsBoxes.clear();
-    for (const [regKey, groupMap] of this.collisionRegionEntries) {
-      this.collisionRegionPhysicsBoxes.set(regKey, mergeCollisionCells([...groupMap.values()]));
-    }
-    this.collisionRegionTerrainBoxes.clear();
-    for (const [regKey, groupMap] of this.collisionRegionSurfaceEntries) {
-      this.collisionRegionTerrainBoxes.set(regKey, mergeCollisionCells([...groupMap.values()], 4 * MICRO_DIVISIONS));
-    }
-
-    this.collisionPhysicsBoxes = [...this.collisionRegionPhysicsBoxes.values()].flat();
-    this.collisionTerrainBoxes = [...this.collisionRegionTerrainBoxes.values()].flat();
-  }
-
   updateCollisionIncremental(addedBlocks: RuntimeVoxel[] = [], removedBlocks: RuntimeVoxel[] = []) {
-    this.nodeBlockBoundsCache = null;
     if (!this.collisionEntryMap || !this.collisionCellMap || !this.collisionSurfaceSet || !this.collisionRegionEntries) {
       this.buildCollisionCells();
       return;
     }
-    const dirtyRegions = new Set<string>();
+    const dirtyRegions = this.dirtyCollisionRegions;
 
     for (const block of removedBlocks) {
       const size = block.size || 1;
@@ -2886,26 +3024,9 @@ export class Contraption {
       }
     }
 
-    for (const regKey of dirtyRegions) {
-      const regEntriesMap = this.collisionRegionEntries?.get(regKey);
-      if (regEntriesMap && regEntriesMap.size > 0) {
-        this.collisionRegionPhysicsBoxes.set(regKey, mergeCollisionCells([...regEntriesMap.values()]));
-      } else {
-        this.collisionRegionPhysicsBoxes.delete(regKey);
-      }
-      const regSurfaceMap = this.collisionRegionSurfaceEntries?.get(regKey);
-      if (regSurfaceMap && regSurfaceMap.size > 0) {
-        this.collisionRegionTerrainBoxes.set(regKey, mergeCollisionCells([...regSurfaceMap.values()], 4 * MICRO_DIVISIONS));
-      } else {
-        this.collisionRegionTerrainBoxes.delete(regKey);
-      }
-    }
-
     this._collisionCellsDirty = true;
     this._collisionEntriesDirty = true;
     this._collisionSurfaceEntriesDirty = true;
-    this.collisionPhysicsBoxes = [...this.collisionRegionPhysicsBoxes.values()].flat();
-    this.collisionTerrainBoxes = [...this.collisionRegionTerrainBoxes.values()].flat();
     this.collisionCellCount = this.collisionCellMap.size;
     this.invalidateCollisionPoseCache?.();
   }
@@ -2984,6 +3105,33 @@ export class Contraption {
       }
     }
     if (boundaryRemoved) {
+      if (this.pickingVoxelIndexes?.shape === this.collisionCellMap) {
+        let indexedCount = 0;
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (const idx of this.pickingVoxelIndexes.indexes.values()) {
+          indexedCount += idx.size;
+          if (idx.size === 0) continue;
+          const b = idx.bounds;
+          if (b.minX < minX) minX = b.minX;
+          if (b.minY < minY) minY = b.minY;
+          if (b.minZ < minZ) minZ = b.minZ;
+          if (b.maxX > maxX) maxX = b.maxX;
+          if (b.maxY > maxY) maxY = b.maxY;
+          if (b.maxZ > maxZ) maxZ = b.maxZ;
+        }
+        if (indexedCount === this.blocks.length) {
+          if (!Number.isFinite(minX)) {
+            minX = minY = minZ = 0;
+            maxX = maxY = maxZ = 1;
+          }
+          this.minLocal.set(minX, minY, minZ);
+          this.maxLocal.set(maxX, maxY, maxZ);
+          this.size.set(maxX - minX, maxY - minY, maxZ - minZ);
+          this.boundingRadius = this.size.length() / 2;
+          return;
+        }
+      }
       this.calculateBoundsAndCenter();
       return;
     }
@@ -3068,6 +3216,24 @@ export class Contraption {
         localAngularVelocity: node.localAngularVelocity?.clone()
       });
     }
+
+    const prevSelectedNodeId = this.selectedNodeId;
+    const prevFocusedNodeId = this.focusedHighlightNodeId;
+    const prevGlueSelection = this.glueHighlightEntries.length > 0
+      ? {
+        nodeId: this.glueHighlightEntries[0].entityId,
+        cellKeys: this.glueHighlightEntries.map(entry => `${entry.cell.x},${entry.cell.y},${entry.cell.z}`)
+      }
+      : null;
+    const prevSubtreeNodeIds = this.subtreeHighlightBoxes.length > 0
+      && this.subtreeHighlightBoxes.every(entry => typeof entry.nodeId === 'string')
+      ? this.subtreeHighlightBoxes.map(entry => entry.nodeId)
+      : [];
+
+    if (this.nodeHighlightBox) this.setHighlightedNode(null);
+    if (this.glueHighlightEntries.length > 0) this.clearGlueSelection();
+    else if (this.focusedHighlightNodeId || this.focusHighlightEntries.length > 0) this.clearFocusHighlight();
+    if (this.subtreeHighlightBoxes.length > 0) this.clearSubtreeHighlight();
 
     this.disposeGroupChildren(this.meshGroup);
     this.decorationGroups.clear();
@@ -3197,6 +3363,22 @@ export class Contraption {
     }
     // Refresh the root self API after rebuilding nodes because old node closures are stale.
     this.scriptApi = this.getComponentApi(this.rootComponentId);
+    if (this.isHighlighted || this.highlightBox) {
+      this.createHighlightBox();
+    }
+    if (prevSelectedNodeId && this.entityNodes.has(prevSelectedNodeId)) {
+      this.setHighlightedNode(prevSelectedNodeId);
+    }
+    if (prevGlueSelection && this.entityNodes.has(prevGlueSelection.nodeId)) {
+      this.setGlueSelection(prevGlueSelection.nodeId, prevGlueSelection.cellKeys);
+    } else if (prevFocusedNodeId && this.entityNodes.has(prevFocusedNodeId)) {
+      this.setFocusHighlight(prevFocusedNodeId, true);
+      this.updateGlueSelectionPulse();
+    }
+    if (prevSubtreeNodeIds.length > 0) {
+      const remaining = prevSubtreeNodeIds.filter(id => this.entityNodes.has(id));
+      if (remaining.length > 0) this.highlightSubtree(remaining);
+    }
   }
 
   rebuildRigidBodies(previousBodies: Map<string, EntityRigidBody> = new Map()) {
@@ -3506,12 +3688,14 @@ export class Contraption {
       }
     }
     body.type = type;
-    body.velocity.set(0, 0, 0);
-    body.angularVelocity.set(0, 0, 0);
+    if (!options.preserveMotion) {
+      body.velocity.set(0, 0, 0);
+      body.angularVelocity.set(0, 0, 0);
+      body.previousKinematicPosition.copy(body.position);
+      body.previousKinematicQuaternion.copy(body.quaternion);
+    }
     body.appliedForces.set(0, 0, 0);
     body.appliedTorques.set(0, 0, 0);
-    body.previousKinematicPosition.copy(body.position);
-    body.previousKinematicQuaternion.copy(body.quaternion);
     const node = this.entityNodes.get(id);
     if (node) node.bodyType = type;
     if (id === this.rootComponentId) {
@@ -3648,10 +3832,16 @@ export class Contraption {
     return enabled;
   }
 
-  restoreRuntimeBodyConfigDefaults() {
+  restoreRuntimeBodyConfigDefaults(options: { preserveMotion?: boolean } = {}) {
+    const preserveMotion = options.preserveMotion === true;
     for (const [id, defaults] of this.runtimeBodyConfigDefaults) {
       if (!this.getRigidBody(id)) continue;
-      this.setNodeBodyType(id, defaults.bodyType, { runtimeOnly: true, captureDefault: false, preserveGravity: true });
+      this.setNodeBodyType(id, defaults.bodyType, {
+        runtimeOnly: true,
+        captureDefault: false,
+        preserveGravity: true,
+        preserveMotion,
+      });
 
       const ownedBlocks = this.blocks.filter(block => (block.entityId || this.rootComponentId) === id);
       const configuredMass = normalizeBodyMass(defaults.mass);
@@ -3670,6 +3860,7 @@ export class Contraption {
       this.setNodeGravityEnabled(id, defaults.useGravity, { runtimeOnly: true, captureDefault: false });
       this.setNodeCollisionEnabled(id, defaults.collisionEnabled, { runtimeOnly: true, captureDefault: false });
     }
+    if (this.runtimeBodyConfigDefaults.size > 0) this.physicsWakeVersion++;
     this.runtimeBodyConfigDefaults.clear();
   }
 
@@ -3898,10 +4089,7 @@ export class Contraption {
       this.calculateBoundsAndCenter();
       this.voxelVolume = this.blocks.reduce((sum, block) => sum + Math.pow(block.size || 1, 3), 0);
       this.rebuildEntityHierarchy();
-      this.createHighlightBox();
-      if (this.selectedNodeId) {
-        this.setHighlightedNode(this.selectedNodeId);
-      }
+      if (!this.highlightBox) this.createHighlightBox();
       this.notifyBlocksChanged(type, nodeId, event);
       return;
     }
@@ -3920,7 +4108,13 @@ export class Contraption {
         } else {
           for (const key of targetNode.voxelChunks?.keys() || []) dirtyChunks.add(key);
         }
-        this.updateNodeChunkMeshes(targetNode, dirtyChunks);
+        this.updateNodeChunkMeshes(
+          targetNode,
+          dirtyChunks,
+          [],
+          [],
+          event?.cell ? [event.cell[0], event.cell[1], event.cell[2]] as const : null
+        );
       }
       this.notifyBlocksChanged(type, nodeId, event);
       return;
@@ -3943,10 +4137,16 @@ export class Contraption {
         }
       } else if (type === 'remove' && this.blocks.length === this.lastBlocksSet.size - 1 && event?.cell) {
         const [cx, cy, cz] = event.cell;
+        const microOffset = Array.isArray((event as any).microOffset) ? (event as any).microOffset : null;
+        const tx = cx + (microOffset ? Number(microOffset[0] || 0) * MICRO_SIZE : 0);
+        const ty = cy + (microOffset ? Number(microOffset[1] || 0) * MICRO_SIZE : 0);
+        const tz = cz + (microOffset ? Number(microOffset[2] || 0) * MICRO_SIZE : 0);
         const bSize = event.size || 1;
         for (const b of this.lastBlocksSet) {
-          if (Math.abs(b.localX - cx) < 1e-4 && Math.abs(b.localY - cy) < 1e-4 && Math.abs(b.localZ - cz) < 1e-4 &&
-            Math.abs((b.size || 1) - bSize) < 1e-4) {
+          if ((b.entityId || this.rootComponentId) === targetNodeId
+            && Math.abs(b.localX - tx) < 1e-4 && Math.abs(b.localY - ty) < 1e-4 && Math.abs(b.localZ - tz) < 1e-4
+            && Math.abs((b.size || 1) - bSize) < 1e-4
+            && !this.blocks.includes(b)) {
             removedBlocks.push(b);
             this.lastBlocksSet.delete(b);
             break;
@@ -3985,33 +4185,71 @@ export class Contraption {
       this.updateCollisionIncremental(addedBlocks, removedBlocks);
 
       if (this.collisionVoxelIndexes) {
-        for (const [entId, idx] of this.collisionVoxelIndexes.indexes) {
+        const addedByEnt = new Map<string, RuntimeVoxel[]>();
+        for (const b of addedBlocks) {
+          const entId = b.entityId || this.rootComponentId;
+          let list = addedByEnt.get(entId);
+          if (!list) addedByEnt.set(entId, list = []);
+          list.push(b);
+          if (!this.collisionVoxelIndexes.indexes.has(entId)) {
+            this.collisionVoxelIndexes.indexes.set(entId, new ChunkedVoxelIndex());
+          }
+        }
+        const removedByEnt = new Map<string, CollisionEntry[]>();
+        for (const { entry, entityId } of removedCollisionEntries) {
+          let list = removedByEnt.get(entityId);
+          if (!list) removedByEnt.set(entityId, list = []);
+          list.push(entry);
+        }
+        const touchedEnts = new Set<string>([...addedByEnt.keys(), ...removedByEnt.keys()]);
+        for (const entId of touchedEnts) {
+          const idx = this.collisionVoxelIndexes.indexes.get(entId);
+          if (!idx) continue;
+          const remList = removedByEnt.get(entId);
+          const addList = addedByEnt.get(entId);
           idx.batchUpdate(() => {
-            for (const { entry, entityId } of removedCollisionEntries) {
-              if (entityId === entId) idx.remove(entry);
-            }
-            for (const b of addedBlocks) {
-              if ((b.entityId || this.rootComponentId) !== entId) continue;
-              const span = Math.max(1, Math.round((b.size || 1) / MICRO_SIZE));
-              const x = Math.floor(b.localX / MICRO_SIZE + 1e-6);
-              const y = Math.floor(b.localY / MICRO_SIZE + 1e-6);
-              const z = Math.floor(b.localZ / MICRO_SIZE + 1e-6);
-              const entry = this.collisionEntryMap?.get(`${entId}:${x},${y},${z}:${span}`);
-              if (entry) idx.add(entry, x * MICRO_SIZE, y * MICRO_SIZE, z * MICRO_SIZE, span * MICRO_SIZE);
+            if (remList) for (const entry of remList) idx.remove(entry);
+            if (addList) {
+              for (const b of addList) {
+                const span = Math.max(1, Math.round((b.size || 1) / MICRO_SIZE));
+                const x = Math.floor(b.localX / MICRO_SIZE + 1e-6);
+                const y = Math.floor(b.localY / MICRO_SIZE + 1e-6);
+                const z = Math.floor(b.localZ / MICRO_SIZE + 1e-6);
+                const entry = this.collisionEntryMap?.get(`${entId}:${x},${y},${z}:${span}`);
+                if (entry) idx.add(entry, x * MICRO_SIZE, y * MICRO_SIZE, z * MICRO_SIZE, span * MICRO_SIZE);
+              }
             }
           });
         }
         this.collisionVoxelIndexes.shape = this.collisionCellMap;
       }
       if (this.pickingVoxelIndexes) {
-        for (const [entId, idx] of this.pickingVoxelIndexes.indexes) {
+        const addedByEnt = new Map<string, RuntimeVoxel[]>();
+        for (const b of addedBlocks) {
+          const entId = b.entityId || this.rootComponentId;
+          let list = addedByEnt.get(entId);
+          if (!list) addedByEnt.set(entId, list = []);
+          list.push(b);
+          if (!this.pickingVoxelIndexes.indexes.has(entId)) {
+            this.pickingVoxelIndexes.indexes.set(entId, new ChunkedVoxelIndex());
+          }
+        }
+        const removedByEnt = new Map<string, RuntimeVoxel[]>();
+        for (const b of removedBlocks) {
+          const entId = b.entityId || this.rootComponentId;
+          let list = removedByEnt.get(entId);
+          if (!list) removedByEnt.set(entId, list = []);
+          list.push(b);
+        }
+        const touchedEnts = new Set<string>([...addedByEnt.keys(), ...removedByEnt.keys()]);
+        for (const entId of touchedEnts) {
+          const idx = this.pickingVoxelIndexes.indexes.get(entId);
+          if (!idx) continue;
+          const remList = removedByEnt.get(entId);
+          const addList = addedByEnt.get(entId);
           idx.batchUpdate(() => {
-            for (const b of removedBlocks) {
-              if ((b.entityId || this.rootComponentId) === entId) idx.remove(b);
-            }
-            for (const b of addedBlocks) {
-              if ((b.entityId || this.rootComponentId) === entId) idx.add(b, b.localX, b.localY, b.localZ, b.size || 1);
-            }
+            if (remList) for (const b of remList) idx.remove(b);
+            if (addList) for (const b of addList) idx.add(b, b.localX, b.localY, b.localZ, b.size || 1);
           });
         }
         this.pickingVoxelIndexes.shape = this.collisionCellMap;
@@ -4019,6 +4257,7 @@ export class Contraption {
     }
 
     this.updateBoundsIncremental(addedBlocks, removedBlocks);
+    this.updateNodeBlockBoundsIncremental(addedBlocks, removedBlocks);
     for (const b of addedBlocks) this.voxelVolume += Math.pow(b.size || 1, 3);
     for (const b of removedBlocks) this.voxelVolume = Math.max(0, this.voxelVolume - Math.pow(b.size || 1, 3));
 
@@ -4059,13 +4298,133 @@ export class Contraption {
         if (node.parentId !== null) node.localAngularVelocity.set(0, 0, 0);
       }
     }
+    this.refreshActiveHighlights();
+    this.notifyBlocksChanged(type, nodeId, event);
+  }
+
+  private static sameNodeBounds(a: NodeBlockBounds | null | undefined, b: NodeBlockBounds | null | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return Math.abs(a.min[0] - b.min[0]) < 1e-6 && Math.abs(a.min[1] - b.min[1]) < 1e-6 && Math.abs(a.min[2] - b.min[2]) < 1e-6
+      && Math.abs(a.max[0] - b.max[0]) < 1e-6 && Math.abs(a.max[1] - b.max[1]) < 1e-6 && Math.abs(a.max[2] - b.max[2]) < 1e-6;
+  }
+
+  private updateNodeBlockBoundsIncremental(addedBlocks: RuntimeVoxel[] = [], removedBlocks: RuntimeVoxel[] = []) {
+    const cache = this.nodeBlockBoundsCache;
+    if (!cache || cache.blocks !== this.blocks) {
+      this.nodeBlockBoundsCache = null;
+      return;
+    }
+    for (let i = 0; i < removedBlocks.length; i++) {
+      const b = removedBlocks[i];
+      const owner = b.entityId || this.rootComponentId;
+      const bounds = cache.bounds.get(owner);
+      const size = b.size || 1;
+      if (!bounds
+        || Math.abs(b.localX - bounds.min[0]) < 1e-4 || Math.abs(b.localX + size - bounds.max[0]) < 1e-4
+        || Math.abs(b.localY - bounds.min[1]) < 1e-4 || Math.abs(b.localY + size - bounds.max[1]) < 1e-4
+        || Math.abs(b.localZ - bounds.min[2]) < 1e-4 || Math.abs(b.localZ + size - bounds.max[2]) < 1e-4) {
+        this.nodeBlockBoundsCache = null;
+        return;
+      }
+    }
+    for (let i = 0; i < addedBlocks.length; i++) {
+      const b = addedBlocks[i];
+      const owner = b.entityId || this.rootComponentId;
+      const size = b.size || 1;
+      const existing = cache.bounds.get(owner);
+      if (!existing) {
+        const minX = b.localX, minY = b.localY, minZ = b.localZ;
+        const maxX = b.localX + size, maxY = b.localY + size, maxZ = b.localZ + size;
+        cache.bounds.set(owner, Object.freeze({
+          min: Object.freeze([minX, minY, minZ]),
+          max: Object.freeze([maxX, maxY, maxZ]),
+          size: Object.freeze([maxX - minX, maxY - minY, maxZ - minZ]),
+          center: Object.freeze([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]),
+        }));
+      } else if (
+        b.localX < existing.min[0] || b.localY < existing.min[1] || b.localZ < existing.min[2]
+        || b.localX + size > existing.max[0] || b.localY + size > existing.max[1] || b.localZ + size > existing.max[2]
+      ) {
+        const minX = Math.min(existing.min[0], b.localX);
+        const minY = Math.min(existing.min[1], b.localY);
+        const minZ = Math.min(existing.min[2], b.localZ);
+        const maxX = Math.max(existing.max[0], b.localX + size);
+        const maxY = Math.max(existing.max[1], b.localY + size);
+        const maxZ = Math.max(existing.max[2], b.localZ + size);
+        cache.bounds.set(owner, Object.freeze({
+          min: Object.freeze([minX, minY, minZ]),
+          max: Object.freeze([maxX, maxY, maxZ]),
+          size: Object.freeze([maxX - minX, maxY - minY, maxZ - minZ]),
+          center: Object.freeze([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]),
+        }));
+      }
+    }
+    cache.length = this.blocks.length;
+  }
+
+  /** Rebuild any active entity/component bounding-box highlights whose bounds changed. */
+  refreshActiveHighlights() {
     if (this.isHighlighted || this.highlightBox) {
       this.createHighlightBox();
     }
     if (this.selectedNodeId) {
-      this.setHighlightedNode(this.selectedNodeId);
+      if (!this.entityNodes.has(this.selectedNodeId)) {
+        this.setHighlightedNode(null);
+      } else {
+        const nextBounds = this.getNodeBlocksBounds(this.selectedNodeId);
+        if (!Contraption.sameNodeBounds(this.nodeHighlightBounds, nextBounds)) {
+          this.setHighlightedNode(this.selectedNodeId);
+        }
+      }
     }
-    this.notifyBlocksChanged(type, nodeId, event);
+    if (this.focusedHighlightNodeId) {
+      if (!this.entityNodes.has(this.focusedHighlightNodeId)) {
+        this.clearFocusHighlight();
+      } else {
+        const subtreeIds = this.collectSubtreeNodeIds(this.focusedHighlightNodeId);
+        const expected = new Map<string, NodeBlockBounds>();
+        const rootBounds = this.getNodeBlocksBounds(this.focusedHighlightNodeId);
+        if (rootBounds) expected.set(this.focusedHighlightNodeId, rootBounds);
+        if (subtreeIds) {
+          for (const childId of subtreeIds) {
+            if (childId === this.focusedHighlightNodeId) continue;
+            const childBounds = this.getNodeBlocksBounds(childId);
+            if (childBounds) expected.set(childId, childBounds);
+          }
+        }
+        let unchanged = expected.size === this.focusHighlightEntries.length;
+        if (unchanged) {
+          for (const entry of this.focusHighlightEntries) {
+            if (!Contraption.sameNodeBounds(entry.bounds, expected.get(entry.ownerNode.id))) {
+              unchanged = false;
+              break;
+            }
+          }
+        }
+        if (!unchanged) {
+          this.setFocusHighlight(this.focusedHighlightNodeId, true);
+          this.updateGlueSelectionPulse();
+        }
+      }
+    }
+    if (this.subtreeHighlightBoxes.length > 0
+      && this.subtreeHighlightBoxes.every(entry => typeof entry.nodeId === 'string')) {
+      let needsRebuild = false;
+      for (const entry of this.subtreeHighlightBoxes) {
+        if (!this.entityNodes.has(entry.nodeId)
+          || !Contraption.sameNodeBounds(entry.bounds, this.getNodeBlocksBounds(entry.nodeId))) {
+          needsRebuild = true;
+          break;
+        }
+      }
+      if (needsRebuild) {
+        const remaining = this.subtreeHighlightBoxes
+          .map(entry => entry.nodeId)
+          .filter(id => this.entityNodes.has(id));
+        this.highlightSubtree(remaining);
+      }
+    }
   }
 
   /**
@@ -4090,29 +4449,49 @@ export class Contraption {
     const id = String(nodeId || this.rootComponentId);
     if (!this.nodeBlockBoundsCache || this.nodeBlockBoundsCache.blocks !== this.blocks
       || this.nodeBlockBoundsCache.length !== this.blocks.length) {
-      const ranges = new Map<string, CollisionBounds>();
-      for (const block of this.blocks) {
-        const owner = block.entityId || this.rootComponentId;
-        const size = block.size || 1;
-        const bounds = ranges.get(owner);
-        if (bounds) {
-          bounds.minX = Math.min(bounds.minX, block.localX);
-          bounds.minY = Math.min(bounds.minY, block.localY);
-          bounds.minZ = Math.min(bounds.minZ, block.localZ);
-          bounds.maxX = Math.max(bounds.maxX, block.localX + size);
-          bounds.maxY = Math.max(bounds.maxY, block.localY + size);
-          bounds.maxZ = Math.max(bounds.maxZ, block.localZ + size);
-        } else ranges.set(owner, { minX: block.localX, minY: block.localY, minZ: block.localZ,
-          maxX: block.localX + size, maxY: block.localY + size, maxZ: block.localZ + size });
-      }
       const bounds = new Map<string, NodeBlockBounds>();
-      for (const [owner, { minX, minY, minZ, maxX, maxY, maxZ }] of ranges) {
-        bounds.set(owner, Object.freeze({
-          min: Object.freeze([minX, minY, minZ]),
-          max: Object.freeze([maxX, maxY, maxZ]),
-          size: Object.freeze([maxX - minX, maxY - minY, maxZ - minZ]),
-          center: Object.freeze([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]),
-        }));
+      let builtFromIndex = false;
+      if (this.pickingVoxelIndexes?.shape === this.collisionCellMap) {
+        let indexedCount = 0;
+        for (const idx of this.pickingVoxelIndexes.indexes.values()) indexedCount += idx.size;
+        if (indexedCount === this.blocks.length) {
+          for (const [owner, idx] of this.pickingVoxelIndexes.indexes) {
+            if (idx.size === 0) continue;
+            const { minX, minY, minZ, maxX, maxY, maxZ } = idx.bounds;
+            bounds.set(owner, Object.freeze({
+              min: Object.freeze([minX, minY, minZ]),
+              max: Object.freeze([maxX, maxY, maxZ]),
+              size: Object.freeze([maxX - minX, maxY - minY, maxZ - minZ]),
+              center: Object.freeze([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]),
+            }));
+          }
+          builtFromIndex = true;
+        }
+      }
+      if (!builtFromIndex) {
+        const ranges = new Map<string, CollisionBounds>();
+        for (const block of this.blocks) {
+          const owner = block.entityId || this.rootComponentId;
+          const size = block.size || 1;
+          const range = ranges.get(owner);
+          if (range) {
+            range.minX = Math.min(range.minX, block.localX);
+            range.minY = Math.min(range.minY, block.localY);
+            range.minZ = Math.min(range.minZ, block.localZ);
+            range.maxX = Math.max(range.maxX, block.localX + size);
+            range.maxY = Math.max(range.maxY, block.localY + size);
+            range.maxZ = Math.max(range.maxZ, block.localZ + size);
+          } else ranges.set(owner, { minX: block.localX, minY: block.localY, minZ: block.localZ,
+            maxX: block.localX + size, maxY: block.localY + size, maxZ: block.localZ + size });
+        }
+        for (const [owner, { minX, minY, minZ, maxX, maxY, maxZ }] of ranges) {
+          bounds.set(owner, Object.freeze({
+            min: Object.freeze([minX, minY, minZ]),
+            max: Object.freeze([maxX, maxY, maxZ]),
+            size: Object.freeze([maxX - minX, maxY - minY, maxZ - minZ]),
+            center: Object.freeze([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]),
+          }));
+        }
       }
       this.nodeBlockBoundsCache = { blocks: this.blocks, length: this.blocks.length, bounds };
     }
@@ -4256,8 +4635,8 @@ export class Contraption {
     return false;
   }
 
-  setFocusHighlight(nodeId: string | null) {
-    if (nodeId === this.focusedHighlightNodeId) return;
+  setFocusHighlight(nodeId: string | null, force = false) {
+    if (!force && nodeId === this.focusedHighlightNodeId) return;
     this.clearFocusHighlight();
     if (!nodeId) return;
 
@@ -4269,21 +4648,14 @@ export class Contraption {
     this.focusHighlightMaterials = materials;
     this.focusHighlightGeometries = [];
 
-    const createBoxForBlocks = (ownerNode: EntityNode, blocks: readonly RuntimeVoxel[], isChild = false) => {
-      if (!blocks || blocks.length === 0) return;
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (const b of blocks) {
-        const s = b.size || 1;
-        minX = Math.min(minX, b.localX); minY = Math.min(minY, b.localY); minZ = Math.min(minZ, b.localZ);
-        maxX = Math.max(maxX, b.localX + s); maxY = Math.max(maxY, b.localY + s); maxZ = Math.max(maxZ, b.localZ + s);
-      }
-      const sx = maxX - minX;
-      const sy = maxY - minY;
-      const sz = maxZ - minZ;
-      const cx = (minX + maxX) / 2 - ownerNode.pivotLocal.x;
-      const cy = (minY + maxY) / 2 - ownerNode.pivotLocal.y;
-      const cz = (minZ + maxZ) / 2 - ownerNode.pivotLocal.z;
+    const createBoxForBounds = (ownerNode: EntityNode, bounds: NodeBlockBounds | null, isChild = false) => {
+      if (!bounds) return;
+      const sx = bounds.size[0];
+      const sy = bounds.size[1];
+      const sz = bounds.size[2];
+      const cx = bounds.center[0] - ownerNode.pivotLocal.x;
+      const cy = bounds.center[1] - ownerNode.pivotLocal.y;
+      const cz = bounds.center[2] - ownerNode.pivotLocal.z;
 
       const outlineGeometry = new SelectionOutlineGeometry(sx, sy, sz);
       this.focusHighlightGeometries.push(outlineGeometry);
@@ -4300,13 +4672,13 @@ export class Contraption {
       const outline = createSelectionOutline(outlineGeometry, material);
       outline.renderOrder = 23;
       container.add(outline);
+      hookSceneMaterials(container);
       ownerNode.group.add(container);
-      this.focusHighlightEntries.push({ container, ownerNode, isChild });
+      this.focusHighlightEntries.push({ container, ownerNode, isChild, bounds });
     };
 
     // 1. Focused node bounding box (non-descendant blocks of this node)
-    const focusedBlocks = this.blocks.filter(b => (b.entityId || this.rootComponentId) === nodeId);
-    createBoxForBlocks(node, focusedBlocks, false);
+    createBoxForBounds(node, this.getNodeBlocksBounds(nodeId), false);
 
     // 2. Descendants keep their absolute-depth colors while their outlines pulse.
     const subtreeIds = this.collectSubtreeNodeIds(nodeId);
@@ -4315,8 +4687,7 @@ export class Contraption {
         if (childId === nodeId) continue;
         const childNode = this.entityNodes.get(childId);
         if (!childNode) continue;
-        const childBlocks = this.blocks.filter(b => (b.entityId || this.rootComponentId) === childId);
-        createBoxForBlocks(childNode, childBlocks, true);
+        createBoxForBounds(childNode, this.getNodeBlocksBounds(childId), true);
       }
     }
   }
@@ -4404,8 +4775,8 @@ export class Contraption {
     buildNodeChunkMeshes(node, this.blocks, this.rootComponentId);
   }
 
-  updateNodeChunkMeshes(node: EntityNode, dirtyChunkKeys: Set<string>, addedBlocks: RuntimeVoxel[] = [], removedBlocks: RuntimeVoxel[] = []) {
-    updateNodeChunkMeshes(node, this.blocks, this.rootComponentId, dirtyChunkKeys, addedBlocks, removedBlocks);
+  updateNodeChunkMeshes(node: EntityNode, dirtyChunkKeys: Set<string>, addedBlocks: RuntimeVoxel[] = [], removedBlocks: RuntimeVoxel[] = [], dirtyColorCell: readonly [number, number, number] | null = null) {
+    updateNodeChunkMeshes(node, this.blocks, this.rootComponentId, dirtyChunkKeys, addedBlocks, removedBlocks, dirtyColorCell);
   }
 
   createHighlightBox() {
@@ -4425,7 +4796,8 @@ export class Contraption {
       (this.minLocal.y + this.maxLocal.y) / 2,
       (this.minLocal.z + this.maxLocal.z) / 2
     );
-    const boxOffset = currentCenter.sub(this.localCenter);
+    const rootPivot = this.entityNodes?.get(this.rootComponentId)?.pivotLocal || this.rootPivotOverride || this.localCenter;
+    const boxOffset = currentCenter.sub(rootPivot);
     const width = Math.max(0.1, this.size.x);
     const height = Math.max(0.1, this.size.y);
     const depth = Math.max(0.1, this.size.z);
@@ -4446,6 +4818,7 @@ export class Contraption {
     this.highlightBox = createSelectionOutline(geometry, createSelectionOutlineMaterial(COMPONENT_OUTLINE_COLORS[0], wasVisible ? 0.9 : 0));
     this.highlightBox.renderOrder = 30;
     this.highlightBox.position.copy(boxOffset);
+    hookSceneMaterials(this.highlightBox);
     this.rootGroup.add(this.highlightBox);
   }
 
@@ -4496,6 +4869,7 @@ export class Contraption {
         for (const m of Object.values(this.nodeHighlightMaterials)) (m as any)?.dispose?.();
       }
       this.nodeHighlightBox = null;
+      this.nodeHighlightBounds = null;
       this.nodeHighlightGeometries = null;
       this.nodeHighlightMaterials = null;
     }
@@ -4505,6 +4879,7 @@ export class Contraption {
     const built = this.buildNodeHighlightBox(nodeId);
     if (built) {
       this.nodeHighlightBox = built.group;
+      this.nodeHighlightBounds = built.bounds;
       this.nodeHighlightGeometries = built.geometries;
       this.nodeHighlightMaterials = built.materials;
     }
@@ -4633,26 +5008,14 @@ export class Contraption {
 
     materials.pivotMat = pivotMat;
 
-    const nodeBlocks = this.blocks.filter(b => (b.entityId || this.rootComponentId) === nodeId);
-    if (nodeBlocks.length > 0) {
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (const b of nodeBlocks) {
-        const s = b.size || 1;
-        minX = Math.min(minX, b.localX);
-        minY = Math.min(minY, b.localY);
-        minZ = Math.min(minZ, b.localZ);
-        maxX = Math.max(maxX, b.localX + s);
-        maxY = Math.max(maxY, b.localY + s);
-        maxZ = Math.max(maxZ, b.localZ + s);
-      }
-
-      const sx = maxX - minX;
-      const sy = maxY - minY;
-      const sz = maxZ - minZ;
-      const cx = (minX + maxX) / 2 - node.pivotLocal.x;
-      const cy = (minY + maxY) / 2 - node.pivotLocal.y;
-      const cz = (minZ + maxZ) / 2 - node.pivotLocal.z;
+    const bounds = this.getNodeBlocksBounds(nodeId);
+    if (bounds) {
+      const sx = bounds.size[0];
+      const sy = bounds.size[1];
+      const sz = bounds.size[2];
+      const cx = bounds.center[0] - node.pivotLocal.x;
+      const cy = bounds.center[1] - node.pivotLocal.y;
+      const cz = bounds.center[2] - node.pivotLocal.z;
 
       const box = new SelectionOutlineGeometry(sx, sy, sz);
       const lineMat = createSelectionOutlineMaterial(componentOutlineColor(this.entityNodes, nodeId));
@@ -4666,7 +5029,7 @@ export class Contraption {
 
     node.group.add(group);
 
-    return { group, geometries, materials };
+    return { group, geometries, materials, bounds };
   }
 
   // =========================================================================
@@ -5960,15 +6323,19 @@ export class Contraption {
       placeMicroZ = block.localZ + localNormal.z * MICRO_SIZE;
     } else {
       const rawBlockLocal = localPoint.clone().add(node.pivotLocal);
+      const clampMicro = (raw: number, base: number) => {
+        const offset = Math.max(0, Math.min(MICRO_DIVISIONS - 1, Math.floor((raw - base) * MICRO_DIVISIONS)));
+        return base + offset * MICRO_SIZE;
+      };
       placeMicroX = localNormal.x !== 0
         ? (localNormal.x > 0 ? block.localX + 1 : block.localX - MICRO_SIZE)
-        : Math.floor(rawBlockLocal.x * MICRO_DIVISIONS) / MICRO_DIVISIONS;
+        : clampMicro(rawBlockLocal.x, block.localX);
       placeMicroY = localNormal.y !== 0
         ? (localNormal.y > 0 ? block.localY + 1 : block.localY - MICRO_SIZE)
-        : Math.floor(rawBlockLocal.y * MICRO_DIVISIONS) / MICRO_DIVISIONS;
+        : clampMicro(rawBlockLocal.y, block.localY);
       placeMicroZ = localNormal.z !== 0
         ? (localNormal.z > 0 ? block.localZ + 1 : block.localZ - MICRO_SIZE)
-        : Math.floor(rawBlockLocal.z * MICRO_DIVISIONS) / MICRO_DIVISIONS;
+        : clampMicro(rawBlockLocal.z, block.localZ);
     }
 
     return {

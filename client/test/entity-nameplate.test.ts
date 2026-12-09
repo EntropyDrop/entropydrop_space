@@ -66,7 +66,13 @@ test('labels show names and local/remote executor names without confusing frozen
   assert.equal(entityRunStatus({ ...local, scriptStatus: 'stopped' }, 'Alice').text, 'Stopped');
   assert.equal(entityRunStatus({ ...local, isWrenchGrabbed: true }).running, false);
   assert.equal(entityRunStatus({ scriptStatus: 'stopped', isPhysicsSimulationEnabled: () => true }, 'Alice').text,
-    'Running · Alice', 'script-free entities still run physics');
+    'Stopped', 'decoupled physics stays active while script status is Stopped');
+  const remotePhysics = { ...local, scriptStatus: 'stopped', serverManaged: true, serverExecutesLocally: false,
+    serverDesiredRunState: 'stopped', serverExecutionLeaseKind: 'physics', serverExecutorName: 'Alice',
+    serverExecutionLeaseExpiresAt: new Date(20_000).toISOString() };
+  assert.equal(entityRunStatus(remotePhysics, 'Bob', 10_000).text, 'Stopped');
+  assert.equal(entityRunStatus({ ...remotePhysics, serverDesiredRunState: 'running' }, 'Bob', 10_000).text,
+    'Starting · waiting for an execution endpoint');
   const remote = { ...local, scriptStatus: 'stopped', serverManaged: true, serverExecutesLocally: false,
     serverDesiredRunState: 'running', serverOwnerName: 'Alice', serverExecutorName: 'Alice',
     serverExecutionLeaseExpiresAt: new Date(20_000).toISOString() };

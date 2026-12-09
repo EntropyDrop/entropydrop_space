@@ -155,6 +155,7 @@ export class PlayerController {
       set focusBlockPreview(value) { host.focusBlockPreview = value; },
       get handleBrushRightClick() { return host.handleBrushRightClick.bind(host); },
       get handleRunningEntityInteraction() { return host.handleRunningEntityInteraction.bind(host); },
+      get isEntityActivelySimulating() { return host.isEntityActivelySimulating.bind(host); },
       get handleEntityPlaybackClick() { return host.handleEntityPlaybackClick.bind(host); },
       get tryClickRunningEntity() { return host.tryClickRunningEntity.bind(host); },
       get hoveredContraption() { return host.hoveredContraption; },
@@ -1177,12 +1178,27 @@ export class PlayerController {
         this.openCodeEditorForTarget();
         break;
 
-      case 'KeyG': // G key: create child from block selection (selector) / assemble selection
-        if ((this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE) &&
-          this.selectedBlockSelection) {
-          this.createChildFromSelectedBlocks();
-        } else {
-          this.assembleSelection();
+      case 'KeyG': // G key: create child from block selection (selector) / assemble dynamic contraption
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          if ((this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE) &&
+            this.selectedBlockSelection) {
+            this.createChildFromSelectedBlocks();
+          } else {
+            this.assembleSelection();
+          }
+        }
+        break;
+
+      case 'KeyH': // H key: assemble kinematic contraption (or child sub-contraption; yields to vehicle scripts while driving)
+        if (!this.isDriving && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (!e.repeat) {
+            if ((this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE) &&
+              this.selectedBlockSelection) {
+              this.createChildFromSelectedBlocks();
+            } else {
+              this.assembleSelectionKinematic();
+            }
+          }
         }
         break;
 
@@ -1677,8 +1693,12 @@ export class PlayerController {
   }
 
   canEditEntityInternals(contraption: Contraption | null) {
-    return !!contraption && (contraption.serverManaged !== true || contraption.serverCanEdit === true)
-      && !this.isEntityRunning(contraption);
+    if (!contraption) return false;
+    if (contraption.serverManaged === true && contraption.serverCanEdit !== true) return false;
+    if (this.isEntityRunning(contraption)) return false;
+    return typeof contraption.canEditInternalSelection === 'function'
+      ? contraption.canEditInternalSelection()
+      : contraption.scriptStatus === 'stopped';
   }
 
   /** A preselected subtree or Shift-picked cells are not a confirmed A/B box. */
@@ -1787,16 +1807,25 @@ export class PlayerController {
   }
 
   /**
-   * True while an entity still simulates scripts or physics, i.e. it must be
-   * stopped before its construction grid becomes selectable.
+   * True while an entity is running component scripts. Physics runs
+   * automatically even while scripts are stopped.
    */
   isEntityRunning(contraption: Contraption | null | undefined) {
     if (!contraption) return false;
-    if (contraption.serverManaged === true && contraption.serverDesiredRunState === 'running') return true;
-    if (typeof contraption.canEditInternalSelection === 'function') {
-      return !contraption.canEditInternalSelection();
+    if (contraption.serverManaged === true && contraption.serverDesiredRunState != null) {
+      return contraption.serverDesiredRunState === 'running';
     }
-    return contraption.scriptStatus !== 'stopped';
+    return contraption.scriptStatus === 'running' || contraption.scriptStatus === 'compiling';
+  }
+
+  /** True while scripts are running or dynamic bodies are actively moving. */
+  isEntityActivelySimulating(contraption: Contraption | null | undefined) {
+    if (!contraption) return false;
+    if (this.isEntityRunning(contraption)) return true;
+    if (this.activeWrenchGizmoDrag?.contraption === contraption || this.wrenchGrab?.contraption === contraption) {
+      return false;
+    }
+    return typeof contraption.canEditInternalSelection === 'function' && !contraption.canEditInternalSelection();
   }
 
   /**
@@ -4462,7 +4491,7 @@ export class PlayerController {
 
   private renderWrenchPivotTarget() {
     const target = this.wrenchPivotTarget;
-    if (!target?.position || this.isEntityRunning(target.contraption)) {
+    if (!target?.position || this.isEntityActivelySimulating(target.contraption)) {
       this.clearWrenchPivotDisplay();
       return false;
     }
@@ -4484,7 +4513,7 @@ export class PlayerController {
   }
 
   updateWrenchGizmoPointerHover(e: MouseEvent) {
-    if (this.worldPickingSuspended || this.isEntityRunning(this.wrenchPivotTarget?.contraption)) {
+    if (this.worldPickingSuspended || this.isEntityActivelySimulating(this.wrenchPivotTarget?.contraption)) {
       this.clearWrenchPivotDisplay();
       return null;
     }
@@ -4525,11 +4554,11 @@ export class PlayerController {
       return null;
     }
 
-    if (this.isEntityRunning(entityHit?.contraption)) {
+    if (this.isEntityActivelySimulating(entityHit?.contraption)) {
       this.clearWrenchPivotDisplay();
       return null;
     }
-    if (this.isEntityRunning(this.wrenchPivotTarget?.contraption)) this.clearWrenchPivotDisplay();
+    if (this.isEntityActivelySimulating(this.wrenchPivotTarget?.contraption)) this.clearWrenchPivotDisplay();
 
     if (this.activeWrenchGizmoDrag) {
       const active = this.refreshWrenchPivotTargetPose();
@@ -4590,8 +4619,7 @@ export class PlayerController {
 
   private beginWrenchManipulation(contraption: Contraption, simulationEnabled: boolean, updateServerRunState = true) {
     this.releaseWrenchGrab();
-    const wasRunning = contraption.scriptStatus !== 'stopped'
-      || contraption.isPhysicsSimulationEnabled?.() !== false;
+    const wasRunning = this.isEntityRunning(contraption);
     contraption.isWrenchGrabbed = true;
     // Fence remote downloads that began before this manual edit, including
     // replies arriving after the mouse has already been released.
@@ -4605,7 +4633,7 @@ export class PlayerController {
     } else {
       contraption.stopAllNodeScripts?.();
     }
-    if (contraption.serverManaged === true && updateServerRunState) {
+    if (contraption.serverManaged === true && updateServerRunState && contraption.serverDesiredRunState === 'running') {
       contraption.serverDesiredRunState = 'stopped';
       this.requestServerEntityRunState(contraption, 'stopped', { silent: true });
     }
@@ -4967,7 +4995,10 @@ export class PlayerController {
     const wasActive = !!this.wrenchGrab;
     if (this.wrenchGrab?.contraption) {
       const contraption = this.wrenchGrab.contraption;
+      const originalBodyType = this.wrenchGrab.originalBodyType;
+      const grabbedBodyId = this.wrenchGrab.bodyId;
       contraption.isWrenchGrabbed = false;
+      contraption.updateTransform?.();
       if (contraption.scriptStatus !== 'stopped') {
         this.performBasicAction({
           domain: ActionDomain.ENTITY,
@@ -4975,9 +5006,9 @@ export class PlayerController {
           target: { contraption }
         });
       } else {
-        contraption.stopAllNodeScripts?.();
+        contraption.restoreRuntimeBodyConfigDefaults?.({ preserveMotion: false });
       }
-      if (contraption.serverManaged === true) {
+      if (contraption.serverManaged === true && contraption.serverDesiredRunState === 'running') {
         contraption.serverDesiredRunState = 'stopped';
         this.requestServerEntityRunState(contraption, 'stopped', { silent: true });
       }
@@ -4987,14 +5018,19 @@ export class PlayerController {
       }
       contraption.velocity?.set?.(0, 0, 0);
       contraption.angularVelocity?.set?.(0, 0, 0);
-      if (this.wrenchGrab?.originalBodyType === BodyType.KINEMATIC) {
+      if (originalBodyType === BodyType.KINEMATIC) {
         contraption.setNodeBodyType?.(
-          this.wrenchGrab.bodyId,
+          grabbedBodyId,
           BodyType.KINEMATIC,
           { runtimeOnly: true, captureDefault: false }
         );
       }
-      contraption.setPhysicsSimulationEnabled?.(false);
+      const isRemoteReplica = contraption.serverManaged === true
+        && contraption.serverExecutesLocally !== true
+        && (contraption.serverExecutionMode === 'hosted'
+          || contraption.serverExecutionLeaseKind === 'code'
+          || contraption.serverExecutionLeaseKind === 'physics');
+      contraption.setPhysicsSimulationEnabled?.(!isRemoteReplica);
       // A stopped network replica receives no further local history updates.
       contraption.capturePreviousEntityTransforms?.();
       if (typeof contraption.setCollisionSimulationEnabled === 'function') {
@@ -5029,11 +5065,7 @@ export class PlayerController {
     if (contraption.serverManaged === true) {
       return this.requestServerEntityRunState(contraption, 'running');
     }
-    const hasRunnableCode = !!contraption.compiledScript || (contraption.compiledNodeScripts?.size || 0) > 0;
-    const isAlreadyRunning = contraption.isPhysicsSimulationEnabled?.() !== false &&
-      (hasRunnableCode ? contraption.scriptStatus === 'running' : true);
-
-    if (isAlreadyRunning && contraption.scriptStatus !== 'stopped') {
+    if (contraption.scriptStatus === 'running') {
       this.ui?.showToast?.(`Entity #${contraption.id} is already running`);
       return true;
     }
@@ -5086,7 +5118,9 @@ export class PlayerController {
       this.ui?.showToast?.('Wrench: point at an entity to start or stop it');
       return false;
     }
-    const shouldStart = contraption.isPhysicsSimulationEnabled?.() === false;
+    const shouldStart = contraption.serverManaged === true && contraption.serverDesiredRunState == null
+      ? contraption.isPhysicsSimulationEnabled?.() === false
+      : !this.isEntityRunning(contraption);
     if (contraption.serverManaged === true) {
       return this.requestServerEntityRunState(contraption, shouldStart ? 'running' : 'stopped');
     }
@@ -5155,9 +5189,16 @@ export class PlayerController {
     contraption.quaternion.copy(nextRotation);
     contraption.velocity?.set?.(0, 0, 0);
     contraption.angularVelocity?.set?.(0, 0, 0);
+    contraption.resetConstructionPose?.();
     contraption.syncAllBodyTransforms?.();
     contraption.updateTransform?.();
     contraption.isWrenchGrabbed = false;
+    const isRemoteReplica = contraption.serverManaged === true
+      && contraption.serverExecutesLocally !== true
+      && (contraption.serverExecutionMode === 'hosted'
+        || contraption.serverExecutionLeaseKind === 'code'
+        || contraption.serverExecutionLeaseKind === 'physics');
+    contraption.setPhysicsSimulationEnabled?.(!isRemoteReplica);
     if (typeof contraption.setCollisionSimulationEnabled === 'function') {
       contraption.setCollisionSimulationEnabled(true);
     } else {
@@ -6677,23 +6718,38 @@ export class PlayerController {
       }
       return result?.child || null;
     }
+    const assemblyOptions: ContraptionOptions = { bodyType: BodyType.DYNAMIC, ...customOptions };
     if (this.contraptions.getSelectionBlockCount?.() > BULK_EDIT_THRESHOLD) {
-      return this.startLargeWorldAssembly(mode, customOptions);
+      return this.startLargeWorldAssembly(mode, assemblyOptions);
     }
     const actionResult = this.performBasicAction({
       domain: ActionDomain.SELECTION,
       action: 'assemble',
       mode,
-      options: customOptions
+      options: assemblyOptions
     });
     const contraption = actionResult.entity;
     if (contraption) this.showAssemblyToast(contraption);
     return contraption || null;
   }
 
+  assembleSelectionKinematic(mode = ContraptionMode.PROGRAMMABLE, customOptions: ContraptionOptions = {}) {
+    if (this.bulkEditJob) {
+      this.ui?.showToast?.(`Please wait for ${this.bulkEditJob.label.toLowerCase()} to finish`);
+      return null;
+    }
+    const hasChildSelection = Boolean(this.selectedBlockSelection || this.contraptions?.hasChildSelection?.() === true);
+    if (!this.requireConfirmedSelection(hasChildSelection ? 'assembling a sub-contraption' : 'assembling')) return null;
+    if (this.selectedBlockSelection) {
+      return this.createChildFromSelectedBlocks();
+    }
+    return this.assembleSelection(mode, { ...customOptions, bodyType: BodyType.KINEMATIC });
+  }
+
   private showAssemblyToast(contraption: Contraption) {
     const decorations = this.contraptions.lastAssemblyDecorations ?? { placed: 0, skipped: 0 };
-    this.ui?.showToast?.(`${contraption.blocks.length} blocks assembled into a contraption · aim at it and press C to open the editor`
+    const bodyLabel = contraption.bodyType === BodyType.KINEMATIC ? 'kinematic contraption' : 'dynamic contraption';
+    this.ui?.showToast?.(`${contraption.blocks.length} blocks assembled into a ${bodyLabel} · aim at it and press C to open the editor`
       + (decorations.placed ? ` · ${decorations.placed} decoration(s) carried over` : '')
       + (decorations.skipped ? ` · ${decorations.skipped} decoration(s) dropped (entity limit ${MAX_ENTITY_DECORATIONS})` : ''),
       decorations.skipped ? { tone: 'warning' } : undefined);
@@ -6952,7 +7008,7 @@ export class PlayerController {
     }
 
     if (this.hoveredContraption) {
-      if (this.isEntityRunning(this.hoveredContraption)
+      if (this.isEntityActivelySimulating(this.hoveredContraption)
         || this.activeTool === SpecialTool.WRENCH || this.activeTool === SpecialTool.MODELING) {
         this.hoveredContraption.setHighlighted(false);
         this.hoveredContraption.clearFocusHighlight();
@@ -7108,7 +7164,7 @@ export class PlayerController {
       const hit = this.hoveredContraptionHit;
       const contraption = hit.contraption;
       if (contraption) {
-        if (this.isEntityRunning(contraption)) return null;
+        if (this.isEntityActivelySimulating(contraption)) return null;
         const nodeId = hit.entityId ?? (typeof contraptionRootId === 'function' ? contraptionRootId(contraption) : (contraption.rootComponentId || 'root'));
         const targetNodeId = hit.block?.entityId || nodeId;
         const focusNode = contraption.entityNodes?.get?.(targetNodeId)
@@ -7247,7 +7303,7 @@ export class PlayerController {
     if (this.hoveredContraptionHit) {
       const hit = this.hoveredContraptionHit;
       const contraption = hit.contraption;
-      if (this.isEntityRunning(contraption)) return;
+      if (this.isEntityActivelySimulating(contraption)) return;
       const nodeId = hit.entityId ?? contraptionRootId(contraption);
       const cellOrigin = hit.cell && typeof contraption.entityLocalToWorld === 'function'
         ? contraption.entityLocalToWorld(

@@ -130,6 +130,7 @@ class CheckpointBrowserWorldEntityRequest(StrictEntityModel):
     desired_run_state: Literal["running", "stopped"]
     execution_instance_id: uuid.UUID | None = None
     execution_epoch: StrictInt | None = Field(default=None, ge=1)
+    release_execution_lease: StrictBool = False
 
 
 class StopEntityPose(StrictEntityModel):
@@ -153,6 +154,8 @@ class SetWorldEntityRunStateRequest(StrictEntityModel):
     execution_instance_id: uuid.UUID | None = None
     execution_epoch: StrictInt | None = Field(default=None, ge=1)
     stop_pose: StopEntityPose | None = None
+    retain_physics_lease: StrictBool = False
+    reset_pose: StrictBool = False
 
 
 PROTOBUF_CONTENT_TYPE = "application/x-protobuf"
@@ -271,6 +274,7 @@ async def create_browser_world_entity_request(request: Request) -> CreateBrowser
         "snapshot": _envelope_snapshot(envelope.snapshot_json),
         "position": _envelope_position(envelope),
         "desired_run_state": _envelope_run_state(envelope.desired_run_state),
+        "release_execution_lease": bool(envelope.release_execution_lease),
     })
 
 
@@ -290,6 +294,7 @@ async def checkpoint_browser_world_entity_request(request: Request) -> Checkpoin
         "snapshot": _envelope_snapshot(envelope.snapshot_json),
         "position": _envelope_position(envelope),
         "desired_run_state": _envelope_run_state(envelope.desired_run_state),
+        "release_execution_lease": bool(envelope.release_execution_lease),
     })
 
 
@@ -580,7 +585,15 @@ def _upserted_voxel(
 
 class ClaimEntityExecutionLeasesRequest(StrictEntityModel):
     instance_id: uuid.UUID
-    entity_ids: list[uuid.UUID] = Field(min_length=1, max_length=SPACE_ENTITY_MAX_AOI_RESULTS)
+    entity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=SPACE_ENTITY_MAX_AOI_RESULTS)
+    physics_entity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=SPACE_ENTITY_MAX_AOI_RESULTS)
+    release_entity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=SPACE_ENTITY_MAX_AOI_RESULTS)
+
+    @model_validator(mode="after")
+    def require_any_target(self):
+        if not self.entity_ids and not self.physics_entity_ids and not self.release_entity_ids:
+            raise ValueError("Supply at least one entity ID to claim or release")
+        return self
 
 
 @dataclass(frozen=True)
@@ -731,12 +744,14 @@ def _browser_request_digest(
     snapshot_digest: bytes,
     position: EntityPosition,
     desired_run_state: str,
+    release_execution_lease: bool = False,
 ) -> bytes:
     canonical = {
         "definition_digest": definition_digest.hex() if definition_digest else None,
         "snapshot_digest": snapshot_digest.hex(),
         "position": position.model_dump(),
         "desired_run_state": desired_run_state,
+        **({"release_execution_lease": True} if release_execution_lease else {}),
     }
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode()).digest()
 
@@ -912,6 +927,62 @@ def _enforce_running_entity_quota(
         })
 
 
+def _enforce_physics_lease_quota(
+    db: Session,
+    world: models.SpaceWorld,
+    user: models.User,
+    position: EntityPosition,
+    *,
+    exclude_entity_id: str | None = None,
+    now: datetime.datetime | None = None,
+) -> None:
+    if user.is_admin:
+        return
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    physics_active = db.query(models.SpaceWorldEntity).filter(
+        models.SpaceWorldEntity.world_id == str(world.id),
+        models.SpaceWorldEntity.execution_mode == "browser",
+        models.SpaceWorldEntity.desired_run_state == "stopped",
+        models.SpaceWorldEntity.execution_lease_kind == "physics",
+        models.SpaceWorldEntity.execution_instance_id.isnot(None),
+        models.SpaceWorldEntity.execution_lease_expires_at > now,
+    )
+    if exclude_entity_id is not None:
+        physics_active = physics_active.filter(models.SpaceWorldEntity.id != exclude_entity_id)
+    owner_limit = max(64, SPACE_ENTITY_MAX_RUNNING_PER_OWNER * 4)
+    if physics_active.filter(models.SpaceWorldEntity.execution_user_id == user.id).count() >= owner_limit:
+        raise HTTPException(status_code=429, detail={
+            "code": "WORLD_ENTITY_PHYSICS_OWNER_QUOTA_REACHED",
+            "message": "Too many active physics entities are already leased by this account.",
+            "limit": owner_limit,
+        })
+    world_limit = max(256, SPACE_ENTITY_MAX_RUNNING_PER_WORLD * 4)
+    if physics_active.count() >= world_limit:
+        raise HTTPException(status_code=429, detail={
+            "code": "WORLD_ENTITY_PHYSICS_WORLD_QUOTA_REACHED",
+            "message": "The world has reached its active physics lease capacity.",
+            "limit": world_limit,
+        })
+    chunk_size_cm = SPACE_CHUNK_SIZE * 100
+    chunk_x = position.x_cm // chunk_size_cm
+    chunk_z = position.z_cm // chunk_size_cm
+    chunk_limit = max(64, SPACE_ENTITY_MAX_RUNNING_PER_CHUNK * 4)
+    chunk_count = physics_active.filter(
+        models.SpaceWorldEntity.position_x_cm >= chunk_x * chunk_size_cm,
+        models.SpaceWorldEntity.position_x_cm < (chunk_x + 1) * chunk_size_cm,
+        models.SpaceWorldEntity.position_z_cm >= chunk_z * chunk_size_cm,
+        models.SpaceWorldEntity.position_z_cm < (chunk_z + 1) * chunk_size_cm,
+    ).count()
+    if chunk_count >= chunk_limit:
+        raise HTTPException(status_code=429, detail={
+            "code": "WORLD_ENTITY_PHYSICS_CHUNK_QUOTA_REACHED",
+            "message": "This chunk has reached its active physics lease capacity.",
+            "limit": chunk_limit,
+            "chunk_x": chunk_x,
+            "chunk_z": chunk_z,
+        })
+
+
 def _entity_response(entity: models.SpaceWorldEntity, current_user: models.User,
                      owner_names: dict[str, str | None] | None = None,
                      *, has_snapshot: bool | None = None) -> dict:
@@ -927,17 +998,33 @@ def _entity_response(entity: models.SpaceWorldEntity, current_user: models.User,
         return account.username if account else None
     owner_name = account_name(entity.owner_user_id)
     expiry = _utc(entity.execution_lease_expires_at)
-    browser_running = (entity.execution_mode != "hosted" and entity.desired_run_state == "running"
-                       and entity.execution_instance_id is not None and expiry is not None
-                       and expiry > datetime.datetime.now(datetime.timezone.utc))
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    active_browser_lease = (
+        entity.execution_mode != "hosted"
+        and entity.execution_instance_id is not None
+        and expiry is not None
+        and expiry > now_utc
+    )
+    stored_kind = getattr(entity, "execution_lease_kind", "none") or "none"
+    if active_browser_lease:
+        if entity.desired_run_state == "running":
+            lease_kind = "code"
+        elif stored_kind == "physics":
+            lease_kind = "physics"
+        else:
+            lease_kind = "none"
+    else:
+        lease_kind = "none"
+    browser_active = lease_kind in ("code", "physics")
     return {
         "id": str(entity.id),
         "world_id": str(entity.world_id),
         "owner_user_id": entity.owner_user_id,
         "owner_name": owner_name,
-        "execution_user_id": entity.execution_user_id if browser_running or entity.execution_mode == "hosted" else None,
-        "executor_name": account_name(entity.execution_user_id) if browser_running else None,
-        "execution_lease_expires_at": expiry.isoformat() if browser_running else None,
+        "execution_user_id": entity.execution_user_id if browser_active or entity.execution_mode == "hosted" else None,
+        "executor_name": account_name(entity.execution_user_id) if browser_active else None,
+        "execution_lease_expires_at": expiry.isoformat() if browser_active else None,
+        "execution_lease_kind": lease_kind,
         "execution_epoch": int(entity.execution_epoch or 0),
         "name": entity.name,
         "schema_version": entity.schema_version,
@@ -966,6 +1053,7 @@ def _entity_response(entity: models.SpaceWorldEntity, current_user: models.User,
         "hosting_core_id": entity.hosting_core_id,
         "can_manage_hosting": entity.execution_mode == 'hosted' and entity.execution_user_id == current_user.id,
         "revision": entity.revision,
+        "authored_revision": int(getattr(entity, "authored_revision", None) or entity.revision),
         "can_control": entity.execution_mode != "hosted",
         "can_edit": entity.execution_mode != "hosted",
         "created_at": entity.created_at.isoformat(),
@@ -1056,6 +1144,8 @@ def create_world_entity(
         yaw_quarter_turns=payload.yaw_quarter_turns,
         desired_run_state=payload.desired_run_state,
         revision=1,
+        authored_revision=1,
+        execution_lease_kind="none",
         create_operation_id=operation_id,
         create_request_digest=request_digest,
     )
@@ -1144,6 +1234,8 @@ def create_browser_world_entity(
         yaw_quarter_turns=0,
         desired_run_state=payload.desired_run_state,
         revision=1,
+        authored_revision=1,
+        execution_lease_kind="none",
         create_operation_id=operation_id,
         create_request_digest=request_digest,
     )
@@ -1331,13 +1423,14 @@ def _commit_entity_operation(db, entity, user, operation_id, digest):
 def _reset_entity_runtime_snapshot(entity, world, canonical):
     # Keep the last saved placement, including arbitrary root orientation. Drop
     # runtime body overrides, child poses, variables, clock, errors and velocity.
+    # Physics remains enabled automatically while scripts stay stopped.
     if entity.snapshot is not None:
         previous = json.loads(bytes(entity.snapshot))
         snapshot = {key: previous[key] for key in (
             "position", "quaternion", "constructorOrigin", "localCenter", "rootPivotOverride"
         ) if key in previous}
         snapshot.update({"nodes": [], "states": {}, "scriptStatus": "stopped",
-                         "physicsSimulationEnabled": False, "resetRuntime": True, "bodies": [{
+                         "physicsSimulationEnabled": True, "resetRuntime": True, "bodies": [{
             "id": canonical["root"]["id"], "position": snapshot["position"],
             "quaternion": snapshot["quaternion"],
         }]})
@@ -1348,20 +1441,36 @@ def _reset_entity_runtime_snapshot(entity, world, canonical):
     entity.execution_instance_id = None
     entity.execution_user_id = None
     entity.execution_lease_expires_at = None
+    entity.execution_lease_kind = "none"
     entity.execution_epoch = int(entity.execution_epoch or 0) + 1
 
 
-def _require_execution_holder(entity, instance_id, epoch, user_id, *, now=None):
-    """World members are equal; only the live holder may operate an occupied entity.
+def _matches_expected_revision(entity, expected_revision: int | None, *, allow_physics_drift: bool = False) -> bool:
+    if expected_revision is None:
+        return True
+    if expected_revision == entity.revision:
+        return True
+    if allow_physics_drift and entity.desired_run_state == "stopped":
+        authored_revision = int(getattr(entity, "authored_revision", None) or 1)
+        return authored_revision <= expected_revision <= entity.revision
+    return False
 
-    The random instance capability is returned only to its claimant, never in
-    public entity records. Expired browser leases do not block recovery.
-    Hosted execution is managed through the separately authorized hosting API.
+
+def _require_execution_holder(entity, instance_id, epoch, user_id, *, now=None, allow_preempt_physics=False):
+    """World members are equal; only the live code holder locks an entity.
+
+    Preemptible physics-only leases never block code edits, code execution,
+    hosting, or explicit user mutations when `allow_preempt_physics` is set.
     """
     now = now or datetime.datetime.now(datetime.timezone.utc)
     expiry = _utc(entity.execution_lease_expires_at)
     if (entity.execution_mode == "browser" and entity.execution_instance_id is not None
             and expiry is not None and expiry > now):
+        lease_kind = "code" if entity.desired_run_state == "running" else (
+            getattr(entity, "execution_lease_kind", "none") or "none"
+        )
+        if allow_preempt_physics and lease_kind == "physics":
+            return
         if (str(instance_id or "") != str(entity.execution_instance_id)
                 or entity.execution_user_id != user_id
                 or epoch != entity.execution_epoch):
@@ -1396,13 +1505,14 @@ def update_entity_configuration(request: Request, world_id: str, entity_id: str,
         return replay
     if entity.execution_mode == "hosted":
         raise HTTPException(409, detail={"code": "ENTITY_HOSTED_EDIT_FORBIDDEN"})
-    if payload.expected_revision != entity.revision:
+    has_voxel_ops = any(patch.voxel_ops is not None for patch in payload.components)
+    if not _matches_expected_revision(entity, payload.expected_revision, allow_physics_drift=not has_voxel_ops):
         raise HTTPException(409, detail={"code": "ENTITY_REVISION_CONFLICT", "current": _entity_response(entity, creator.user)})
-    _require_execution_holder(entity, None, None, creator.user.id)
+    _require_execution_holder(entity, None, None, creator.user.id, allow_preempt_physics=True)
     if entity.desired_run_state != "stopped":
         raise HTTPException(409, detail={
             "code": "ENTITY_MUST_BE_STOPPED",
-            "message": "Stop the entity before editing code, defaults, voxels or decorations.",
+            "message": "Stop the entity scripts before editing code, defaults, voxels or decorations.",
         })
     _kind, definition = decode_inventory_resource(bytes(entity.definition))
     components = {}
@@ -1500,6 +1610,7 @@ def update_entity_configuration(request: Request, world_id: str, entity_id: str,
     entity.size_bytes = len(encoded)
     entity.name = inventory_resource_name("entity", canonical)
     entity.revision += 1
+    entity.authored_revision = entity.revision
     entity.updated_at = datetime.datetime.now(datetime.timezone.utc)
     return _commit_entity_operation(db, entity, creator.user, payload.operation_id, digest)
 
@@ -1537,30 +1648,55 @@ def checkpoint_browser_world_entity(
         snapshot_digest=snapshot_digest,
         position=payload.position,
         desired_run_state=payload.desired_run_state,
+        release_execution_lease=payload.release_execution_lease,
     )
     operation_id = str(payload.operation_id)
     if str(entity.last_checkpoint_operation_id or "") == operation_id:
         if bytes(entity.last_checkpoint_request_digest or b"") != request_digest:
             raise HTTPException(status_code=409, detail={"code": "ENTITY_OPERATION_ID_REUSED"})
         return _entity_response(entity, current_user)
-    if payload.expected_revision != entity.revision:
+    definition_changed = definition_digest is not None and bytes(entity.content_digest) != definition_digest
+    if not _matches_expected_revision(
+        entity,
+        payload.expected_revision,
+        allow_physics_drift=definition_changed and entity.desired_run_state == "stopped" and payload.desired_run_state == "stopped",
+    ):
         raise HTTPException(status_code=409, detail={
             "code": "ENTITY_REVISION_CONFLICT",
             "current": _entity_response(entity, current_user),
         })
 
-    # Runtime publications belong to one live executor, not the creator.
-    # Explicit Stop uses the run-state route.
+    # Runtime code publications belong to one live L2 executor. Physics-only L1
+    # checkpoints belong to the L1 holder, while authored stopped edits may
+    # preempt an active L1 physics lease cleanly.
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    expiry = _utc(entity.execution_lease_expires_at)
+    active_lease = entity.execution_instance_id is not None and expiry is not None and expiry > now_utc
     if entity.desired_run_state == "running" or payload.desired_run_state == "running":
-        expiry = _utc(entity.execution_lease_expires_at)
         if (entity.desired_run_state != "running"
+                or getattr(entity, "execution_lease_kind", "code") not in ("code", None)
                 or payload.execution_instance_id is None
                 or entity.execution_user_id != current_user.id
                 or str(entity.execution_instance_id or "") != str(payload.execution_instance_id)
                 or entity.execution_epoch != payload.execution_epoch
-                or expiry is None or expiry <= datetime.datetime.now(datetime.timezone.utc)):
+                or not active_lease):
             raise HTTPException(409, detail={"code": "ENTITY_EXECUTION_LEASE_REQUIRED"})
-    if (definition_digest is not None and bytes(entity.content_digest) != definition_digest
+    elif active_lease:
+        if definition_changed:
+            _require_execution_holder(
+                entity,
+                payload.execution_instance_id,
+                payload.execution_epoch,
+                current_user.id,
+                now=now_utc,
+                allow_preempt_physics=True,
+            )
+        elif (payload.execution_instance_id is None
+                or entity.execution_user_id != current_user.id
+                or str(entity.execution_instance_id or "") != str(payload.execution_instance_id)
+                or entity.execution_epoch != payload.execution_epoch):
+            raise HTTPException(409, detail={"code": "ENTITY_EXECUTION_LEASE_REQUIRED"})
+    if (definition_changed
             and entity.desired_run_state == "running" and payload.desired_run_state == "running"):
         raise HTTPException(409, detail={"code": "ENTITY_MUST_BE_STOPPED"})
 
@@ -1596,6 +1732,7 @@ def checkpoint_browser_world_entity(
             message="The entity checkpoint write allowance has been reached.",
         )
 
+    previous_run_state = entity.desired_run_state
     if definition is not None and definition_digest is not None:
         entity.definition = definition
         entity.content_digest = definition_digest
@@ -1608,12 +1745,24 @@ def checkpoint_browser_world_entity(
     entity.position_y_cm = payload.position.y_cm
     entity.position_z_cm = payload.position.z_cm
     entity.desired_run_state = payload.desired_run_state
-    if payload.desired_run_state == "stopped" and entity.execution_instance_id is not None:
+    should_release_lease = (
+        payload.desired_run_state == "stopped"
+        and entity.execution_instance_id is not None
+        and (
+            previous_run_state == "running"
+            or payload.release_execution_lease
+            or definition_changed
+        )
+    )
+    if should_release_lease:
         entity.execution_instance_id = None
         entity.execution_user_id = None
         entity.execution_lease_expires_at = None
+        entity.execution_lease_kind = "none"
         entity.execution_epoch = int(entity.execution_epoch or 0) + 1
     entity.revision += 1
+    if definition_changed or previous_run_state != payload.desired_run_state:
+        entity.authored_revision = entity.revision
     entity.last_checkpoint_operation_id = operation_id
     entity.last_checkpoint_request_digest = request_digest
     entity.updated_at = datetime.datetime.now(datetime.timezone.utc)
@@ -1640,7 +1789,8 @@ def delete_world_entity(
         raise HTTPException(status_code=404, detail={"code": "WORLD_ENTITY_NOT_FOUND"})
     raw_epoch = request.headers.get("x-space-execution-epoch", "")
     _require_execution_holder(entity, request.headers.get("x-space-execution-instance"),
-                              int(raw_epoch) if raw_epoch.isdecimal() else None, current_user.id)
+                              int(raw_epoch) if raw_epoch.isdecimal() else None, current_user.id,
+                              allow_preempt_physics=True)
     if entity.execution_mode == "hosted":
         raise HTTPException(409, detail={"code": "ENTITY_HOSTED_EDIT_FORBIDDEN"})
     db.delete(entity)
@@ -1659,51 +1809,109 @@ def claim_world_entity_execution_leases(
 ):
     world = _require_world_membership(db, world_id, current_user, for_update=True)
     _lock_entity_quota_scope(db, world, current_user)
-    requested_ids = [str(entity_id) for entity_id in payload.entity_ids]
+    code_ids = [str(entity_id) for entity_id in payload.entity_ids]
+    physics_ids = [str(entity_id) for entity_id in payload.physics_entity_ids]
+    release_ids = [str(entity_id) for entity_id in payload.release_entity_ids]
+    all_ids = list(dict.fromkeys([*code_ids, *physics_ids, *release_ids]))
     instance_id = str(payload.instance_id)
     now = datetime.datetime.now(datetime.timezone.utc)
     expires_at = now + datetime.timedelta(seconds=SPACE_ENTITY_EXECUTION_LEASE_SECONDS)
     rows = db.query(models.SpaceWorldEntity).filter(
         models.SpaceWorldEntity.world_id == world.id,
-        models.SpaceWorldEntity.id.in_(requested_ids),
+        models.SpaceWorldEntity.id.in_(all_ids),
     ).with_for_update().all()
     by_id = {str(entity.id): entity for entity in rows}
-    results = []
-    for entity_id in requested_ids:
+
+    for entity_id in release_ids:
         entity = by_id.get(entity_id)
-        granted = False
-        epoch = 0
         if (
             entity is not None
             and entity.execution_mode == "browser"
-            and entity.desired_run_state == "running"
+            and entity.desired_run_state == "stopped"
+            and getattr(entity, "execution_lease_kind", "none") == "physics"
+            and str(entity.execution_instance_id or "") == instance_id
+            and entity.execution_user_id == current_user.id
         ):
+            entity.execution_instance_id = None
+            entity.execution_user_id = None
+            entity.execution_lease_expires_at = None
+            entity.execution_lease_kind = "none"
+            entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+            db.flush()
+
+    results = []
+    seen_claim_ids: set[str] = set()
+    for entity_id, requested_kind in (
+        *[(eid, "code") for eid in code_ids],
+        *[(eid, "physics") for eid in physics_ids],
+    ):
+        if entity_id in seen_claim_ids:
+            continue
+        seen_claim_ids.add(entity_id)
+        entity = by_id.get(entity_id)
+        granted = False
+        epoch = 0
+        granted_kind = "none"
+        if entity is not None and entity.execution_mode == "browser":
             current_expiry = _utc(entity.execution_lease_expires_at)
-            same_instance = (str(entity.execution_instance_id or "") == instance_id
-                             and entity.execution_user_id == current_user.id)
-            available = current_expiry is None or current_expiry <= now
-            if same_instance or available:
-                try:
-                    _enforce_running_entity_quota(db, world, current_user, EntityPosition(
-                        x_cm=entity.position_x_cm, y_cm=entity.position_y_cm, z_cm=entity.position_z_cm),
-                        exclude_entity_id=entity_id)
-                except HTTPException as error:
-                    if error.status_code != 429:
-                        raise
-                    results.append({"entity_id": entity_id, "granted": False,
-                                    "execution_epoch": 0, "lease_expires_at": None, "executor_name": None})
-                    continue
-                if not same_instance or available:
-                    entity.execution_epoch = int(entity.execution_epoch or 0) + 1
-                entity.execution_instance_id = instance_id
-                entity.execution_user_id = current_user.id
-                entity.execution_lease_expires_at = expires_at
-                db.flush()
-                granted = True
-                epoch = entity.execution_epoch
+            current_kind = "code" if entity.desired_run_state == "running" else (
+                getattr(entity, "execution_lease_kind", "none") or "none"
+            )
+            same_instance = (
+                str(entity.execution_instance_id or "") == instance_id
+                and entity.execution_user_id == current_user.id
+                and current_kind == requested_kind
+            )
+            available = current_expiry is None or current_expiry <= now or current_kind == "none"
+            preempt_physics_for_code = requested_kind == "code" and current_kind == "physics"
+            if requested_kind == "code" and entity.desired_run_state == "running":
+                if same_instance or available or preempt_physics_for_code:
+                    try:
+                        _enforce_running_entity_quota(db, world, current_user, EntityPosition(
+                            x_cm=entity.position_x_cm, y_cm=entity.position_y_cm, z_cm=entity.position_z_cm),
+                            exclude_entity_id=entity_id)
+                    except HTTPException as error:
+                        if error.status_code != 429:
+                            raise
+                        results.append({"entity_id": entity_id, "granted": False, "lease_kind": "none",
+                                        "execution_epoch": 0, "lease_expires_at": None, "executor_name": None})
+                        continue
+                    if not same_instance or available or preempt_physics_for_code:
+                        entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+                    entity.execution_instance_id = instance_id
+                    entity.execution_user_id = current_user.id
+                    entity.execution_lease_expires_at = expires_at
+                    entity.execution_lease_kind = "code"
+                    db.flush()
+                    granted = True
+                    granted_kind = "code"
+                    epoch = entity.execution_epoch
+            elif requested_kind == "physics" and entity.desired_run_state == "stopped":
+                if same_instance or available:
+                    try:
+                        _enforce_physics_lease_quota(db, world, current_user, EntityPosition(
+                            x_cm=entity.position_x_cm, y_cm=entity.position_y_cm, z_cm=entity.position_z_cm),
+                            exclude_entity_id=entity_id, now=now)
+                    except HTTPException as error:
+                        if error.status_code != 429:
+                            raise
+                        results.append({"entity_id": entity_id, "granted": False, "lease_kind": "none",
+                                        "execution_epoch": 0, "lease_expires_at": None, "executor_name": None})
+                        continue
+                    if not same_instance or available:
+                        entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+                    entity.execution_instance_id = instance_id
+                    entity.execution_user_id = current_user.id
+                    entity.execution_lease_expires_at = expires_at
+                    entity.execution_lease_kind = "physics"
+                    db.flush()
+                    granted = True
+                    granted_kind = "physics"
+                    epoch = entity.execution_epoch
         results.append({
             "entity_id": entity_id,
             "granted": granted,
+            "lease_kind": granted_kind,
             "execution_epoch": epoch,
             "lease_expires_at": expires_at.isoformat() if granted else None,
             "executor_name": current_user.username if granted else None,
@@ -1740,11 +1948,12 @@ def set_world_entity_run_state(
     replay = _replay_entity_operation(db, entity, operation_id, digest)
     if replay is not None:
         return replay
-    _require_execution_holder(entity, payload.execution_instance_id, payload.execution_epoch, current_user.id)
+    _require_execution_holder(entity, payload.execution_instance_id, payload.execution_epoch, current_user.id,
+                              allow_preempt_physics=True)
     if entity.execution_mode == "hosted":
         raise HTTPException(409, detail={"code": "USE_ENTITY_HOSTING_API",
             "message": "Manage server execution through the hosting controls."})
-    if payload.expected_revision is not None and payload.expected_revision != entity.revision:
+    if not _matches_expected_revision(entity, payload.expected_revision, allow_physics_drift=True):
         raise HTTPException(status_code=409, detail={
             "code": "ENTITY_REVISION_CONFLICT",
             "current": _entity_response(entity, current_user),
@@ -1778,28 +1987,63 @@ def set_world_entity_run_state(
             ),
             exclude_entity_id=str(entity.id),
         )
+    previous_run_state = entity.desired_run_state
+    previous_lease_kind = getattr(entity, "execution_lease_kind", "none") or "none"
     entity.desired_run_state = payload.desired_run_state
+    now = datetime.datetime.now(datetime.timezone.utc)
     if payload.desired_run_state == "running":
         entity.execution_user_id = current_user.id
-    if (payload.desired_run_state == "running" and payload.execution_instance_id is not None):
-        # Start and acquire are one row-locked transaction, not two racing HTTP
-        # requests. An API-key start may still queue intent for an available browser.
-        now = datetime.datetime.now(datetime.timezone.utc)
-        if (str(entity.execution_instance_id or "") != str(payload.execution_instance_id)
-                or _utc(entity.execution_lease_expires_at) is None
-                or _utc(entity.execution_lease_expires_at) <= now):
-            entity.execution_epoch = int(entity.execution_epoch or 0) + 1
-        entity.execution_instance_id = str(payload.execution_instance_id)
-        entity.execution_user_id = current_user.id
-        entity.execution_lease_expires_at = now + datetime.timedelta(seconds=SPACE_ENTITY_EXECUTION_LEASE_SECONDS)
+        if payload.execution_instance_id is not None:
+            # Start and acquire are one row-locked transaction, preempting any
+            # active L1 physics lease so code and physics share one environment.
+            if (str(entity.execution_instance_id or "") != str(payload.execution_instance_id)
+                    or entity.execution_user_id != current_user.id
+                    or previous_lease_kind != "code"
+                    or _utc(entity.execution_lease_expires_at) is None
+                    or _utc(entity.execution_lease_expires_at) <= now):
+                entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+            entity.execution_instance_id = str(payload.execution_instance_id)
+            entity.execution_user_id = current_user.id
+            entity.execution_lease_kind = "code"
+            entity.execution_lease_expires_at = now + datetime.timedelta(seconds=SPACE_ENTITY_EXECUTION_LEASE_SECONDS)
+        else:
+            if entity.execution_instance_id is not None:
+                entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+            entity.execution_instance_id = None
+            entity.execution_lease_expires_at = None
+            entity.execution_lease_kind = "none"
     entity.revision += 1
+    entity.authored_revision = entity.revision
     if payload.desired_run_state == "stopped":
-        _kind, canonical = decode_inventory_resource(bytes(entity.definition))
-        _reset_entity_runtime_snapshot(entity, world, canonical)
-        if payload.stop_pose is not None:
-            _enforce_entity_storage_quota(db, world, current_user,
-                incoming_bytes=int(entity.size_bytes) + int(entity.snapshot_size_bytes or 0),
-                replaced_bytes=replaced_storage, storage_user_id=entity.owner_user_id)
+        downgrade_in_place = (
+            payload.retain_physics_lease
+            and not payload.reset_pose
+            and payload.stop_pose is None
+            and payload.execution_instance_id is not None
+            and str(entity.execution_instance_id or "") == str(payload.execution_instance_id)
+            and entity.execution_user_id == current_user.id
+            and previous_run_state == "running"
+        )
+        if downgrade_in_place:
+            entity.execution_lease_kind = "physics"
+            entity.execution_epoch = int(entity.execution_epoch or 0) + 1
+            entity.execution_lease_expires_at = now + datetime.timedelta(seconds=SPACE_ENTITY_EXECUTION_LEASE_SECONDS)
+            if entity.snapshot is not None:
+                snap = json.loads(bytes(entity.snapshot))
+                snap["states"] = {}
+                snap["runtimeDecorations"] = []
+                snap["scriptStatus"] = "stopped"
+                snap["physicsSimulationEnabled"] = True
+                encoded, snap_digest = _encode_snapshot(snap, world, EntityPosition(
+                    x_cm=entity.position_x_cm, y_cm=entity.position_y_cm, z_cm=entity.position_z_cm))
+                entity.snapshot, entity.snapshot_digest, entity.snapshot_size_bytes = encoded, snap_digest, len(encoded)
+        else:
+            _kind, canonical = decode_inventory_resource(bytes(entity.definition))
+            _reset_entity_runtime_snapshot(entity, world, canonical)
+            if payload.stop_pose is not None:
+                _enforce_entity_storage_quota(db, world, current_user,
+                    incoming_bytes=int(entity.size_bytes) + int(entity.snapshot_size_bytes or 0),
+                    replaced_bytes=replaced_storage, storage_user_id=entity.owner_user_id)
     entity.last_control_operation_id = operation_id
     entity.updated_at = datetime.datetime.now(datetime.timezone.utc)
     return _commit_entity_operation(db, entity, current_user, operation_id, digest)

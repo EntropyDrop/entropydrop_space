@@ -61,7 +61,7 @@ test('duplicate preserves the whole rotated hierarchy beside the source, with in
   assert.notEqual(copy.serverExecutionMode, 'hosted');
   assert.notEqual(copy.serverOwnerUserId, source.serverOwnerUserId);
   assert.equal(copy.scriptStatus, 'stopped');
-  assert.equal(copy.isPhysicsSimulationEnabled(), false);
+  assert.equal(copy.isPhysicsSimulationEnabled(), true);
   assert.deepEqual(copy.getComponentState('world'), {});
   assert.equal(copy.mode, source.mode);
   assert.equal(copy.mass, 12);

@@ -117,7 +117,8 @@ test('editing, switching components and closing only save; Start compiles the ne
     store.closeAllModals();
     assert.deepEqual(compiled, [], 'switching nodes and closing the editor must not compile');
     assert.ok(saves() > 0);
-    assert.equal(entity.isPhysicsSimulationEnabled(), false);
+    assert.equal(entity.scriptStatus, 'stopped');
+    assert.equal(entity.isPhysicsSimulationEnabled(), true);
     store.openCodeEditor(entity);
     await store.setGlobalPlayback('play');
     assert.deepEqual(compiled.sort(), ['ctx.log("latest arm");', 'ctx.log("latest root");']);

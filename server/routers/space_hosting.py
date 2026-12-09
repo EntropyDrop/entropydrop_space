@@ -151,9 +151,9 @@ def set_hosting(request: Request, world_id: uuid.UUID, entity_id: uuid.UUID, pay
     if payload.expected_execution_epoch is not None and payload.expected_execution_epoch != entity.execution_epoch:
         raise HTTPException(409, detail={'code': 'HOSTING_STATE_CHANGED',
             'message': 'Entity execution changed. Refresh and try again.'})
-    # Hosting cannot take over another browser endpoint's live calculation.
-    # Stop/release that endpoint before changing execution mode.
-    _require_execution_holder(entity, None, None, creator.user.id)
+    # Hosting cannot take over another browser endpoint's live code calculation,
+    # but it preempts physics-only leases cleanly.
+    _require_execution_holder(entity, None, None, creator.user.id, allow_preempt_physics=True)
     if entity.hosting_enabled and entity.execution_user_id != creator.user.id:
         raise HTTPException(409, detail={"code": "ENTITY_OCCUPIED",
             "message": "This entity is occupied by another account's hosting execution."})
@@ -196,19 +196,21 @@ def set_hosting(request: Request, world_id: uuid.UUID, entity_id: uuid.UUID, pay
     entity.desired_run_state = "running" if payload.enabled else "stopped"
     entity.execution_instance_id = None
     entity.execution_lease_expires_at = None
+    entity.execution_lease_kind = "none"
     entity.execution_epoch += 1
     if payload.enabled:
         core.execution_epoch = entity.execution_epoch
         core.lease_expires_at = now + dt.timedelta(seconds=CORE_LEASE_SECONDS)
     else:
         _kind, canonical = decode_inventory_resource(bytes(entity.definition))
-        # Hosting Stop, like browser Stop, restores defaults at the last
-        # committed root pose and invalidates in-flight results.
+        # Hosting Stop restores defaults at the last committed root pose and
+        # invalidates in-flight results while keeping physics enabled for browsers.
         holder = entity.execution_user_id
         _reset_entity_runtime_snapshot(entity, world, canonical)
         if not payload.release_to_browser:
             entity.execution_user_id = holder
     entity.revision += 1
+    entity.authored_revision = entity.revision
     entity.updated_at = now
     result = status(entity, now=now, user_id=creator.user.id)
     db.add(models.SpaceHostingOperation(world_id=world_id, operation_id=str(payload.operation_id),

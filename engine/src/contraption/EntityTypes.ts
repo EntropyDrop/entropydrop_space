@@ -64,8 +64,8 @@ export interface EntityRigidBody {
   previousKinematicPosition: THREE.Vector3;
   previousKinematicQuaternion: THREE.Quaternion;
   isOnGround: boolean;
-  /** False while the entity is stopped. The authored body type is preserved,
-   * but the solver treats this body as an immovable static collider. */
+  /** False only for remote non-authoritative replicas or temporary direct gizmo drags.
+   * Local entities keep physics active regardless of script playback state. */
   simulationEnabled: boolean;
 }
 
@@ -124,6 +124,7 @@ export interface ContraptionOptions extends Omit<ChildDefinitionInput, 'id' | 'p
   rootPivotOverride?: number[] | null;
   collisionSimulationEnabled?: boolean;
   physicsSimulationEnabled?: boolean;
+  scriptRunning?: boolean;
   mode?: string;
   scriptCode?: string;
   scriptCommandSequence?: number;

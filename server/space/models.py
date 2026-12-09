@@ -102,7 +102,9 @@ class SpaceWorldEntity(Base):
             name="ck_space_world_entity_yaw",
         ),
         CheckConstraint("revision >= 1", name="ck_space_world_entity_revision"),
+        CheckConstraint("authored_revision >= 1", name="ck_space_world_entity_authored_revision"),
         CheckConstraint("execution_epoch >= 0", name="ck_space_world_entity_execution_epoch"),
+        CheckConstraint("execution_lease_kind IN ('none', 'physics', 'code')", name="ck_space_world_entity_lease_kind"),
         CheckConstraint("execution_mode IN ('browser', 'hosted')", name="ck_space_hosting_mode"),
         CheckConstraint("hosting_remaining_ms BETWEEN 0 AND 3600000", name="ck_space_hosting_time"),
         CheckConstraint("hosting_budget_remaining BETWEEN 0 AND 168", name="ck_space_hosting_budget"),
@@ -139,6 +141,7 @@ class SpaceWorldEntity(Base):
     yaw_quarter_turns = Column(SmallInteger, nullable=False, default=0, server_default="0")
     desired_run_state = Column(String(16), nullable=False, default="running", server_default="running")
     revision = Column(BigInteger, nullable=False, default=1, server_default="1")
+    authored_revision = Column(BigInteger, nullable=False, default=1, server_default="1")
     create_operation_id = Column(Uuid(as_uuid=False), nullable=False)
     create_request_digest = Column(LargeBinary(32), nullable=False)
     last_control_operation_id = Column(Uuid(as_uuid=False), nullable=True)
@@ -150,6 +153,7 @@ class SpaceWorldEntity(Base):
     execution_user_id = Column(String(16), ForeignKey(f"{ACCOUNT_TABLE}.id", ondelete="RESTRICT"), nullable=True)
     execution_lease_expires_at = Column(DateTime(timezone=True), nullable=True)
     execution_epoch = Column(BigInteger, nullable=False, default=0, server_default="0")
+    execution_lease_kind = Column(String(16), nullable=False, default="none", server_default="none")
     execution_mode = Column(String(16), nullable=False, default="browser", server_default="browser")
     hosting_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
     hosting_core_id = Column(Integer, ForeignKey("space_hosting_cores.id", ondelete="RESTRICT"), nullable=True)

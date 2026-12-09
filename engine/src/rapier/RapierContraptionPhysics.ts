@@ -169,7 +169,7 @@ export class RapierContraptionPhysics extends ContraptionPhysics {
     if (!(dt > 0) || !bodies.length) return null;
     const enabled = entity.isPhysicsSimulationEnabled();
     const replica = entity.serverManaged === true && entity.serverExecutesLocally !== true
-      && entity.serverDesiredRunState === 'running';
+      && (entity.serverDesiredRunState === 'running' || entity.serverExecutionLeaseKind === 'physics');
     if (!enabled && !replica) return null;
     if (enabled) entity.syncKinematicBodies(dt);
     const dynamicBodies = enabled ? bodies.filter(body => this.isSimulatedDynamicBody(body)) : [];

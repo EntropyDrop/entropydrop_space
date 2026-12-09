@@ -6,20 +6,32 @@ export type IndexedVoxel<T> = CollisionBounds & { entry: T; order: number };
 
 const INDEX_CHUNK_SIZE = 8;
 
-type IndexChunk<T> = {
-  key: string;
-  bounds: CollisionBounds;
+type CellBucket<T> = CollisionBounds & {
+  key: number;
   items: IndexedVoxel<T>[];
   subIndex?: CollisionBoxIndex<IndexedVoxel<T>>;
+};
+
+type IndexChunk<T> = {
+  key: string;
+  cx: number;
+  cy: number;
+  cz: number;
+  bounds: CollisionBounds;
+  itemCount: number;
+  cells: Map<number, CellBucket<T>>;
+  subIndex?: CollisionBoxIndex<CellBucket<T>>;
 };
 
 export class ChunkedVoxelIndex<T> {
   bounds: CollisionBounds;
   private readonly chunks = new Map<string, IndexChunk<T>>();
-  private readonly itemMap = new Map<T, { chunkKey: string; voxel: IndexedVoxel<T> }>();
+  private readonly itemMap = new Map<T, { chunkKey: string; cellKey: number; index: number; voxel: IndexedVoxel<T> }>();
   private nextOrder = 0;
   private batchDepth = 0;
-  private dirtyChunks = new Set<string>();
+  private dirtyChunks = new Map<string, Set<number>>();
+
+  get size(): number { return this.itemMap.size; }
 
   constructor(items: IndexedVoxel<T>[] = []) {
     this.bounds = {
@@ -34,49 +46,113 @@ export class ChunkedVoxelIndex<T> {
     this.recomputeBounds();
   }
 
-  private static chunkKey(x: number, y: number, z: number): string {
-    const cx = Math.floor(x / INDEX_CHUNK_SIZE);
-    const cy = Math.floor(y / INDEX_CHUNK_SIZE);
-    const cz = Math.floor(z / INDEX_CHUNK_SIZE);
-    return `${cx},${cy},${cz}`;
+  private static cellKeyFor(x: number, y: number, z: number, cx: number, cy: number, cz: number): number {
+    const lx = Math.max(0, Math.min(INDEX_CHUNK_SIZE - 1, Math.floor(x) - cx * INDEX_CHUNK_SIZE));
+    const ly = Math.max(0, Math.min(INDEX_CHUNK_SIZE - 1, Math.floor(y) - cy * INDEX_CHUNK_SIZE));
+    const lz = Math.max(0, Math.min(INDEX_CHUNK_SIZE - 1, Math.floor(z) - cz * INDEX_CHUNK_SIZE));
+    return (lx << 6) | (ly << 3) | lz;
+  }
+
+  private static recomputeCellBounds<T>(cell: CellBucket<T>) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const items = cell.items;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.minX < minX) minX = it.minX;
+      if (it.minY < minY) minY = it.minY;
+      if (it.minZ < minZ) minZ = it.minZ;
+      if (it.maxX > maxX) maxX = it.maxX;
+      if (it.maxY > maxY) maxY = it.maxY;
+      if (it.maxZ > maxZ) maxZ = it.maxZ;
+    }
+    cell.minX = minX; cell.minY = minY; cell.minZ = minZ;
+    cell.maxX = maxX; cell.maxY = maxY; cell.maxZ = maxZ;
+  }
+
+  private static recomputeChunkBounds<T>(chunk: IndexChunk<T>) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const cell of chunk.cells.values()) {
+      if (cell.minX < minX) minX = cell.minX;
+      if (cell.minY < minY) minY = cell.minY;
+      if (cell.minZ < minZ) minZ = cell.minZ;
+      if (cell.maxX > maxX) maxX = cell.maxX;
+      if (cell.maxY > maxY) maxY = cell.maxY;
+      if (cell.maxZ > maxZ) maxZ = cell.maxZ;
+    }
+    chunk.bounds = { minX, minY, minZ, maxX, maxY, maxZ };
+  }
+
+  private markDirty(chunkKey: string, cellKey: number) {
+    let set = this.dirtyChunks.get(chunkKey);
+    if (!set) this.dirtyChunks.set(chunkKey, set = new Set());
+    set.add(cellKey);
   }
 
   private addItem(voxel: IndexedVoxel<T>, updateBounds = true) {
-    const key = ChunkedVoxelIndex.chunkKey(voxel.minX, voxel.minY, voxel.minZ);
+    const cx = Math.floor(voxel.minX / INDEX_CHUNK_SIZE);
+    const cy = Math.floor(voxel.minY / INDEX_CHUNK_SIZE);
+    const cz = Math.floor(voxel.minZ / INDEX_CHUNK_SIZE);
+    const key = `${cx},${cy},${cz}`;
     let chunk = this.chunks.get(key);
     if (!chunk) {
       chunk = {
-        key,
+        key, cx, cy, cz,
         bounds: {
           minX: voxel.minX, minY: voxel.minY, minZ: voxel.minZ,
           maxX: voxel.maxX, maxY: voxel.maxY, maxZ: voxel.maxZ
         },
-        items: []
+        itemCount: 0,
+        cells: new Map()
       };
       this.chunks.set(key, chunk);
     } else {
-      chunk.bounds.minX = Math.min(chunk.bounds.minX, voxel.minX);
-      chunk.bounds.minY = Math.min(chunk.bounds.minY, voxel.minY);
-      chunk.bounds.minZ = Math.min(chunk.bounds.minZ, voxel.minZ);
-      chunk.bounds.maxX = Math.max(chunk.bounds.maxX, voxel.maxX);
-      chunk.bounds.maxY = Math.max(chunk.bounds.maxY, voxel.maxY);
-      chunk.bounds.maxZ = Math.max(chunk.bounds.maxZ, voxel.maxZ);
+      if (voxel.minX < chunk.bounds.minX) chunk.bounds.minX = voxel.minX;
+      if (voxel.minY < chunk.bounds.minY) chunk.bounds.minY = voxel.minY;
+      if (voxel.minZ < chunk.bounds.minZ) chunk.bounds.minZ = voxel.minZ;
+      if (voxel.maxX > chunk.bounds.maxX) chunk.bounds.maxX = voxel.maxX;
+      if (voxel.maxY > chunk.bounds.maxY) chunk.bounds.maxY = voxel.maxY;
+      if (voxel.maxZ > chunk.bounds.maxZ) chunk.bounds.maxZ = voxel.maxZ;
     }
-    chunk.items.push(voxel);
-    this.itemMap.set(voxel.entry, { chunkKey: key, voxel });
+
+    const cellKey = ChunkedVoxelIndex.cellKeyFor(voxel.minX, voxel.minY, voxel.minZ, cx, cy, cz);
+    let cell = chunk.cells.get(cellKey);
+    if (!cell) {
+      cell = {
+        key: cellKey,
+        minX: voxel.minX, minY: voxel.minY, minZ: voxel.minZ,
+        maxX: voxel.maxX, maxY: voxel.maxY, maxZ: voxel.maxZ,
+        items: []
+      };
+      chunk.cells.set(cellKey, cell);
+    } else {
+      if (voxel.minX < cell.minX) cell.minX = voxel.minX;
+      if (voxel.minY < cell.minY) cell.minY = voxel.minY;
+      if (voxel.minZ < cell.minZ) cell.minZ = voxel.minZ;
+      if (voxel.maxX > cell.maxX) cell.maxX = voxel.maxX;
+      if (voxel.maxY > cell.maxY) cell.maxY = voxel.maxY;
+      if (voxel.maxZ > cell.maxZ) cell.maxZ = voxel.maxZ;
+    }
+
+    const index = cell.items.length;
+    cell.items.push(voxel);
+    chunk.itemCount++;
+    this.itemMap.set(voxel.entry, { chunkKey: key, cellKey, index, voxel });
 
     if (updateBounds) {
       if (this.batchDepth > 0) {
-        this.dirtyChunks.add(key);
-      } else if (chunk.items.length > 16) {
-        chunk.subIndex = new CollisionBoxIndex(chunk.items);
+        this.markDirty(key, cellKey);
+      } else {
+        cell.subIndex = cell.items.length > 16 ? new CollisionBoxIndex(cell.items) : undefined;
+        chunk.subIndex = chunk.itemCount > 16 ? new CollisionBoxIndex([...chunk.cells.values()]) : undefined;
       }
-      this.bounds.minX = Math.min(this.bounds.minX, voxel.minX);
-      this.bounds.minY = Math.min(this.bounds.minY, voxel.minY);
-      this.bounds.minZ = Math.min(this.bounds.minZ, voxel.minZ);
-      this.bounds.maxX = Math.max(this.bounds.maxX, voxel.maxX);
-      this.bounds.maxY = Math.max(this.bounds.maxY, voxel.maxY);
-      this.bounds.maxZ = Math.max(this.bounds.maxZ, voxel.maxZ);
+      if (voxel.minX < this.bounds.minX) this.bounds.minX = voxel.minX;
+      if (voxel.minY < this.bounds.minY) this.bounds.minY = voxel.minY;
+      if (voxel.minZ < this.bounds.minZ) this.bounds.minZ = voxel.minZ;
+      if (voxel.maxX > this.bounds.maxX) this.bounds.maxX = voxel.maxX;
+      if (voxel.maxY > this.bounds.maxY) this.bounds.maxY = voxel.maxY;
+      if (voxel.maxZ > this.bounds.maxZ) this.bounds.maxZ = voxel.maxZ;
     }
   }
 
@@ -98,30 +174,35 @@ export class ChunkedVoxelIndex<T> {
     this.itemMap.delete(entry);
     const chunk = this.chunks.get(mapping.chunkKey);
     if (!chunk) return false;
-    const idx = chunk.items.findIndex(item => item.entry === entry);
-    if (idx >= 0) chunk.items.splice(idx, 1);
+    const cell = chunk.cells.get(mapping.cellKey);
+    if (!cell) return false;
+
+    const lastIdx = cell.items.length - 1;
+    if (mapping.index !== lastIdx) {
+      const moved = cell.items[lastIdx];
+      cell.items[mapping.index] = moved;
+      const movedMapping = this.itemMap.get(moved.entry);
+      if (movedMapping) movedMapping.index = mapping.index;
+    }
+    cell.items.pop();
+    chunk.itemCount--;
+    if (cell.items.length === 0) chunk.cells.delete(mapping.cellKey);
 
     if (this.batchDepth > 0) {
-      if (chunk.items.length === 0) this.chunks.delete(mapping.chunkKey);
-      this.dirtyChunks.add(mapping.chunkKey);
+      if (chunk.itemCount === 0) this.chunks.delete(mapping.chunkKey);
+      this.markDirty(mapping.chunkKey, mapping.cellKey);
       return true;
     }
 
-    if (chunk.items.length === 0) {
+    if (chunk.itemCount === 0) {
       this.chunks.delete(mapping.chunkKey);
     } else {
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (const it of chunk.items) {
-        minX = Math.min(minX, it.minX); minY = Math.min(minY, it.minY); minZ = Math.min(minZ, it.minZ);
-        maxX = Math.max(maxX, it.maxX); maxY = Math.max(maxY, it.maxY); maxZ = Math.max(maxZ, it.maxZ);
+      if (cell.items.length > 0) {
+        ChunkedVoxelIndex.recomputeCellBounds(cell);
+        cell.subIndex = cell.items.length > 16 ? new CollisionBoxIndex(cell.items) : undefined;
       }
-      chunk.bounds = { minX, minY, minZ, maxX, maxY, maxZ };
-      if (chunk.items.length > 16) {
-        chunk.subIndex = new CollisionBoxIndex(chunk.items);
-      } else {
-        chunk.subIndex = undefined;
-      }
+      ChunkedVoxelIndex.recomputeChunkBounds(chunk);
+      chunk.subIndex = chunk.itemCount > 16 ? new CollisionBoxIndex([...chunk.cells.values()]) : undefined;
     }
     this.recomputeBounds();
     return true;
@@ -129,13 +210,18 @@ export class ChunkedVoxelIndex<T> {
 
   private rebuildAllChunkSubIndexes() {
     for (const chunk of this.chunks.values()) {
-      if (chunk.items.length > 16) {
-        chunk.subIndex = new CollisionBoxIndex(chunk.items);
+      for (const cell of chunk.cells.values()) {
+        if (cell.items.length > 16) {
+          cell.subIndex = new CollisionBoxIndex(cell.items);
+        }
+      }
+      if (chunk.itemCount > 16) {
+        chunk.subIndex = new CollisionBoxIndex([...chunk.cells.values()]);
       }
     }
   }
 
-  /** Apply one edit atomically; rebuild each touched spatial tree only once. */
+  /** Apply one edit atomically; rebuild each touched cell and chunk tree only once. */
   batchUpdate(update: () => void) {
     this.batchDepth++;
     try {
@@ -143,23 +229,17 @@ export class ChunkedVoxelIndex<T> {
     } finally {
       this.batchDepth--;
       if (this.batchDepth === 0 && this.dirtyChunks.size > 0) {
-        for (const key of this.dirtyChunks) {
+        for (const [key, dirtyCells] of this.dirtyChunks) {
           const chunk = this.chunks.get(key);
           if (!chunk) continue;
-          const bounds = {
-            minX: Infinity, minY: Infinity, minZ: Infinity,
-            maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity
-          };
-          for (const item of chunk.items) {
-            bounds.minX = Math.min(bounds.minX, item.minX);
-            bounds.minY = Math.min(bounds.minY, item.minY);
-            bounds.minZ = Math.min(bounds.minZ, item.minZ);
-            bounds.maxX = Math.max(bounds.maxX, item.maxX);
-            bounds.maxY = Math.max(bounds.maxY, item.maxY);
-            bounds.maxZ = Math.max(bounds.maxZ, item.maxZ);
+          for (const cellKey of dirtyCells) {
+            const cell = chunk.cells.get(cellKey);
+            if (!cell) continue;
+            ChunkedVoxelIndex.recomputeCellBounds(cell);
+            cell.subIndex = cell.items.length > 16 ? new CollisionBoxIndex(cell.items) : undefined;
           }
-          chunk.bounds = bounds;
-          chunk.subIndex = chunk.items.length > 16 ? new CollisionBoxIndex(chunk.items) : undefined;
+          ChunkedVoxelIndex.recomputeChunkBounds(chunk);
+          chunk.subIndex = chunk.itemCount > 16 ? new CollisionBoxIndex([...chunk.cells.values()]) : undefined;
         }
         this.dirtyChunks.clear();
         this.recomputeBounds();
@@ -178,12 +258,12 @@ export class ChunkedVoxelIndex<T> {
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     for (const chunk of this.chunks.values()) {
-      minX = Math.min(minX, chunk.bounds.minX);
-      minY = Math.min(minY, chunk.bounds.minY);
-      minZ = Math.min(minZ, chunk.bounds.minZ);
-      maxX = Math.max(maxX, chunk.bounds.maxX);
-      maxY = Math.max(maxY, chunk.bounds.maxY);
-      maxZ = Math.max(maxZ, chunk.bounds.maxZ);
+      if (chunk.bounds.minX < minX) minX = chunk.bounds.minX;
+      if (chunk.bounds.minY < minY) minY = chunk.bounds.minY;
+      if (chunk.bounds.minZ < minZ) minZ = chunk.bounds.minZ;
+      if (chunk.bounds.maxX > maxX) maxX = chunk.bounds.maxX;
+      if (chunk.bounds.maxY > maxY) maxY = chunk.bounds.maxY;
+      if (chunk.bounds.maxZ > maxZ) maxZ = chunk.bounds.maxZ;
     }
     this.bounds = { minX, minY, minZ, maxX, maxY, maxZ };
   }
@@ -200,10 +280,25 @@ export class ChunkedVoxelIndex<T> {
     for (const chunk of this.chunks.values()) {
       if (!intersects(chunk.bounds)) continue;
       if (chunk.subIndex) {
-        matches.push(...chunk.subIndex.queryMatchingBounds(intersects));
+        const hitCells = chunk.subIndex.queryMatchingBounds(intersects);
+        for (let i = 0; i < hitCells.length; i++) {
+          const cell = hitCells[i];
+          if (cell.subIndex) {
+            matches.push(...cell.subIndex.queryMatchingBounds(intersects));
+          } else {
+            const items = cell.items;
+            for (let j = 0; j < items.length; j++) {
+              if (intersects(items[j])) matches.push(items[j]);
+            }
+          }
+        }
       } else {
-        for (const item of chunk.items) {
-          if (intersects(item)) matches.push(item);
+        for (const cell of chunk.cells.values()) {
+          if (!intersects(cell)) continue;
+          const items = cell.items;
+          for (let j = 0; j < items.length; j++) {
+            if (intersects(items[j])) matches.push(items[j]);
+          }
         }
       }
     }

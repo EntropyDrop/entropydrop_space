@@ -78,7 +78,8 @@ for (const type of ['dynamic', 'kinematic'] as const) test(`held ${type} entity 
   assert.equal(f.entity.getNodeBodyType('base'), type);
   assert.equal(f.entity.useGravity, false);
   assert.equal(f.entity.getNodeBodyType('wheel'), 'dynamic');
-  assert.equal(f.entity.isPhysicsSimulationEnabled(), false);
+  assert.equal(f.entity.scriptStatus, 'stopped');
+  assert.equal(f.entity.isPhysicsSimulationEnabled(), true);
   assert.ok(f.entity.angularVelocity.length() < 1e-9);
 });
 

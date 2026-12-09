@@ -1073,3 +1073,175 @@ test('coalesced create retries retain the original operation body then checkpoin
   assert.equal(checkpoints[0].snapshot.position[1], 9);
   assert.equal(entity.publicId, record().id);
 });
+
+test('L0 dynamic entity claims L1 physics lease only on wake, skips periodic checkpoints, and releases on sleep', async t => {
+  const { sync, created } = harness('owner-1', { desired_run_state: 'stopped', can_edit: true, execution_lease_kind: 'none' });
+  t.after(() => sync.stop());
+  const internal = sync as any;
+  let sleeping = false;
+  internal.contraptions.physics = { isSleeping: () => sleeping };
+  const sentPoses: any[] = [];
+  internal.realtime = { sendEntityPose: (pose: unknown) => sentPoses.push(pose) };
+  const claimCalls: any[] = [];
+  internal.client.claimExecutionLeases = async (_instance: string, codeIds: string[], options?: any) => {
+    claimCalls.push({ codeIds, options });
+    return [{
+      entity_id: record().id,
+      granted: true,
+      lease_kind: 'physics',
+      execution_epoch: 3,
+      executor_name: 'Alice',
+      lease_expires_at: new Date(Date.now() + 8_000).toISOString(),
+    }];
+  };
+  await sync.poll();
+  const entity = created[0];
+  entity.bodyType = 'dynamic';
+  entity.rootComponentId = 'root';
+  entity.velocity = new THREE.Vector3(0, 0, 0);
+  entity.angularVelocity = new THREE.Vector3(0, 0, 0);
+  const rootBody = {
+    id: 'root',
+    bodyType: 'dynamic',
+    position: entity.position,
+    quaternion: entity.quaternion,
+    velocity: entity.velocity,
+    angularVelocity: entity.angularVelocity,
+  };
+  entity.rigidBodies = new Map([['root', rootBody]]);
+  internal.contraptions.findActiveContraptionByPublicId = () => entity;
+  const frozenSlot = Object.freeze({});
+  internal.contraptions.captureContraptionStreamingState = () => ({
+    ...savedRecord(entity),
+    slot: frozenSlot,
+    position: entity.position.toArray(),
+  });
+  internal.controller.encodeInventoryItem = () => definition;
+  const checkpoints: any[] = [];
+  internal.client.checkpointBrowser = async (_id: string, revision: number, payload: any) => {
+    checkpoints.push(payload);
+    return {
+      ...record(),
+      revision: revision + 1,
+      desired_run_state: 'stopped',
+      can_edit: true,
+      execution_lease_kind: payload.release_execution_lease ? 'none' : 'physics',
+      execution_epoch: payload.release_execution_lease ? 4 : 3,
+    };
+  };
+
+  // Resting L0 dynamic entity keeps local physics enabled for frame-0 response without claiming L1.
+  sync.enforceExecutionLeases();
+  assert.equal(entity.isPhysicsSimulationEnabled(), true);
+  sync.publishPoses();
+  assert.equal(claimCalls.length, 0, 'resting L0 dynamic entity must not claim L1 lease');
+
+  // Wake motion triggers L1 physics lease claim and pose streaming.
+  entity.velocity.set(0, -1.5, 0);
+  sync.publishPoses();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(claimCalls.length, 1);
+  assert.deepEqual(claimCalls[0], { codeIds: [], options: { physicsEntityIds: [entity.publicId] } });
+  assert.equal(entity.serverExecutesLocally, true);
+  assert.equal(entity.serverExecutionLeaseKind, 'physics');
+  sync.publishPoses();
+  assert.equal(sentPoses.length, 1);
+  assert.equal(sentPoses[0].execution_epoch, 3);
+
+  // Routine 6s pose-only checkpoint is skipped while holding active L1 physics lease.
+  entity.position.set(2, 30, 3);
+  await internal.persistRecord({ ...savedRecord(entity), slot: frozenSlot, position: [2, 30, 3] }, false);
+  assert.equal(checkpoints.length, 0, 'periodic pose-only checkpoints are skipped during active L1 physics');
+
+  // Sleep triggers one resting checkpoint with release_execution_lease: true and returns to L0.
+  sleeping = true;
+  sync.publishPoses();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0].release_execution_lease, true);
+  assert.equal(entity.serverExecutesLocally, false);
+  assert.equal(entity.serverExecutionLeaseKind, 'none');
+  assert.equal(entity.isPhysicsSimulationEnabled(), true, 'back at L0, local dynamic physics stays ready for frame-0 impacts');
+});
+
+test('remote L1 physics stream projects poses while keeping control and editing preemptible, and moving Stop downgrades L2 to L1', async t => {
+  const { sync, created } = harness('observer-2', {
+    desired_run_state: 'stopped',
+    can_control: true,
+    can_edit: true,
+    execution_user_id: 'owner-1',
+    execution_lease_kind: 'physics',
+    execution_epoch: 2,
+    execution_lease_expires_at: new Date(Date.now() + 8_000).toISOString(),
+  });
+  t.after(() => sync.stop());
+  const internal = sync as any;
+  await sync.poll();
+  const entity = created[0];
+  entity.bodyType = 'dynamic';
+  internal.contraptions.findActiveContraptionByPublicId = () => entity;
+  assert.equal(entity.serverExecutionLeaseKind, 'physics');
+  assert.equal(entity.serverCanControl, true, 'L1 physics lease never locks Start/Stop control');
+  assert.equal(entity.serverCanEdit, true, 'L1 physics lease never locks authored edits');
+  assert.equal(entity.isPhysicsSimulationEnabled(), false, 'remote L1 freezes local solver to project incoming poses');
+
+  let applied = 0;
+  entity.applyReplicaBodyPoses = () => { applied++; };
+  sync.receivePose({
+    entity_id: entity.publicId,
+    execution_epoch: 2,
+    sequence: 1,
+    revision: entity.serverRevision,
+    definition_digest: entity.serverDefinitionDigest,
+    lease_expires_at: new Date(Date.now() + 8_000).toISOString(),
+    lease_kind: 'physics',
+    bodies: [{ id: 'root', position: [3, 28, 4], quaternion: [0, 0, 0, 1], velocity: [1, 0, 0], angularVelocity: [0, 0, 0] }],
+  });
+  assert.equal(entity.serverDesiredRunState, 'stopped');
+  assert.equal(entity.serverCanControl, true);
+  sync.updateReplicaPoses(0.05);
+  assert.equal(applied, 1, 'L1 physics frames project onto stopped replica entities');
+
+  // Preempt L1 with L2 Start, then Stop while moving dynamically to verify L2 -> L1 downgrade.
+  const runStateCalls: any[] = [];
+  internal.client.setRunState = async (_id: string, state: 'running' | 'stopped', _rev: number, _inst: string, _ep?: number, stopPose?: any, opts?: any) => {
+    runStateCalls.push({ state, stopPose, opts });
+    if (state === 'running') {
+      return {
+        ...record(),
+        can_control: true,
+        can_edit: true,
+        desired_run_state: 'running',
+        execution_user_id: 'observer-2',
+        execution_lease_kind: 'code',
+        execution_epoch: 3,
+        revision: 2,
+        execution_lease_expires_at: new Date(Date.now() + 8_000).toISOString(),
+      };
+    }
+    return {
+      ...record(),
+      can_control: true,
+      can_edit: true,
+      desired_run_state: 'stopped',
+      execution_user_id: 'observer-2',
+      execution_lease_kind: 'physics',
+      execution_epoch: 3,
+      revision: 3,
+      execution_lease_expires_at: new Date(Date.now() + 8_000).toISOString(),
+    };
+  };
+  await internal.setRunState(entity, 'running');
+  assert.equal(entity.serverExecutesLocally, true);
+  assert.equal(entity.serverExecutionLeaseKind, 'code');
+
+  entity.velocity = new THREE.Vector3(4, 0, 0);
+  entity.rigidBodies = new Map([['root', { id: 'root', bodyType: 'dynamic', velocity: entity.velocity, angularVelocity: new THREE.Vector3() }]]);
+  await internal.setRunState(entity, 'stopped');
+  assert.deepEqual(runStateCalls[1], { state: 'stopped', stopPose: undefined, opts: { retainPhysicsLease: true } });
+  assert.equal(entity.serverDesiredRunState, 'stopped');
+  assert.equal(entity.serverExecutesLocally, true);
+  assert.equal(entity.serverExecutionLeaseKind, 'physics');
+  assert.equal(entity.isPhysicsSimulationEnabled(), true);
+});

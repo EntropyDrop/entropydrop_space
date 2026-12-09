@@ -36,11 +36,11 @@ Chapter 09 teaches entity creation with the micro-voxel wheel. It floats
 horizontally one metre above the ground and is selected with the default
 Y-axis cylinder between the blue and green corners. It has an unbroken tire and eight spokes on its lower face;
 the upper half has an open recessed barrel, so the two faces are distinguishable.
-Assemble it with `G`: the new entity defaults to stopped and kinematic.
+The sign contrasts `G` (dynamic assembly with gravity) and `H` (anchored kinematic assembly). Assemble the floating wheel with `H`: the new kinematic entity stays airborne at its authored pose with scripts stopped and physics active.
 Switch to Wrench (`3`) and hold LMB to carry it directly to **10 CODE**.
 
 Chapter 10 directly programs `self.setSpinYAxisRPM(30)` to spin around local Y.
-The default kinematic body accepts code-driven motion without gravity; no body
+The kinematic body assembled with `H` accepts code-driven motion without gravity; no body
 type change is needed. Once attached, it follows the chassis.
 The sign and the note above the code editor explain that the tutorial demonstrates how entities work;
 in the full game, players can ask AI to configure and program entities using
@@ -50,7 +50,7 @@ in its right-click menu, then choose **Cut to backpack**. This saves the complet
 wheel with its code before removing the world instance and switches to Hammer.
 Take this module forward to **11 INSTALL** to fit the car's one missing wheel.
 
-Chapter 11 provides a stopped, kinematic pickup with its chassis and three wheels
+Chapter 11 provides a kinematic pickup (scripts stopped, physics active) with its chassis and three wheels
 already assembled. The right rear axle, facing the approach from chapter 10, is
 empty. The three installed wheels already have the correct spin direction, so the
 player's `self.setSpinYAxisRPM(30)` wheel works without any further code edits.
@@ -62,7 +62,7 @@ surface. Press Up twice to turn its hollow face toward the car, then click LMB t
 pin the preview. Drag XYZ to center it on the pad and press Enter to install it.
 The preview's wave link identifies the parent component. The wheel becomes the
 fourth child of the chassis, retaining the code written in chapter 10. Leave the
-completed car stopped until chapter 12.
+completed car's scripts stopped until chapter 12.
 
 The body is a double-cab off-road pickup with a low hood, four doors, tinted
 windows, an open cargo bed, a sport bar and flared wheel arches. It is 9 m long,
@@ -75,13 +75,12 @@ and its three preinstalled wheels without changing the workbench or other lesson
 Chapter 10 first teaches Stop as Wrench (`3`) plus double left-click,
 after returning from the editor with Escape;
 chapter 12 moves the completed car to the driving lane and aligns it with the lane.
-Right-click the car and set **Type: dynamic**, which automatically enables gravity.
-The wheels remain kinematic. Start with a Wrench double-click to let the car fall
-onto its wheels and drive; double-click again to stop it.
+Right-click the car and set **Type: dynamic**, which automatically enables gravity and lets the car immediately drop onto its four wheels because entity physics is always active.
+The wheels remain kinematic. Start code with a Wrench double-click (`START CODE`) so the wheel motors drive the car forward; double-click again (`STOP CODE`) to cut wheel motor scripts while physics lets the car come to rest.
 Kinematic wheel scripts drive the dynamic chassis through terrain contact
 friction; the chassis needs no thrust script. Keep wheel collision enabled,
 use a nonzero wheel friction, and point the car along the lane before starting.
-New assemblies default to kinematic; switching a body to dynamic enables gravity.
+World selections assembled with `G` default to dynamic with gravity enabled, while `H` assembles an anchored kinematic entity (splitting an internal sub-contraption with `G` stays kinematic); switching a kinematic body to dynamic enables gravity.
 Existing saved entities retain their authored settings; the provided tutorial chassis
 starts kinematic so the player can learn the transition in chapter 12.
 

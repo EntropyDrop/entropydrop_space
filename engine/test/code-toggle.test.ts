@@ -312,7 +312,7 @@ test('a component runtime error automatically stops the whole entity', async () 
 
   contraption.update(1 / 60, null, {});
   assert.equal(contraption.scriptStatus, 'stopped');
-  assert.equal(contraption.isPhysicsSimulationEnabled(), false);
+  assert.equal(contraption.isPhysicsSimulationEnabled(), true);
   assert.equal(contraption.isNodeScriptEnabled('root'), false);
   assert.equal(contraption.isNodeScriptEnabled('arm'), false);
   assert.deepEqual(contraption.getComponentState('arm'), {}, 'the interrupted tick state is discarded');
@@ -337,7 +337,7 @@ test('a fatal time or fuel budget result automatically stops the whole entity', 
   }, {});
 
   assert.equal(contraption.scriptStatus, 'stopped');
-  assert.equal(contraption.isPhysicsSimulationEnabled(), false);
+  assert.equal(contraption.isPhysicsSimulationEnabled(), true);
   assert.equal(contraption.isNodeScriptEnabled('root'), false);
   assert.equal(contraption.isNodeScriptEnabled('arm'), false);
   assert.deepEqual(contraption.getComponentState('root'), {});
@@ -354,10 +354,27 @@ test('three consecutive returned slow frames automatically stop the whole entity
   assert.equal(contraption.recordScriptExecutionTime('arm', 70), false);
   assert.equal(contraption.recordScriptExecutionTime('arm', 60), true);
   assert.equal(contraption.scriptStatus, 'stopped');
-  assert.equal(contraption.isPhysicsSimulationEnabled(), false);
+  assert.equal(contraption.isPhysicsSimulationEnabled(), true);
   assert.equal(contraption.isNodeScriptEnabled('arm'), false);
   assert.equal(contraption.isNodeScriptEnabled('root'), false);
   assert.match(contraption.nodeScriptErrors.get('arm'), /exceeded 50 ms/);
+});
+
+test('stopAllNodeScripts restores persisted BodyConfig defaults while preserving dynamic velocity, and resetConstructionPose zeroes motion', async () => {
+  const { contraption } = makeContraption();
+  contraption.setBodyType('dynamic');
+  contraption.setNodeGravityEnabled('root', false, { runtimeOnly: true });
+  contraption.velocity.set(4, 1.5, -2);
+  contraption.getRigidBody('root')!.velocity.set(4, 1.5, -2);
+  contraption.stopAllNodeScripts();
+  assert.equal(contraption.scriptStatus, 'stopped');
+  assert.equal(contraption.isPhysicsSimulationEnabled(), true);
+  assert.equal(contraption.getNodeGravityEnabled('root'), true, 'runtime gravity override resets to persisted default');
+  assert.deepEqual(contraption.velocity.toArray(), [4, 1.5, -2], 'stopping scripts preserves live dynamic momentum');
+  assert.equal(contraption.canEditInternalSelection(), false, 'moving dynamic entity cannot be internally edited until at rest');
+  contraption.resetConstructionPose();
+  assert.deepEqual(contraption.velocity.toArray(), [0, 0, 0]);
+  assert.equal(contraption.canEditInternalSelection(), true);
 });
 
 

@@ -122,7 +122,7 @@ const bodyEntries: ApiEntry[] = [
   { signature: 'self.constraints.all()', description: 'Return a frozen snapshot of constraints connected to this component.' },
   { signature: 'self.constraints.create(options: Value)', description: "Queue a `point`, `hinge`, or `weld`; `bodyA:null` denotes the external world and an omitted `bodyA` uses the structural parent (or external world for the root). Immediate Worker success is provisional `{ok:true,id:null,reason:'queued'}`. Supply an explicit ID for later lookup. Stiffness defaults to 0.9, `collideConnected` to false, omitted anchors use pivots, and hinge limits are radians." },
   { signature: 'self.constraints.remove(id)', description: 'Queue removal of one constraint; returns boolean.' },
-  { signature: 'self.stop()', description: 'Root-only global Stop: disable entity physics and scripts, clear state/time/tick/motion, reset child poses, and restore persisted BodyConfig defaults. Collision and selection shapes remain active. Child code must call `ctx.root.stop()`.' }
+  { signature: 'self.stop()', description: 'Root-only global script Stop: halt all component scripts, clear state/time/tick/latched script commands, reset kinematic child poses, and restore persisted BodyConfig defaults while keeping entity physics simulation active (dynamic bodies preserve live poses and momentum). Collision and selection shapes remain active. Child code must call `ctx.root.stop()`.' }
 ];
 
 const worldEntries: ApiEntry[] = [
@@ -182,7 +182,7 @@ export const SPACE_SCRIPT_API_V3: ScriptApiContract = {
         'Coordinates are right-handed and Y-up: +X right, +Y up, -Z forward. Euler angles use YXZ order; quaternions are `[x,y,z,w]`.',
         "A component pivot starts at its own block AABB centroid and never moves automatically after block edits. Use `getBounds()` then `setPivot(bounds.get('center').asVector())` to recenter a kinematic body without moving its blocks.",
         "Component IDs are unique across the entire entity; no string is reserved. The root is identified structurally by `parentId` equal to the empty string in the typed SDK, and a child's local position is its pivot offset in the parent pivot frame.",
-        'Entities have only running and stopped states. Start enables entity physics and all component scripts. Stop disables physics and scripts, clears state/time/tick/motion, resets child transforms, and restores persisted BodyConfig defaults. Individual component code switches do not create a third entity state.',
+        'Entity physics simulation runs automatically (`kinematic` bodies hold their authored pose unless driven by code; `dynamic` bodies respond immediately to gravity, forces, contacts, and constraints). Script playback has only running and stopped states: Start enables all component scripts, and Stop halts component scripts, clears state/time/tick/latched commands, resets kinematic child transforms, and restores persisted BodyConfig defaults while preserving live dynamic poses and velocities. Individual component code switches do not create a third entity state.',
         'BodyConfig defaults are type, mass, restitution, friction, gravity, and collision. Script setters are runtime-only; serialization always writes defaults.',
         'Collision defaults to enabled. A disabled component remains rendered/editable but has no terrain, player, entity, or raycast shapes.'
       ]
@@ -217,7 +217,7 @@ self.applyForce([dx, 0, dz]);`
         'Each component owns `self.state`. Completed state survives chunk streaming and disabling component code; Stop clears it.',
         "Queued mutation success means command-buffer admission (`reason:'queued'`), not final commit. Successful admission includes `commandId`; the main thread revalidates bounds, occupancy, and permissions and publishes the final result through `ctx.commands` on the next submitted frame.",
         'Limits: 4 MiB aggregate WASM linear-memory quota, 16 KiB stack per invocation, 1 MiB serialized state, 1 MiB host-bridge allocations per tick, 64 components per entity, 256 commands, 256 world voxel reads, and 64 raycasts per tick, 100 ms initialization and 50 ms script execution per component, independent 250 ms aggregate initialization/execution budgets, a 500 ms total tick ceiling, and 100,000 metered WASM function/loop entries shared by initialization and execution per entity tick. Initialization includes instance creation/reset, guest startup and host context setup; execution includes synchronous host calls. Compilation is asynchronous and excluded from both. Retained linear memory plus reset images is separately capped at 4 MiB per entity.',
-        'Any component runtime exception or time/fuel/memory budget failure triggers global Stop: entity physics and every component script stop, state/time/motion and runtime BodyConfig changes reset, and commands from the interrupted tick are discarded. The error remains available for diagnosis.',
+        'Any component runtime exception or time/fuel/memory budget failure triggers global script Stop: every component script stops, state/time/latched commands and runtime BodyConfig changes reset while physics simulation remains active, and commands from the interrupted tick are discarded. The error remains available for diagnosis.',
         'Entities only exist and run while their wrapped root chunk is active; streaming serializes identity, hierarchy, physics, scripts, defaults, and completed state.'
       ],
       examples: [{
@@ -275,7 +275,7 @@ self.decorations.upsert("panel", panel);` }]
           title: 'Rigid body, constraints, and Stop',
           entries: bodyEntries,
           notes: [
-            '`self.body` setters alter runtime values only. They persist until global Stop, which disables dynamics while retaining static collision/query shapes and restores persisted defaults.',
+            '`self.body` setters alter runtime values only. They persist until global script Stop, which restores persisted defaults while keeping physics and collision/query shapes active.',
             '`self.body.apply*` targets the current component body and bypasses the legacy `ctx.limits`/HUD budget, but rejects non-finite values and components above `1e12`.',
             'Constraint creation is queued. Supply an explicit ID when later script logic requires a stable name; hinge limits are radians.'
           ]
@@ -299,7 +299,7 @@ self.decorations.upsert("panel", panel);` }]
       notes: [
         'Selections are capped at a 256×256×256 AABB. Boxes can clamp; sparse operations that exceed the cap fail with `bounds_exceeded`.',
         'Mutations update an optimistic in-tick snapshot, but the main thread can still reject internal entity edits with `entity_not_stopped`.',
-        "New assemblies are stopped (physics and scripts disabled) until Start. Body defaults: kinematic, restitution 0.1, friction 0.7, gravity disabled, and mass equal to owned block count × 10 kg with a 0.1 kg minimum. Explicit assembly options override these defaults. Switching to dynamic enables gravity; saved entities retain their settings.",
+        "New assemblies start with scripts stopped and physics simulation active. Body defaults: kinematic, restitution 0.1, friction 0.7, gravity disabled, and mass equal to owned block count × 10 kg with a 0.1 kg minimum. Explicit assembly options override these defaults. Switching to dynamic enables gravity immediately; saved entities retain their settings.",
         'Gate destructive selection commands with `self.state` or an input edge so they run once.'
       ]
     },

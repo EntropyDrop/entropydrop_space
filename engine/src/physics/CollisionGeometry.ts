@@ -89,20 +89,51 @@ export class CollisionBoxIndex<T extends CollisionBounds> {
   private readonly boxes: readonly T[];
   constructor(boxes: readonly T[]) {
     this.boxes = boxes;
-    const build = (indices: number[]): IndexNode => {
-      const bounds = collisionBoundsOf(indices.map(index => boxes[index]));
-      if (indices.length <= 8) return { ...bounds, indices };
-      const axes = [
-        ['minX', 'maxX'], ['minY', 'maxY'], ['minZ', 'maxZ'],
-      ] as const;
-      const [min, max] = [...axes].sort((a, b) => (
-        (bounds[b[1]] - bounds[b[0]]) - (bounds[a[1]] - bounds[a[0]])
-      ))[0];
-      indices.sort((a, b) => (boxes[a][min] + boxes[a][max]) - (boxes[b][min] + boxes[b][max]) || a - b);
-      const middle = Math.floor(indices.length / 2);
-      return { ...bounds, left: build(indices.slice(0, middle)), right: build(indices.slice(middle)) };
+    const count = boxes.length;
+    if (count === 0) {
+      this.root = {
+        minX: Infinity, minY: Infinity, minZ: Infinity,
+        maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity,
+        indices: []
+      };
+      this.bounds = this.root;
+      return;
+    }
+    const indices = new Int32Array(count);
+    for (let i = 0; i < count; i++) indices[i] = i;
+    const build = (start: number, end: number): IndexNode => {
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let i = start; i < end; i++) {
+        const b = boxes[indices[i]];
+        if (b.minX < minX) minX = b.minX;
+        if (b.minY < minY) minY = b.minY;
+        if (b.minZ < minZ) minZ = b.minZ;
+        if (b.maxX > maxX) maxX = b.maxX;
+        if (b.maxY > maxY) maxY = b.maxY;
+        if (b.maxZ > maxZ) maxZ = b.maxZ;
+      }
+      const len = end - start;
+      if (len <= 8) {
+        const leaf = new Array<number>(len);
+        for (let i = 0; i < len; i++) leaf[i] = indices[start + i];
+        return { minX, minY, minZ, maxX, maxY, maxZ, indices: leaf };
+      }
+      const spanX = maxX - minX;
+      const spanY = maxY - minY;
+      const spanZ = maxZ - minZ;
+      const sub = indices.subarray(start, end);
+      if (spanX >= spanY && spanX >= spanZ) {
+        sub.sort((a, b) => (boxes[a].minX + boxes[a].maxX) - (boxes[b].minX + boxes[b].maxX) || a - b);
+      } else if (spanY >= spanZ) {
+        sub.sort((a, b) => (boxes[a].minY + boxes[a].maxY) - (boxes[b].minY + boxes[b].maxY) || a - b);
+      } else {
+        sub.sort((a, b) => (boxes[a].minZ + boxes[a].maxZ) - (boxes[b].minZ + boxes[b].maxZ) || a - b);
+      }
+      const middle = start + (len >> 1);
+      return { minX, minY, minZ, maxX, maxY, maxZ, left: build(start, middle), right: build(middle, end) };
     };
-    this.root = build(boxes.map((_, index) => index));
+    this.root = build(0, count);
     this.bounds = this.root;
   }
   query(bounds: CollisionBounds): T[] {

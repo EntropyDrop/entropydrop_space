@@ -42,7 +42,8 @@ function vehicleFixture(t: test.TestContext) {
 
 test('chapter 11 starts with a stopped kinematic car and three correctly oriented, programmed wheels', t => {
   const { world, chassis } = vehicleFixture(t);
-  assert.equal(chassis.isPhysicsSimulationEnabled(), false);
+  assert.equal(chassis.scriptStatus, 'stopped');
+  assert.equal(chassis.isPhysicsSimulationEnabled(), true);
   assert.equal(chassis.bodyType, 'kinematic');
   assert.equal(chassis.useGravity, false);
   assert.equal(chassis.getNodeScript(chassis.rootComponentId), '');
@@ -202,13 +203,15 @@ test('the player programs one wheel, installs it once, then drives the completed
     .filter(([x, y, z]) => selected.has(`${x},${y},${z}`))
     .map(([x, y, z, color]) => ({ localX: x / 8 - wheelBounds.minX, localY: y / 8 - wheelBounds.minY,
       localZ: z / 8 - wheelBounds.minZ, size: 0.125, block: 1, color }));
-  // Use the same assembly commit as G, with the authored wheel's airborne pose.
+  // Use the same kinematic assembly commit taught by H on the chapter 09 sign, keeping the authored wheel's airborne pose.
   const wheel = manager.commitPreparedAssembly(wheelBlocks,
-    new THREE.Vector3(wheelBounds.minX, wheelBounds.minY, wheelBounds.minZ))!;
+    new THREE.Vector3(wheelBounds.minX, wheelBounds.minY, wheelBounds.minZ),
+    undefined, { bodyType: 'kinematic' })!;
   assert.ok(wheel);
   assert.equal(wheel.bodyType, 'kinematic');
   assert.equal(wheel.useGravity, false);
-  assert.equal(wheel.isPhysicsSimulationEnabled(), false, 'new assemblies are stopped and ready to carry');
+  assert.equal(wheel.scriptStatus, 'stopped');
+  assert.equal(wheel.isPhysicsSimulationEnabled(), true, 'new kinematic assemblies stay stationary with physics active');
   assert.equal(wheel.canEditInternalSelection(), true);
   const groundPhysics = new ContraptionPhysics({
     getBlock: (_x, y, _z) => y < 17 ? 1 : 0,
@@ -232,7 +235,8 @@ test('the player programs one wheel, installs it once, then drives the completed
   wheel.updateTransform();
   controller.releaseWrenchGrab();
   assert.equal(wheel.bodyType, 'kinematic');
-  assert.equal(wheel.isPhysicsSimulationEnabled(), false);
+  assert.equal(wheel.scriptStatus, 'stopped');
+  assert.equal(wheel.isPhysicsSimulationEnabled(), true);
   const wheelStart = wheel.position.clone();
   assert.equal(await setScript(wheel, wheelCode), true);
   wheel.enableAllNodeScripts();
@@ -280,7 +284,8 @@ test('the player programs one wheel, installs it once, then drives the completed
   const wheelCenter = new THREE.Vector3(mount.x, mount.y, mount.z + mount.side * .25);
   assert.ok(chassis.getEntityNodeWorldPosition(installed.id).distanceTo(wheelCenter) < .01, 'the wheel pivot aligns with the axle');
   installedCodes.set(installed.id, wheelCode);
-  assert.equal(chassis.isPhysicsSimulationEnabled(), false, 'installation leaves the car stopped');
+  assert.equal(chassis.scriptStatus, 'stopped', 'installation leaves the car scripts stopped');
+  assert.equal(chassis.isPhysicsSimulationEnabled(), true);
   assert.equal(chassis.getNodeScript(chassis.rootComponentId), '', 'the chassis needs no code');
   for (const [id, code] of installedCodes) assert.equal(chassis.getNodeScript(id), code, 'preinstalled wheel programs remain intact');
   assert.equal(manager.contraptions.length, 1, 'the last wheel becomes part of the car');
@@ -301,18 +306,22 @@ test('the player programs one wheel, installs it once, then drives the completed
   assert.equal(chassis.useGravity, false);
   assert.equal(await controller.performEntityMenuAction(chassis, 'set-dynamic'), true);
   assert.equal(chassis.useGravity, true, 'chapter 12 enables gravity by changing the root type');
-  chassis.enableAllNodeScripts();
-  await chassis.scriptRuntimeClient.ready();
   const physics = new ContraptionPhysics({
     getBlock: (_x, y, _z) => y < 0 ? 1 : 0,
     raycast: point => ({ hit: true, distance: point.y }),
     raycastMicro: () => ({ hit: false }),
   });
   const start = chassis.position.clone();
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 5; i++) {
     chassis.update(0.05, null, { gravity: [0, -18, 0], world: null });
     physics.update(chassis, 0.05);
-    if (i === 4) assert.ok(chassis.position.y < start.y - .25, 'the newly dynamic car visibly falls under gravity');
+  }
+  assert.ok(chassis.position.y < start.y - .25, 'switching to dynamic immediately lets gravity pull the car down before starting code');
+  chassis.enableAllNodeScripts();
+  await chassis.scriptRuntimeClient.ready();
+  for (let i = 0; i < 95; i++) {
+    chassis.update(0.05, null, { gravity: [0, -18, 0], world: null });
+    physics.update(chassis, 0.05);
   }
   assert.equal(chassis.bodyType, 'dynamic', 'chapter 12 switches the chassis to dynamic');
   assert.equal(chassis.entityNodes.size, 5);
@@ -330,6 +339,9 @@ test('the player programs one wheel, installs it once, then drives the completed
   const lowestPoint = chassis.getVisualWorldBounds().min.y;
   assert.ok(lowestPoint > -.2 && lowestPoint < .3, 'the completed car stays on its wheels');
   chassis.stopAllNodeScripts();
-  assert.equal(chassis.isPhysicsSimulationEnabled(), false);
-  assert.equal(chassis.velocity.lengthSq(), 0);
+  assert.equal(chassis.scriptStatus, 'stopped');
+  assert.equal(chassis.isPhysicsSimulationEnabled(), true);
+  for (const node of chassis.entityNodes.values()) if (node.parentId !== null) {
+    assert.equal(node.localAngularVelocity.lengthSq(), 0, 'stopping scripts cuts wheel motor spin');
+  }
 });

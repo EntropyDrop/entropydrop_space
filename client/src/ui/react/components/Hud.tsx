@@ -516,6 +516,10 @@ function assembleCurrentSelection(controller: any) {
   return controller?.assembleSelection?.(ContraptionMode.PROGRAMMABLE);
 }
 
+function assembleKinematicSelection(controller: any) {
+  return controller?.assembleSelectionKinematic?.(ContraptionMode.PROGRAMMABLE);
+}
+
 function SelectorPanel() {
   const { selector, controller, selectedColor, paletteColors, selectedColorIndex } = useSpaceUiFields('selector', 'controller', 'selectedColor', 'paletteColors', 'selectedColorIndex');
   const activeHex = colorToHex(selectedColor ?? 0xf2a93b);
@@ -559,18 +563,41 @@ function SelectorPanel() {
           })}
         </div>
         <div className="selector-action-buttons">
-          <button id="assemble-btn" className="banner-btn primary" disabled={!selector.canAssemble} onClick={() => assembleCurrentSelection(controller)}>{selector.assembleLabel}</button>
-          <button id="fill-btn" className="banner-btn secondary" title="Fill selection with the active color (F)" disabled={!selector.canModify} onClick={() => controller?.fillSelectionBlocks?.()}>
+          <button
+            id="assemble-btn"
+            type="button"
+            className="banner-btn primary"
+            title={selector.isSubContraptionAssembly
+              ? 'Split selected blocks into a kinematic child component (G)'
+              : 'Assemble into a dynamic contraption with gravity and collisions (G)'}
+            disabled={!selector.canAssemble}
+            onClick={() => assembleCurrentSelection(controller)}
+          >
+            {selector.assembleLabel}
+          </button>
+          {!selector.isSubContraptionAssembly ? (
+            <button
+              id="assemble-kinematic-btn"
+              type="button"
+              className="banner-btn secondary"
+              title="Assemble into an anchored kinematic contraption without gravity (H)"
+              disabled={!selector.canAssembleKinematic}
+              onClick={() => assembleKinematicSelection(controller)}
+            >
+              Kinematic (H)
+            </button>
+          ) : null}
+          <button id="fill-btn" type="button" className="banner-btn secondary" title="Fill selection with the active color (F)" disabled={!selector.canModify} onClick={() => controller?.fillSelectionBlocks?.()}>
             <span className="btn-color-dot" style={{ background: activeBackground }} />
             Fill (F)
           </button>
-          <button id="paint-btn" className="banner-btn secondary" title="Recolor selection with the active color (P)" disabled={!selector.canModify} onClick={() => controller?.paintSelectionBlocks?.()}>
+          <button id="paint-btn" type="button" className="banner-btn secondary" title="Recolor selection with the active color (P)" disabled={!selector.canModify} onClick={() => controller?.paintSelectionBlocks?.()}>
             <span className="btn-color-dot" style={{ background: activeBackground }} />
             Paint (P)
           </button>
-          <button id="copy-btn" className="banner-btn secondary" title="Copy selected blocks and complete entities inside the world selection (R)" disabled={!selector.canCopy} onClick={() => controller?.copySelectionSmart?.()}>Copy (R)</button>
-          <button id="cut-btn" className="banner-btn secondary" title="Cut selection to the hotbar (X)" disabled={!selector.canCopy} onClick={() => controller?.cutSelectionSmart?.()}>Cut (X)</button>
-          <button id="delete-btn" className="banner-btn danger" title="Delete selection (Del)" disabled={!selector.canDelete} onClick={() => controller?.deleteSelectionBlocks?.()}>Delete (Del)</button>
+          <button id="copy-btn" type="button" className="banner-btn secondary" title="Copy selected blocks and complete entities inside the world selection (R)" disabled={!selector.canCopy} onClick={() => controller?.copySelectionSmart?.()}>Copy (R)</button>
+          <button id="cut-btn" type="button" className="banner-btn secondary" title="Cut selection to the hotbar (X)" disabled={!selector.canCopy} onClick={() => controller?.cutSelectionSmart?.()}>Cut (X)</button>
+          <button id="delete-btn" type="button" className="banner-btn danger" title="Delete selection (Del)" disabled={!selector.canDelete} onClick={() => controller?.deleteSelectionBlocks?.()}>Delete (Del)</button>
         </div>
       </div>
       <PaletteEditor />
@@ -702,14 +729,30 @@ function SelectorContextMenu() {
             </button>
           </div>
           <div className="selector-context-actions">
-            <button type="button" role="menuitem" disabled={!canSelectAll} title="Select all directly owned blocks of the current entity component and confirm A/B" onClick={() => run(() => controller?.selectAllSelectionBlocks?.())}>Select All</button>
-            <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} onClick={() => run(() => assembleCurrentSelection(controller))}>{selector.assembleLabel}</button>
-            <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.fillSelectionBlocks?.())}>Fill <kbd>F</kbd></button>
-            <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.paintSelectionBlocks?.())}>Paint <kbd>P</kbd></button>
-            <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.copySelectionSmart?.())}>Copy <kbd>R</kbd></button>
-            <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.cutSelectionSmart?.())}>Cut <kbd>X</kbd></button>
-            <button type="button" role="menuitem" className="danger" disabled={!selector.canDelete} onClick={() => run(() => controller?.deleteSelectionBlocks?.())}>Delete <kbd>Del</kbd></button>
-            <button type="button" role="menuitem" disabled={!selector.hasSelection} onClick={() => run(() => controller?.clearSelection?.())}>Clear Selection</button>
+            {selector.isSubContraptionAssembly ? (
+              <>
+                <button type="button" role="menuitem" disabled={!canSelectAll} title="Select all directly owned blocks of the current entity component and confirm A/B" onClick={() => run(() => controller?.selectAllSelectionBlocks?.())}>Select All</button>
+                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Split selected blocks into a kinematic child component (G)" onClick={() => run(() => assembleCurrentSelection(controller))}>{selector.assembleLabel}</button>
+                <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.fillSelectionBlocks?.())}>Fill <kbd>F</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.paintSelectionBlocks?.())}>Paint <kbd>P</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.copySelectionSmart?.())}>Copy <kbd>R</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.cutSelectionSmart?.())}>Cut <kbd>X</kbd></button>
+                <button type="button" role="menuitem" className="danger" disabled={!selector.canDelete} onClick={() => run(() => controller?.deleteSelectionBlocks?.())}>Delete <kbd>Del</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.hasSelection} onClick={() => run(() => controller?.clearSelection?.())}>Clear Selection</button>
+              </>
+            ) : (
+              <>
+                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Assemble into a dynamic contraption with gravity and collisions (G)" onClick={() => run(() => assembleCurrentSelection(controller))}>Assemble <kbd>G</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canAssembleKinematic} title="Assemble into an anchored kinematic contraption without gravity (H)" onClick={() => run(() => assembleKinematicSelection(controller))}>Kinematic <kbd>H</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.fillSelectionBlocks?.())}>Fill <kbd>F</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.paintSelectionBlocks?.())}>Paint <kbd>P</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.copySelectionSmart?.())}>Copy <kbd>R</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.cutSelectionSmart?.())}>Cut <kbd>X</kbd></button>
+                <button type="button" role="menuitem" disabled={!canSelectAll} title="Select all directly owned blocks of the current entity component and confirm A/B" onClick={() => run(() => controller?.selectAllSelectionBlocks?.())}>Select All</button>
+                <button type="button" role="menuitem" disabled={!selector.hasSelection} onClick={() => run(() => controller?.clearSelection?.())}>Clear Selection</button>
+                <button type="button" role="menuitem" className="danger" style={{ gridColumn: '1 / -1' }} disabled={!selector.canDelete} onClick={() => run(() => controller?.deleteSelectionBlocks?.())}>Delete <kbd>Del</kbd></button>
+              </>
+            )}
           </div>
         </div>
       </div>

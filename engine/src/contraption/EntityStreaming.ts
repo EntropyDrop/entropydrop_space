@@ -98,9 +98,7 @@ export function captureEntityStreamState(contraption: Contraption, chunk: { id: 
       states,
       runtimeDecorations: wrenchStopped ? [] : contraption.captureRuntimeDecorations(),
       scriptStatus: wrenchStopped ? 'stopped' : contraption.scriptStatus,
-      physicsSimulationEnabled: wrenchStopped
-        ? false
-        : contraption.isPhysicsSimulationEnabled?.() !== false,
+      physicsSimulationEnabled: contraption.isPhysicsSimulationEnabled?.() !== false,
       scriptError: contraption.scriptError,
       nodeScriptErrors: [...contraption.nodeScriptErrors.entries()],
       scriptRuntime: contraption.scriptRuntime,
@@ -125,8 +123,10 @@ export function captureEntityStreamState(contraption: Contraption, chunk: { id: 
       serverCanControl: contraption.serverCanControl === true,
       serverCanEdit: contraption.serverCanEdit === true,
       serverExecutesLocally: contraption.serverExecutesLocally === true,
+      serverExecutionLeaseKind: contraption.serverExecutionLeaseKind || 'none',
       serverExecutionEpoch: Number(contraption.serverExecutionEpoch) || 0,
       serverRevision: Number(contraption.serverRevision) || 0,
+      serverAuthoredRevision: Number(contraption.serverAuthoredRevision) || 0,
       serverPlaybackRevision: Number(contraption.serverPlaybackRevision) || 0,
       serverDesiredRunState: contraption.serverDesiredRunState || null,
       serverDefinitionDigest: contraption.serverDefinitionDigest || null,
@@ -269,5 +269,10 @@ export function restoreEntityStreamState(contraption: Contraption, record: Entit
     contraption.scriptLogs = Array.isArray(record.scriptLogs) ? [...record.scriptLogs] : [];
     contraption.updateTransform();
     // spaceAPI Stop/configuration saves placement while discarding runtime state.
-    if (record.resetRuntime === true) contraption.stopAllNodeScripts();
+    if (record.resetRuntime === true) {
+      contraption.stopAllNodeScripts({ resetDynamicPoses: true });
+      if (record.physicsSimulationEnabled === false) {
+        contraption.setPhysicsSimulationEnabled?.(false, { resetHistory: true });
+      }
+    }
   }

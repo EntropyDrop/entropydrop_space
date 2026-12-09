@@ -31,9 +31,9 @@ consistency contract is [the Space backend contract](../../server/docs/space-bac
 | `/worlds/{id}/entities/browser` | POST | `application/x-protobuf` envelope | Create a browser-authored entity with a runtime snapshot |
 | `/worlds/{id}/entities/{id}/definition` | GET | raw `application/x-protobuf` | Verified canonical definition |
 | `/worlds/{id}/entities/{id}/snapshot` | GET | JSON | Opaque runtime snapshot |
-| `/worlds/{id}/entities/{id}/checkpoint` | PUT | `application/x-protobuf` envelope | Persist runtime state, optional definition |
-| `/worlds/{id}/entities/{id}/run-state` | PUT | JSON | Start/stop with `expected_revision` |
-| `/worlds/{id}/entities/execution-leases` | PUT | JSON | Claim the 8-second browser execution lease |
+| `/worlds/{id}/entities/{id}/checkpoint` | PUT | `application/x-protobuf` envelope | Persist runtime state, optional definition, optional `release_execution_lease` |
+| `/worlds/{id}/entities/{id}/run-state` | PUT | JSON | Start/stop scripts with `expected_revision` (plus optional `retain_physics_lease` / `reset_pose`) |
+| `/worlds/{id}/entities/execution-leases` | PUT | JSON | Claim/renew/release 8-second browser `code` (L2) or `physics` (L1) execution leases |
 | `/worlds/{id}/entities/hosting/list` | GET | JSON | Requester's hosted jobs across the world plus global core capacity |
 | `/worlds/{id}/entities/{id}/hosting` | GET/PUT | JSON, explicit credit budget + operation/epoch | Hosted status, Start, early Stop/release |
 | `/markets/...`, `/api-keys`, `/api-usage` | — | JSON | Market, key management and allowances |
@@ -59,20 +59,32 @@ window and resumes from a world revision captured before the snapshot request.
 This catches edits made during pagination. Superseded requests are canceled,
 and each chunk's revision determines which snapshot can replace it.
 
-Browser checkpoints for running entities, including a script stopping itself,
+Entity physics simulation is decoupled from script playback (`desired_run_state`):
+unleased stopped (`none`, L0) dynamic entities stay locally physics-enabled for instant
+frame-0 response and claim a preemptible `physics` (L1) lease via `physics_entity_ids`
+only when dynamic motion wakes. While holding L1, the browser streams 20 Hz poses
+(`lease_kind: 'physics'`), skips routine 6-second pose checkpoints, and writes one resting
+checkpoint with `release_execution_lease: true` once the entity sleeps (or unloads/times out).
+Browser checkpoints for running L2 (`code`) entities, including a script stopping itself,
 must include the current `execution_instance_id` and `execution_epoch`. The server
 checks that this lease is still live and matches the authenticated holder account.
-World-member entity operations do not check authorship: stopped/unoccupied entities
-are editable by everyone, while an occupied entity requires its endpoint's proof.
+World-member entity operations do not check authorship: unoccupied entities and L1
+`physics`-leased entities remain controllable and editable by everyone (`authored_revision`
+ignores pose-only L1 checkpoints so edits and Start do not hit spurious 409 conflicts),
+while an L2 `code`-occupied entity requires its endpoint's proof.
 Creator `owner_user_id` attribution stays unchanged; `execution_user_id` and
 `executor_name` identify the actual operator. Market publisher permissions remain.
-Stopped construction edits need no lease. Browser `/run-state` requests include
-`execution_instance_id`; Start atomically sets the run bit and grants that endpoint's
-lease under one row lock. Stop of a live browser entity also requires its current
-`execution_epoch`. Delete supplies the same proof through
-`X-Space-Execution-Instance` / `X-Space-Execution-Epoch` headers. Another endpoint,
-including another tab of the same account or an administrator, receives
-`409 ENTITY_OCCUPIED`; it cannot stop/delete/edit the occupied entity. API-key Start
+Stopped L0 construction edits need no lease, and authored edits preempt L1 physics leases.
+Browser `/run-state` requests include `execution_instance_id`; Start atomically sets
+`desired_run_state = 'running'`, preempts any L1 physics lease, bumps `execution_epoch`,
+and grants that endpoint's L2 `code` lease under one row lock. Stop of a live L2 browser
+entity requires its current `execution_epoch`; if dynamic bodies are still moving, passing
+`retain_physics_lease: true` downgrades L2 to L1 in place so the entity coasts to rest
+under physics, whereas stationary Stop sends `stop_pose` (`position`, `quaternion`) and
+releases to L0. Delete supplies lease proof through
+`X-Space-Execution-Instance` / `X-Space-Execution-Epoch` headers (and may preempt L1).
+Another endpoint, including another tab of the same account or an administrator, receives
+`409 ENTITY_OCCUPIED` against a live L2 `code` holder; it cannot stop/delete/edit that L2 entity. API-key Start
 can queue unoccupied running intent, but cannot acquire a browser lease or stop a
 live browser executor. Server-hosted execution uses its separate hosting controls.
 `/hosting/list` is polled independently every three seconds; it does not expand the
@@ -117,7 +129,7 @@ Server → client:
 | --- | --- |
 | `hello` | `protocol`, `input_hz`, `snapshot_hz`, `persistence_seconds`, `entity_pose_hz` (20) |
 | `state` | `server_tick` (int), `players` (array) at `snapshot_hz` |
-| `entity_state` | `items` containing `entity_id`, `execution_epoch`, `sequence`, `revision`, `definition_digest`, `lease_expires_at`, `bodies` |
+| `entity_state` | `items` containing `entity_id`, `execution_epoch`, `sequence`, `revision`, `definition_digest`, `lease_expires_at`, optional `lease_kind` (`"physics"` for L1 physics-only frames), `bodies` |
 | `terrain` | `terrain_revision` (int) — invalidates the REST cursor |
 | `pong` | `client_time` |
 

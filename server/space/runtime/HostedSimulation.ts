@@ -231,7 +231,8 @@ export class HostedSimulation {
         }
         if (item.running) {
           c.physicsSimulationEnabled = true;
-          if (c.scriptStatus !== 'error') c.scriptStatus = 'running';
+          if (c.hasRunnableScripts()) c.enableAllNodeScripts();
+          else if (c.scriptStatus !== 'error') c.scriptStatus = 'running';
           const priorMessageResultIds = new Set(
             (Array.isArray(item.message_results) ? item.message_results : [])
               .map((result: any) => String(result?.commandId || ''))
@@ -241,9 +242,14 @@ export class HostedSimulation {
           hosted.set(item.id, runtime);
           const update = c.update.bind(c);
           c.update = (...args) => {
+            if (!c.isPhysicsSimulationEnabled() || c.scriptStatus === 'stopped') return;
             this.actor = item.id;
-            if (c.isPhysicsSimulationEnabled()) runtime.elapsed += 50;
-            try { return update(...args); } finally { this.actor = null; }
+            runtime.elapsed += 50;
+            try {
+              const stepResult = update(...args);
+              if (c.scriptStatus === 'stopped') c.setPhysicsSimulationEnabled(false);
+              return stepResult;
+            } finally { this.actor = null; }
           };
           if (!this.inBounds(c, item.anchor)) faults.push({ id: item.id, reason: 'hosting_area_limit' });
         } else {
@@ -296,7 +302,7 @@ export class HostedSimulation {
           entry === null || !pendingInbox.has(entry) ? [index] : []
         ));
         return { id, snapshot, definition_base64: Buffer.from(definition).toString('base64'),
-          stopped: !c.isPhysicsSimulationEnabled(), elapsed_ms: elapsed, poses,
+          stopped: !c.isPhysicsSimulationEnabled() || c.scriptStatus === 'stopped', elapsed_ms: elapsed, poses,
           consumed_message_indices: consumedMessageIndices,
           message_results: messageResults };
       });

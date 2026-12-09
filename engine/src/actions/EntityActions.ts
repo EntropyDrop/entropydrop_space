@@ -52,6 +52,40 @@ export function entityMutationEvent(command: any, extra: any = {}) {
   };
 }
 
+function findNodeBlockIndex(
+  contraption: Contraption,
+  nodeId: string,
+  microX: number,
+  microY: number,
+  microZ: number,
+  isStandard: boolean
+) {
+  const span = isStandard ? MICRO_DIVISIONS : 1;
+  const candidate = contraption.entityNodes?.get?.(nodeId)?.meshCellMap?.get?.(`${microX},${microY},${microZ},${span}`);
+  if (candidate && typeof candidate === 'object' && blockOwnerId(contraption, candidate) === nodeId) {
+    const fastIdx = contraption.blocks.indexOf(candidate);
+    if (fastIdx >= 0) return fastIdx;
+  }
+  if (isStandard) {
+    const cell = { x: Math.floor(microX / MICRO_DIVISIONS), y: Math.floor(microY / MICRO_DIVISIONS), z: Math.floor(microZ / MICRO_DIVISIONS) };
+    return contraption.blocks.findIndex(block => (
+      blockOwnerId(contraption, block) === nodeId
+      && (block.size || 1) >= 1
+      && blockInCell(block, cell)
+    ));
+  }
+  const localX = microX / MICRO_DIVISIONS;
+  const localY = microY / MICRO_DIVISIONS;
+  const localZ = microZ / MICRO_DIVISIONS;
+  return contraption.blocks.findIndex(block => (
+    blockOwnerId(contraption, block) === nodeId
+    && (block.size || 1) < 1
+    && Math.abs(block.localX - localX) < 1e-3
+    && Math.abs(block.localY - localY) < 1e-3
+    && Math.abs(block.localZ - localZ) < 1e-3
+  ));
+}
+
 export function executeEntityAction(context: BasicActionContext, command: any): ReturnType<typeof actionResult> {
   const contraption = resolveContraption(context, command.target);
   if (!contraption || !Array.isArray(contraption.blocks)) {
@@ -114,16 +148,19 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         block: placedBlock.block,
         color: placedBlock.color,
         materialId: placedBlock.materialId
-      }));
+      }), { added: [placedBlock], removed: [] });
       return actionResult(command.action, 1, 'placed', { placed: 1, empty: false });
     }
     case 'remove-standard': {
       if (!cell) return actionResult(command.action, 0, 'invalid_position', { removed: 0 });
-      const index = contraption.blocks.findIndex(block => (
-        blockOwnerId(contraption, block) === nodeId
-        && (block.size || 1) >= 1
-        && blockInCell(block, cell)
-      ));
+      const index = findNodeBlockIndex(
+        contraption,
+        nodeId,
+        cell.x * MICRO_DIVISIONS,
+        cell.y * MICRO_DIVISIONS,
+        cell.z * MICRO_DIVISIONS,
+        true
+      );
       if (index < 0) return actionResult(command.action, 0, 'not_found', { removed: 0 });
       const removedBlock = contraption.blocks[index];
       contraption.blocks.splice(index, 1);
@@ -132,16 +169,20 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         size: removedBlock.size || 1,
         block: removedBlock.block,
         color: removedBlock.color
-      }));
+      }), { added: [], removed: [removedBlock] });
       return actionResult(command.action, 1, 'removed', { removed: 1, empty });
     }
     case 'paint-standard': {
       if (!cell) return actionResult(command.action, 0, 'invalid_position', { painted: 0 });
-      const block = contraption.blocks.find(item => (
-        blockOwnerId(contraption, item) === nodeId
-        && (item.size || 1) >= 1
-        && blockInCell(item, cell)
-      ));
+      const index = findNodeBlockIndex(
+        contraption,
+        nodeId,
+        cell.x * MICRO_DIVISIONS,
+        cell.y * MICRO_DIVISIONS,
+        cell.z * MICRO_DIVISIONS,
+        true
+      );
+      const block = index >= 0 ? contraption.blocks[index] : undefined;
       if (!block) return actionResult(command.action, 0, 'not_found', { painted: 0 });
       block.color = resolveColor(command.options ?? command.color, normalizeColor(block.color));
       if (command.options?.materialId !== undefined) {
@@ -166,14 +207,19 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       const localY = micro.y / MICRO_DIVISIONS;
       const localZ = micro.z / MICRO_DIVISIONS;
       const parent = finiteCell([localX, localY, localZ])!;
-      const standardOccupied = contraption.blocks.some(block => (block.size || 1) >= 1 && blockInCell(block, parent));
-      const microOccupied = contraption.blocks.some(block => (
-        (block.size || 1) < 1
-        && Math.abs(block.localX - localX) < 1e-3
-        && Math.abs(block.localY - localY) < 1e-3
-        && Math.abs(block.localZ - localZ) < 1e-3
-      ));
-      if (standardOccupied || microOccupied) {
+      const canUseBlockMap = contraption.blockMap instanceof Map
+        && contraption.lastBlocksSet?.size === contraption.blocks.length;
+      const occupied = canUseBlockMap
+        ? contraption.blockMap.has(`s:${parent.x},${parent.y},${parent.z}`)
+          || contraption.blockMap.has(`m:${micro.x},${micro.y},${micro.z}`)
+        : contraption.blocks.some(block => (block.size || 1) >= 1 && blockInCell(block, parent))
+          || contraption.blocks.some(block => (
+            (block.size || 1) < 1
+            && Math.abs(block.localX - localX) < 1e-3
+            && Math.abs(block.localY - localY) < 1e-3
+            && Math.abs(block.localZ - localZ) < 1e-3
+          ));
+      if (occupied) {
         return actionResult(command.action, 0, 'occupied', { placed: 0 });
       }
       // A micro voxel extends the entity AABB through its parent standard cell.
@@ -203,7 +249,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         block: placedBlock.block,
         color: placedBlock.color,
         materialId: placedBlock.materialId
-      }));
+      }), { added: [placedBlock], removed: [] });
       return actionResult(command.action, 1, 'placed', { placed: 1, empty: false });
     }
     case 'remove-micro':
@@ -215,13 +261,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       const localX = micro.x / MICRO_DIVISIONS;
       const localY = micro.y / MICRO_DIVISIONS;
       const localZ = micro.z / MICRO_DIVISIONS;
-      const index = contraption.blocks.findIndex(block => (
-        blockOwnerId(contraption, block) === nodeId
-        && (block.size || 1) < 1
-        && Math.abs(block.localX - localX) < 1e-3
-        && Math.abs(block.localY - localY) < 1e-3
-        && Math.abs(block.localZ - localZ) < 1e-3
-      ));
+      const index = findNodeBlockIndex(contraption, nodeId, micro.x, micro.y, micro.z, false);
       if (index < 0) {
         const field = command.action === 'paint-micro' ? 'painted' : 'removed';
         return actionResult(command.action, 0, 'not_found', { [field]: 0 });
@@ -262,76 +302,102 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         size: MICRO_SIZE,
         block: removedBlock.block,
         color: removedBlock.color
-      }));
+      }), { added: [], removed: [removedBlock] });
       return actionResult(command.action, 1, 'removed', { removed: 1, empty });
     }
     case 'clear-cell': {
       if (!cell) return actionResult(command.action, 0, 'invalid_position', { removed: 0 });
-      const removedBlocks = contraption.blocks.filter(block => (
-        blockOwnerId(contraption, block) === nodeId
-        && blockInCell(block, cell)
-        && (!command.microOnly || (block.size || 1) < 1)
-      ));
-      const before = contraption.blocks.length;
-      contraption.blocks = contraption.blocks.filter(block => {
-        if (blockOwnerId(contraption, block) !== nodeId || !blockInCell(block, cell)) return true;
-        if (command.microOnly && (block.size || 1) >= 1) return true;
-        return false;
-      });
-      const removed = before - contraption.blocks.length;
+      const removedBlocks: RuntimeVoxel[] = [];
+      const keptBlocks: RuntimeVoxel[] = [];
+      for (const block of contraption.blocks) {
+        if (blockOwnerId(contraption, block) === nodeId
+          && blockInCell(block, cell)
+          && (!command.microOnly || (block.size || 1) < 1)) {
+          removedBlocks.push(block);
+        } else {
+          keptBlocks.push(block);
+        }
+      }
+      const removed = removedBlocks.length;
       if (!removed) return actionResult(command.action, 0, 'not_found', { removed: 0 });
+      contraption.blocks = keptBlocks;
       const empty = finishEntityMutation(context, contraption, 'remove', nodeId, entityMutationEvent(command, {
         cell: [cell.x, cell.y, cell.z],
         cells: removedBlocks.slice(0, 64).map(block => [block.localX, block.localY, block.localZ]),
         truncated: removedBlocks.length > 64
-      }));
+      }), { added: [], removed: removedBlocks });
       return actionResult(command.action, removed, 'removed', { removed, empty });
     }
     case 'subdivide-standard': {
       if (!cell) return actionResult(command.action, 0, 'invalid_position', { subdivided: 0, removed: 0 });
-      const index = contraption.blocks.findIndex(block => (
-        blockOwnerId(contraption, block) === nodeId
-        && (block.size || 1) >= 1
-        && blockInCell(block, cell)
-      ));
+      const index = findNodeBlockIndex(
+        contraption,
+        nodeId,
+        cell.x * MICRO_DIVISIONS,
+        cell.y * MICRO_DIVISIONS,
+        cell.z * MICRO_DIVISIONS,
+        true
+      );
       if (index < 0) return actionResult(command.action, 0, 'not_found', { subdivided: 0, removed: 0 });
       const original = contraption.blocks[index];
       contraption.blocks.splice(index, 1);
+      const baseMicroX = cell.x * MICRO_DIVISIONS;
+      const baseMicroY = cell.y * MICRO_DIVISIONS;
+      const baseMicroZ = cell.z * MICRO_DIVISIONS;
+      const carveIx = micro ? micro.x - baseMicroX : -1;
+      const carveIy = micro ? micro.y - baseMicroY : -1;
+      const carveIz = micro ? micro.z - baseMicroZ : -1;
+      const ownerId = original.entityId ?? nodeId;
+      const color = original.color ?? DEFAULT_BLOCK_COLOR;
+      const materialId = normalizeVoxelMaterialId(original.materialId);
+      const blockType = original.block || BlockTypes.COLOR_BLOCK;
+      const added: RuntimeVoxel[] = [];
+      let removed = 0;
       for (let ix = 0; ix < MICRO_DIVISIONS; ix++) {
         for (let iy = 0; iy < MICRO_DIVISIONS; iy++) {
           for (let iz = 0; iz < MICRO_DIVISIONS; iz++) {
-            contraption.blocks.push({
+            if (micro && ix === carveIx && iy === carveIy && iz === carveIz) {
+              removed = 1;
+              continue;
+            }
+            const microBlock: RuntimeVoxel = {
               localX: cell.x + ix * MICRO_SIZE,
               localY: cell.y + iy * MICRO_SIZE,
               localZ: cell.z + iz * MICRO_SIZE,
               size: MICRO_SIZE,
-              color: original.color ?? DEFAULT_BLOCK_COLOR,
-              materialId: normalizeVoxelMaterialId(original.materialId),
-              block: original.block || BlockTypes.COLOR_BLOCK,
-              entityId: original.entityId ?? nodeId,
+              color,
+              materialId,
+              block: blockType,
+              entityId: ownerId,
               ...(original.part ? { part: original.part } : {})
-            });
+            };
+            contraption.blocks.push(microBlock);
+            added.push(microBlock);
           }
         }
       }
-      let removed = 0;
-      if (micro) {
-        const localX = micro.x / MICRO_DIVISIONS;
-        const localY = micro.y / MICRO_DIVISIONS;
-        const localZ = micro.z / MICRO_DIVISIONS;
-        const carveIndex = contraption.blocks.findIndex(block => (
-          blockOwnerId(contraption, block) === String(original.entityId ?? nodeId)
-          && (block.size || 1) < 1
-          && Math.abs(block.localX - localX) < 1e-3
-          && Math.abs(block.localY - localY) < 1e-3
-          && Math.abs(block.localZ - localZ) < 1e-3
-        ));
+      if (micro && !removed) {
+        const carveIndex = findNodeBlockIndex(contraption, String(ownerId), micro.x, micro.y, micro.z, false);
         if (carveIndex >= 0) {
+          const extraRemoved = contraption.blocks[carveIndex];
           contraption.blocks.splice(carveIndex, 1);
           removed = 1;
+          finishEntityMutation(context, contraption, 'subdivide', String(ownerId), entityMutationEvent(command, {
+            cell: [cell.x, cell.y, cell.z],
+            microOffset: [
+              ((micro.x % MICRO_DIVISIONS) + MICRO_DIVISIONS) % MICRO_DIVISIONS,
+              ((micro.y % MICRO_DIVISIONS) + MICRO_DIVISIONS) % MICRO_DIVISIONS,
+              ((micro.z % MICRO_DIVISIONS) + MICRO_DIVISIONS) % MICRO_DIVISIONS
+            ],
+            size: MICRO_SIZE,
+            block: original.block,
+            color: original.color,
+            materialId
+          }), { added, removed: [original, extraRemoved] });
+          return actionResult(command.action, MICRO_CELLS_PER_BLOCK, 'subdivided', { subdivided: MICRO_CELLS_PER_BLOCK, removed, empty: false });
         }
       }
-      finishEntityMutation(context, contraption, 'subdivide', String(original.entityId ?? nodeId), entityMutationEvent(command, {
+      finishEntityMutation(context, contraption, 'subdivide', String(ownerId), entityMutationEvent(command, {
         cell: [cell.x, cell.y, cell.z],
         microOffset: micro ? [
           ((micro.x % MICRO_DIVISIONS) + MICRO_DIVISIONS) % MICRO_DIVISIONS,
@@ -341,8 +407,8 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         size: MICRO_SIZE,
         block: original.block,
         color: original.color,
-        materialId: normalizeVoxelMaterialId(original.materialId)
-      }));
+        materialId
+      }), { added, removed: [original] });
       return actionResult(command.action, MICRO_CELLS_PER_BLOCK, 'subdivided', { subdivided: MICRO_CELLS_PER_BLOCK, removed, empty: false });
     }
     case 'subdivide-cells': {
@@ -401,7 +467,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         block: sourceBlocks[0].block,
         color: sourceBlocks[0].color,
         materialId: normalizeVoxelMaterialId(sourceBlocks[0].materialId)
-      }));
+      }), { added, removed: sourceBlocks });
       const subdivided = sourceBlocks.length * MICRO_CELLS_PER_BLOCK;
       return actionResult(command.action, subdivided, 'subdivided', { subdivided, removed: 0, empty: false });
     }
@@ -417,6 +483,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       const blockSize = isMicro ? MICRO_SIZE : 1;
       let addedCount = 0;
       let recoloredCount = 0;
+      const addedBlocks: RuntimeVoxel[] = [];
       const blockMap = new Map<string, RuntimeVoxel>();
       for (const b of contraption.blocks) {
         if (blockOwnerId(contraption, b) === nodeId) {
@@ -442,7 +509,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
           const localX = isMicro ? c.x * MICRO_SIZE : c.x;
           const localY = isMicro ? c.y * MICRO_SIZE : c.y;
           const localZ = isMicro ? c.z * MICRO_SIZE : c.z;
-          contraption.blocks.push({
+          const created: RuntimeVoxel = {
             localX,
             localY,
             localZ,
@@ -450,7 +517,9 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
             color: targetColor,
             materialId,
             entityId: nodeId
-          });
+          };
+          contraption.blocks.push(created);
+          addedBlocks.push(created);
           addedCount++;
         }
       }
@@ -458,7 +527,7 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
         finishEntityMutation(context, contraption, addedCount > 0 ? 'place' : 'color', nodeId, entityMutationEvent(command, {
           color,
           materialId
-        }));
+        }), addedCount > 0 ? { added: addedBlocks, removed: [] } : null);
       }
       return actionResult(command.action, addedCount + recoloredCount, 'filled', { added: addedCount, recolored: recoloredCount, color });
     }
@@ -619,19 +688,10 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
     }
     case 'start-scripts': {
       if (contraption.isWrenchGrabbed || context?.manager?.controller?.wrenchGrab?.contraption === contraption) {
-        return actionResult(command.action, 0, 'wrench_grabbed', { status: 'stopped', physicsEnabled: false });
-      }
-      const hasRunnableCode = [...contraption.nodeScripts.values()].some(code => code.trim());
-      if (!hasRunnableCode) {
-        if (contraption.isPhysicsSimulationEnabled?.() === false) {
-          contraption.enableAllNodeScripts?.();
-          invalidateInternalEntitySelections(context, contraption);
-          return actionResult(command.action, 1, 'started', {
-            status: contraption.scriptStatus || 'stopped',
-            physicsEnabled: true
-          });
-        }
-        return actionResult(command.action, 0, 'no_scripts', { status: contraption.scriptStatus || 'stopped' });
+        return actionResult(command.action, 0, 'wrench_grabbed', {
+          status: 'stopped',
+          physicsEnabled: contraption.isPhysicsSimulationEnabled?.() !== false
+        });
       }
       contraption.enableAllNodeScripts?.();
       invalidateInternalEntitySelections(context, contraption);
@@ -641,8 +701,11 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       });
     }
     case 'stop-scripts': {
-      if (contraption.scriptStatus === 'stopped' && contraption.isPhysicsSimulationEnabled?.() === false) {
-        return actionResult(command.action, 0, 'already_stopped', { status: 'stopped', physicsEnabled: false });
+      if (contraption.scriptStatus === 'stopped') {
+        return actionResult(command.action, 0, 'already_stopped', {
+          status: 'stopped',
+          physicsEnabled: contraption.isPhysicsSimulationEnabled?.() !== false
+        });
       }
       contraption.stopAllNodeScripts?.();
       return actionResult(command.action, 1, 'stopped', {
@@ -651,15 +714,17 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       });
     }
     case 'toggle-scripts': {
-      const nextAction = contraption.isPhysicsSimulationEnabled?.() === false
-        ? 'start-scripts'
-        : 'stop-scripts';
+      const nextAction = contraption.scriptStatus === 'running'
+        ? 'stop-scripts'
+        : 'start-scripts';
       const result = executeEntityAction(context, { ...command, action: nextAction });
       return { ...result, action: command.action };
     }
     case 'disassemble': {
       if (contraption.scriptStatus !== 'stopped') {
-        contraption.stopAllNodeScripts?.();
+        contraption.stopAllNodeScripts?.({ resetDynamicPoses: true });
+      } else {
+        contraption.resetConstructionPose?.();
       }
       const changed = context?.manager?.disassembleContraption?.(contraption) ? 1 : 0;
       return actionResult(command.action, changed, changed ? 'disassembled' : 'not_found', { disassembled: changed });

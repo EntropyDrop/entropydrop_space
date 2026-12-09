@@ -137,7 +137,7 @@ function ComponentInspector() {
             {properties.restLocalPosition ? <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Stop Pos XYZ ⓘ</span><span id="prop-node-rest-pos" className="inspector-val mono">{formatTuple(properties.restLocalPosition)}</span><div className="tooltip-text">Authored child position relative to its parent. Global Stop restores this value.</div></div> : null}
             {properties.restLocalQuaternion ? <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Stop Local Q ⓘ</span><span id="prop-node-rest-quaternion" className="inspector-val mono">{formatTuple(properties.restLocalQuaternion)}</span><div className="tooltip-text">Authored child quaternion relative to its parent, restricted to 90° grid rotations. Global Stop restores it so stopped component voxels return to their non-overlapping construction pose.</div></div> : null}
           </div>
-          <div className="inspector-note">Persisted defaults — edits apply immediately and are written into inventory copies. Script <code>self.body.*</code> overrides are runtime-only; <b>Stop</b> restores these values.</div>
+          <div className="inspector-note">Persisted defaults — edits apply immediately and are written into inventory copies. Physics runs automatically; script <code>self.body.*</code> overrides are runtime-only and restored by <b>Stop</b>.</div>
         </div>
       ) : (
         <div className="inspector-tab-panel">
@@ -174,7 +174,7 @@ function ComponentInspector() {
                 <div className="inspector-transform-row"><span className="inspector-sublabel">Angular XYZ</span><span id="runtime-angular-velocity" className="inspector-val mono">{formatTuple(runtime.angularVelocity, ' rad/s')}</span></div>
                 <div className="inspector-transform-row"><span className="inspector-sublabel">Spin</span><span id="runtime-spin" className="inspector-val mono">{runtimeNumber(runtime.rpm, 1)} rpm</span></div>
               </div>
-              <div className="inspector-note">Live values — <b>read-only</b>. Change them from component code (<code>self.body.*</code> setters, kinematic pose commands). <b>Stop</b> resets child poses and restores the Defaults.</div>
+              <div className="inspector-note">Live values — <b>read-only</b>. Physics runs automatically; change runtime settings from component code (<code>self.body.*</code> setters, kinematic pose commands). <b>Stop</b> halts scripts and restores Defaults.</div>
             </>
           ) : <div className="text-muted">No live body data</div>}
         </div>
@@ -307,8 +307,8 @@ export function CodeEditorModal() {
         <div className="editor-header">
           <div className="editor-title-group"><div className="editor-title">Entity Editor</div><button id="editor-entity-id" className="editor-tag" title={runtimeTitle} onClick={() => { void navigator.clipboard?.writeText?.(String(contraption.publicId)); spaceUiStore.showToast(`Entity ID copied: ${contraption.publicId}`); }}>ID: {contraption.publicId}</button><div id="editor-status-badge" title={`Component scripts: ${state.telemetry.status}`} className={`status-badge ${status}`}>{status.toUpperCase()}</div><div id="editor-exec-time" className="exec-time">{state.telemetry.executionTime}</div></div>
           <div className="editor-actions">
-            <div className="pb-radio-group" id="global-playback-group" title="Entity physics and script control">
-              {([['play', '▶', 'Start: compile latest code, then run entity physics and component scripts'], ['stop', '⏹', 'Stop: disable entity physics and scripts, then restore PB BodyConfig defaults, state, clock, transforms, and forces']] as const).map(([value, label, title]) => <React.Fragment key={value}><input type="radio" id={`pb-global-${value}`} name="pb-global" value={value} checked={playback === value} onChange={() => { void spaceUiStore.setGlobalPlayback(value); }} /><label htmlFor={`pb-global-${value}`} className={`pb-option ${value}`} title={title}>{label}</label></React.Fragment>)}
+            <div className="pb-radio-group" id="global-playback-group" title="Entity script control">
+              {([['play', '▶', 'Start: compile latest code and run component scripts'], ['stop', '⏹', 'Stop: stop component scripts, clear state and runtime decorations, and restore PB BodyConfig defaults while physics continues']] as const).map(([value, label, title]) => <React.Fragment key={value}><input type="radio" id={`pb-global-${value}`} name="pb-global" value={value} checked={playback === value} onChange={() => { void spaceUiStore.setGlobalPlayback(value); }} /><label htmlFor={`pb-global-${value}`} className={`pb-option ${value}`} title={title}>{label}</label></React.Fragment>)}
             </div>
             <button id="api-docs-btn" className="editor-btn" title="Open entityAPI docs for entity code, with links to spaceAPI for Agent HTTP requests" onClick={() => spaceUiStore.toggleApiDocs(true)}>📖 entityAPI Docs</button>
             <button id="close-code-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} title="Close terminal (ESC)" onClick={() => spaceUiStore.toggleCodeEditorModal(false)}>✕</button>

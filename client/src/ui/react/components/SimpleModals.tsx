@@ -718,14 +718,14 @@ export function PauseScreen() {
           <li><kbd className="key-badge">B</kbd> Backpack / Color sets</li>
           <li><kbd className="key-badge">1</kbd> Selector: select region · Arrows rotate · Tab standard/micro blocks · R copy · X cut</li>
           <li><kbd className="key-badge">2</kbd> Hammer: LMB preview · Drag XYZ on the current STD/MICRO grid · Enter build / attach · RMB cancel · Arrows rotate · T text · Tab standard/micro positioning</li>
-          <li><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop · RMB menu</li>
+          <li><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop code · RMB menu</li>
           <li><kbd className="key-badge">4</kbd> Shovel: remove / place 1m blocks</li>
           <li><kbd className="key-badge">5</kbd> Spoon: micro-carve 8x8x8</li>
           <li><kbd className="key-badge">6</kbd> Brush: paint / right-click 2-point dye · Tab micro/standard</li>
           <li><kbd className="key-badge">7</kbd> Modeling: LMB select / drag · RMB add / draw size · R copy · Del delete · right panel: properties</li>
           <li><kbd className="key-badge">Shift+Click</kbd> Multi-select component blocks</li>
           <li><kbd className="key-badge">C</kbd> Entity editor</li>
-          <li><kbd className="key-badge">G</kbd> Assemble contraption / sub-contraption</li>
+          <li><kbd className="key-badge">G</kbd> Assemble dynamic contraption / sub-contraption · <kbd className="key-badge">H</kbd> Assemble kinematic contraption</li>
           <li><kbd className="key-badge">V</kbd> Mount / leave entity seat</li>
           <li><kbd className="key-badge">F</kbd> Fill selection</li>
           <li><kbd className="key-badge">F3</kbd> Cycle 1st / 3rd Back / 3rd Front</li>
