@@ -363,6 +363,8 @@ export class LowPolyMesher {
     const group = new THREE.Group();
     group.name = `Chunk_${chunk.cx}_${chunk.cz}`;
     group.position.set(origin.x, origin.y, origin.z);
+    group.matrixAutoUpdate = false;
+    group.updateMatrix();
     group.userData.occupiedMinY = data.occupiedMinY;
     group.userData.occupiedMaxY = data.occupiedMaxY;
 
@@ -380,6 +382,8 @@ export class LowPolyMesher {
       if (translucentCount > 0) geometry.addGroup(defaultCount + emissiveCount, translucentCount, 2);
       const mesh = new THREE.Mesh(geometry, [this.solidMaterial, this.emissiveMaterial, this.translucentMaterial]);
       mesh.name = name;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       group.add(mesh);

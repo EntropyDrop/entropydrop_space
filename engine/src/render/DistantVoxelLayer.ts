@@ -168,6 +168,7 @@ export class DistantVoxelLayer {
   private lastSpeedTime = 0;
   private smoothedSpeed = 0;
   private fastMotionFrames = 0;
+  private publicationThrottleTick = 0;
   private readonly view: VoxelLodView = { camera: [0, 0, 0], focal: 720, area: 16,
     distance: 32768, faceBudget: MAX_VOXEL_LOD_FACES, hasView: false, projection: getWorldProjection() };
   private readonly uploads = new Map<string, SourceUpload>();
@@ -188,7 +189,7 @@ export class DistantVoxelLayer {
   private readonly mask: THREE.DataTexture;
   private textureSettings: VoxelTextureBakeSettings = { ...DEFAULT_VOXEL_TEXTURE_BAKE };
   private texturePool: VoxelTexturePool | null = null;
-  private arenaPageFaces = 256 * 1024;
+  private arenaPageFaces = 1024 * 1024;
   private unifiedBakedArena = false;
   private textureReconfigure = false;
   private readonly synchronousPending = new Map<string, VoxelLodTile>();
@@ -254,6 +255,7 @@ export class DistantVoxelLayer {
     this.bindSourceMaterials(mesh);
     const range = mesh.userData.terrainCoverage;
     mesh.material = this.opaqueFastPath && this.drawOptimizations.value
+      && !mesh.userData.voxelTransitioning
       && mesh.userData.voxelHandoffMode.value === 0 && range.x === 0 && range.y === 1
       ? mesh.userData.opaqueMaterial : mesh.userData.maskedMaterial;
     const previous = this.submittedState.get(mesh), count = mesh.geometry.instanceCount;
@@ -295,7 +297,7 @@ export class DistantVoxelLayer {
       this.arena.setFlatBlockCullingEnabled(this.flatBlockCulling);
       // Balanced motion guard + idle tightening: smooth progressive slicing on
       // fast turns/flight without inflating visible faces on stationary views.
-      this.arena.setViewReuse(40, 0.18, 0.50);
+      this.arena.setViewReuse(56, 0.22, 0.68);
       this.arena.setTightIdleCullingEnabled(true);
       this.group.userData.voxelArenaStats = this.arena.stats; this.arena.sync();
     }
@@ -541,7 +543,7 @@ export class DistantVoxelLayer {
       if (color !== baked.color) for (let i = 0; i < baked.count; i++) if (baked.direction[i] & 128) {
         color[i * 3] += lease.x; color[i * 3 + 1] += lease.y;
       }
-      tile = { ...tile, ...baked, color };
+      tile = { ...tile, ...baked, color, arenaRecords: undefined };
     }
     if (tile.count || batch) {
       const bounds = new THREE.Sphere(new THREE.Vector3(...tile.bounds.slice(0, 3)), tile.bounds[3]);
@@ -563,14 +565,20 @@ export class DistantVoxelLayer {
           transitioning: false, inView: true, handoffMode: mode, projection: tile.projection ?? 'torus' });
         zone.batches.set(tile.tile, batch);
       }
+      const fade = this.view.hasView && this.fastMotionFrames < 3;
+      const directArena = !synchronous && !!this.arena && !fade && !!tile.arenaRecords
+        && tile.count > 0 && tile.count <= 256 * 1024;
       const attributes: Record<string, THREE.InstancedBufferAttribute> = {};
-      for (const [name, array, size, normalized] of [
-        ['voxelOffset', tile.offset, 3, false], ['voxelSpan', tile.span, 2, false],
-        ['voxelDirection', tile.direction, 1, false], ['voxelEmission', tile.emission, 1, false],
-        ['color', tile.color, 3, true],
-      ] as const) attributes[name] = alignedInstanceAttribute(array, size, normalized);
-      const metadata = { voxelVisibility: tile.visibility, voxelProjection: tile.projection ?? 'torus',
-        voxelBakeLayer: lease?.layer ?? 0, releaseResources: lease?.release };
+      if (!directArena) {
+        for (const [name, array, size, normalized] of [
+          ['voxelOffset', tile.offset, 3, false], ['voxelSpan', tile.span, 2, false],
+          ['voxelDirection', tile.direction, 1, false], ['voxelEmission', tile.emission, 1, false],
+          ['color', tile.color, 3, true],
+        ] as const) attributes[name] = alignedInstanceAttribute(array, size, normalized);
+      }
+      const metadata: Record<string, unknown> = { voxelVisibility: tile.visibility, voxelProjection: tile.projection ?? 'torus',
+        voxelBakeLayer: lease?.layer ?? 0, releaseResources: lease?.release,
+        ...(tile.arenaRecords ? { voxelArenaRecords: tile.arenaRecords } : {}) };
       if (synchronous && !lease && !batch.top.geometry.userData.voxelBakeLayer) {
         const source = new THREE.Mesh(geometry(), new THREE.MeshStandardNodeMaterial());
         for (const [name, attribute] of Object.entries(attributes)) source.geometry.setAttribute(name, attribute);
@@ -578,7 +586,7 @@ export class DistantVoxelLayer {
         source.geometry.userData = metadata;
         batch.submit(source, 0, tile.count, source, 0, 0, this.view.hasView);
         source.geometry.dispose(); source.material.dispose();
-      } else if (!batch.submitPrepared(attributes, tile.count, this.view.hasView && this.fastMotionFrames < 3, performance.now(),
+      } else if (!batch.submitPrepared(attributes, tile.count, fade, performance.now(),
         metadata)) { lease?.release(); return false; }
       const state = this.drawStates.get(batch)!;
       state.tight.copy(bounds); state.flatBounds = tile.flatBounds; state.maskVersion = -1;
@@ -624,7 +632,10 @@ export class DistantVoxelLayer {
     // Keeping their source list stable avoids rebuilding the arena and native
     // command bundles whenever an unrelated 128 m tile touches the frustum.
     batch.setVisible((blockVisibility || state.inView) && (!this.drawCullingEnabled || state.handoffMode.value !== 2));
-    batch.forEachActiveMesh(this.selectMaterial);
+    batch.forEachActiveMesh(mesh => {
+      mesh.userData.voxelTransitioning = batch.transitioning;
+      this.selectMaterial(mesh);
+    });
   }
 
   /** Soft CPU and byte budgets. One oversized tile is indivisible so it gets a
@@ -640,18 +651,21 @@ export class DistantVoxelLayer {
     const port = this.port!;
     const start = performance.now(), deadline = start + VOXEL_PUBLICATION_BUDGET_MS;
     let publicationBytes = 0, sourceBytes = 0;
-    if (this.packet) {
+    const fastBurst = this.fastMotionFrames >= 3 && this.smoothedSpeed > 45;
+    const throttlePacket = fastBurst && !!this.packet && this.uploads.size === 0 && (++this.publicationThrottleTick % 3) !== 0;
+    const byteBudget = fastBurst ? VOXEL_PUBLICATION_BUDGET_BYTES * 3 : VOXEL_PUBLICATION_BUDGET_BYTES;
+    if (this.packet && !throttlePacket) {
       for (let i = 0; i < this.packet.tiles.length && performance.now() < deadline; i++) {
         const tile = this.packet.tiles[i];
         if (!tile) continue;
         const current = this.zones.get(tile.key);
         if (!current || current.token !== tile.token) { this.packet.tiles[i] = null; continue; }
         const bytes = tile.count * VOXEL_GPU_BYTES_PER_FACE + (tile.baked?.pixels.byteLength ?? 0);
-        if (publicationBytes && publicationBytes + bytes > VOXEL_PUBLICATION_BUDGET_BYTES) break;
+        if (publicationBytes && publicationBytes + bytes > byteBudget) break;
         if (!this.publish(tile)) continue;
         this.packet.tiles[i] = null; publicationBytes += bytes;
         if (bytes > VOXEL_PUBLICATION_BUDGET_BYTES) this.group.userData.voxelLodWorkStats.oversizedTiles++;
-        if (publicationBytes >= VOXEL_PUBLICATION_BUDGET_BYTES) break;
+        if (publicationBytes >= byteBudget) break;
       }
       if (this.packet.tiles.every(tile => !tile)) {
         const id = this.packet.id; this.packet = null; port.postMessage({ type: 'ack', id });
@@ -744,11 +758,12 @@ export class DistantVoxelLayer {
       this.dirty = true;
     }
     if (this.planner && this.dirty) this.buildSynchronously();
+    const batchNow = this.planner ? performance.now() : now;
     const visibilityChanged = this.arena?.setView(camera, frustum, this.mask, this.drawCullingEnabled);
     const maskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
     const maskChanged = this.maskVersion !== maskVersion;
     this.maskVersion = maskVersion;
-    const maintenanceDue = !this.idleMaintenanceEnabled || now >= this.nextBatchUpdate;
+    const maintenanceDue = !this.idleMaintenanceEnabled || batchNow >= this.nextBatchUpdate;
     const maintenanceWork = maskChanged || this.arenaDirty || this.membershipDirty || this.arena?.hasPendingWork || !!this.packet
       || (this.idleMaintenanceEnabled ? maintenanceDue
         : [...this.zones.values()].some(zone => [...zone.batches.values()].some(batch => batch.transitioning)));
@@ -769,7 +784,7 @@ export class DistantVoxelLayer {
           continue;
         }
         const transitioning = batch.transitioning;
-        batch.advance(now);
+        batch.advance(batchNow);
         this.nextBatchUpdate = Math.min(this.nextBatchUpdate, batch.nextUpdateTime);
         const blockVisibility = state.projection === projection
           && !!this.arena && !batch.transitioning && !!batch.top.geometry.userData.voxelVisibility;
@@ -785,7 +800,16 @@ export class DistantVoxelLayer {
       // Fade progress, mask edits and publication packets alone change no
       // arena membership: the arena revalidates its resident entries itself,
       // and child add/remove (new generations, finished fades) is flagged above.
-      this.arena?.sync(undefined, undefined, !this.arenaDirty && !this.membershipDirty);
+      const visibilityOnly = !this.arenaDirty && !this.membershipDirty;
+      const residentsClean = visibilityOnly && this.allBatchesUseArena;
+      const fastFlight = this.fastMotionFrames >= 3;
+      this.arena?.sync(
+        fastFlight ? 2.5 : undefined,
+        fastFlight ? 131072 : undefined,
+        visibilityOnly,
+        residentsClean,
+        fastFlight ? 2 : undefined,
+      );
       this.arenaDirty = this.membershipDirty = false;
     }
     else this.arena?.idle();

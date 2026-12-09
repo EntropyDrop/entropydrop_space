@@ -67,7 +67,7 @@ type BlockTests = { data: Float32Array; position: number; coverage: number;
   distance: Float64Array; facing: Uint8Array; covered: Uint8Array;
   sphere: THREE.Sphere; view: number; planeMask: number; tree?: VoxelVisibilityTree; treeView?: number; treeCoverage?: number; treeMasked?: boolean; coveredPrefix?: Uint32Array; clusters?: VoxelVisibilityClusters };
 type Entry = Range & { mesh: VoxelFaceMesh; geometry: THREE.InstancedBufferGeometry; page: Page; allocated: number; copied: number;
-  attributes?: THREE.BufferAttribute[]; versions: number[]; origin: THREE.Vector3;
+  attributes?: THREE.BufferAttribute[]; prepacked?: Uint32Array; versions: number[]; origin: THREE.Vector3;
   visibility?: { map: Float32Array; blocks: number; faces: number; view: number; mask: number; masked: boolean;
     back: number; outside: number; covered: number; revision: number };
   uploaded?: { map: THREE.StorageBufferAttribute; start: number; revision: number; pass: number };
@@ -740,8 +740,11 @@ export class VoxelFaceArena {
     // Worker tiles use unsigned 16-bit offsets/spans and byte directions/colors.
     // Foreign geometry keeps ordinary submission instead of truncating values.
     if (!Number.isFinite(count) || count > 256 * 1024) return null;
-    const attributes = names.map(name => mesh.geometry.getAttribute(name) as THREE.BufferAttribute);
-    if (attributes.some(a => !a || a.count < count)) return null;
+    const rawPrepacked = mesh.geometry.userData.voxelArenaRecords;
+    const prepacked = rawPrepacked instanceof Uint32Array && rawPrepacked.length >= count * 4 ? rawPrepacked : undefined;
+    const attributes = names.map(name => mesh.geometry.getAttribute(name) as THREE.BufferAttribute | undefined);
+    const hasAttributes = attributes.every((a): a is THREE.BufferAttribute => !!a && a.count >= count);
+    if (!hasAttributes && !prepacked) return null;
     const baked = this.unifiedBaked || (mesh.geometry.userData.voxelBakeLayer ?? 0) > 0;
     const fits = (candidate: Page | undefined): candidate is Page =>
       !!candidate && candidate.baked === baked && this.pages.includes(candidate)
@@ -767,8 +770,9 @@ export class VoxelFaceArena {
     if (!page) page = this.createPage(Math.max(this.pageFaces, allocated), baked);
     if (typeof tile === 'number' && tile >= 0 && tile < this.tilePages.length) this.tilePages[tile] = page;
     const index = page.free.findIndex(range => range.count >= allocated), range = page.free[index];
-    const entry: Entry = { mesh, geometry: mesh.geometry, page, start: range.start, count, allocated, copied: 0, attributes,
-      versions: attributes.map(a => a.version), origin: mesh.userData.voxelOrigin.clone(), invalid: false,
+    const entry: Entry = { mesh, geometry: mesh.geometry, page, start: range.start, count, allocated, copied: 0,
+      attributes: hasAttributes ? attributes : undefined, prepacked,
+      versions: hasAttributes ? attributes.map(a => a.version) : [], origin: mesh.userData.voxelOrigin.clone(), invalid: false,
       releasing: false, onDispose: () => {
         if (!entry.releasing) { entry.invalid = true; this.maintenanceDirty = true; }
       } };
@@ -780,6 +784,13 @@ export class VoxelFaceArena {
   }
   private restoreAttributes(entry: Entry) {
     if (entry.attributes || entry.mesh.geometry.getAttribute(names[0])) return;
+    if (entry.prepacked && entry.copied < entry.count) {
+      (entry.page.data.array as Uint32Array).set(
+        entry.prepacked.subarray(entry.copied * 4, entry.count * 4),
+        (entry.start + entry.copied) * 4,
+      );
+      entry.copied = entry.count;
+    }
     const offset = new Float32Array(entry.count * 3), span = new Float32Array(entry.count * 2);
     const direction = new Float32Array(entry.count), emission = new Float32Array(entry.count), color = new Uint8Array(entry.count * 4);
     const data = entry.page.data.array as Uint32Array;
@@ -799,7 +810,7 @@ export class VoxelFaceArena {
     entry.geometry.removeEventListener('dispose', entry.onDispose);
     this.entries.delete(entry.mesh); entry.page.entries.delete(entry);
     if (entryOf(entry.mesh) === entry) setEntry(entry.mesh, undefined);
-    if (!entry.attributes) this.residentFaces -= entry.count;
+    if (!entry.attributes && !entry.prepacked) this.residentFaces -= entry.count;
     if (entry.blockTests) {
       const cache = entry.blockTests;
       this.stats.blockCacheBytes -= cache.distance.byteLength + cache.facing.byteLength + cache.covered.byteLength + (cache.clusters?.bytes ?? 0) + (cache.tree?.bytes ?? 0) + (cache.coveredPrefix?.byteLength ?? 0);
@@ -838,7 +849,13 @@ export class VoxelFaceArena {
   /** visibilityOnly skips source adoption and bookkeeping. It still validates
    * resident entries (eligibility, count, origin), while membership changes and
    * geometry disposal mark maintenance dirty. Public/default calls validate everything. */
-  sync(budgetMs = ARENA_COPY_MS, budgetFaces = ARENA_COPY_FACES, visibilityOnly = false) {
+  sync(
+    budgetMs = ARENA_COPY_MS,
+    budgetFaces = ARENA_COPY_FACES,
+    visibilityOnly = false,
+    residentsClean = false,
+    maxRefreshSlices = REFRESH_SLICES,
+  ) {
     this.stats.mapUploadBytes = 0;
     if (this.sourcesDirty || !this.incrementalMaintenance) {
       this.sources = (this.root.children as VoxelFaceMesh[]).filter(mesh => !mesh.userData.voxelArena).sort((a, b) => a.id - b.id);
@@ -847,7 +864,7 @@ export class VoxelFaceArena {
     }
     const sources = this.sources, sourceSet = this.sourceSet;
     if (!this.incrementalMaintenance || !visibilityOnly || this.maintenanceDirty || this.hasPendingWork
-      || this.residentEntryStale()) {
+      || (!residentsClean && this.residentEntryStale())) {
       this.maintenanceDirty = false; this.stats.maintenancePasses++;
       // Original render orders only change hands when the source list does.
       if (this.ordersDirty || !this.incrementalMaintenance) {
@@ -859,13 +876,14 @@ export class VoxelFaceArena {
       }
       for (const entry of this.entries.values()) {
         const mesh = entry.mesh, attributes = mesh.geometry.attributes, pending = entry.attributes;
+        const settled = !pending && !entry.prepacked;
         // Pending entries must still own the attributes being copied; resident
         // ones must not have received new ones. The fresh source list holds
         // exactly the root's non-arena children.
         let replaced = false;
         for (let i = 0; i < names.length && !replaced; i++) {
           const attribute = attributes[names[i]];
-          replaced = pending ? attribute !== pending[i] || pending[i].version !== entry.versions[i] : !!attribute;
+          replaced = pending ? attribute !== pending[i] || pending[i].version !== entry.versions[i] : settled && !!attribute;
         }
         const member = mesh.parent === this.root;
         if (!member || entry.invalid || replaced || !this.eligible(mesh)
@@ -877,45 +895,62 @@ export class VoxelFaceArena {
       for (const mesh of sources) {
         if (!this.eligible(mesh)) continue;
         let entry = entryOf(mesh);
-        if (entry && !entry.attributes) continue;
+        if (entry && !entry.attributes && !entry.prepacked) continue;
+        const directPrepacked = !mesh.geometry.getAttribute(names[0])
+          && mesh.geometry.userData.voxelArenaRecords instanceof Uint32Array;
         // Firefox's coarse clock can exhaust the soft time budget while merely
         // scanning settled/hidden sources. Always permit one bounded copy so a
         // source at the end of that list cannot starve the entry gate forever.
-        if (copied >= budgetFaces || (copied > 0 && performance.now() - started >= budgetMs)) { pending++; continue; }
+        // Geometry-less prepacked worker tiles adopt in one fast memcpy so they
+        // never linger without fallback attributes.
+        if (!directPrepacked && (copied >= budgetFaces || (copied > 0 && performance.now() - started >= budgetMs))) {
+          pending++;
+          continue;
+        }
         entry ??= this.allocate(mesh) ?? undefined;
         if (!entry) continue;
-        const [offset, span, direction, emission, colors] = entry.attributes!;
         const out = entry.page.data.array as Uint32Array, from = entry.copied;
-        const until = Math.min(entry.count, from + Math.min(4096, budgetFaces - copied));
-        const packed = colors.array, colorSize = colors.itemSize;
-        if ([offset, span, direction, emission].every(a => !a.normalized && !(a as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute)) {
-          // Plain attributes: the accessors below reduce to these array reads.
-          const o = offset.array, s = span.array, d = direction.array, e = emission.array;
-          const offsetSize = offset.itemSize, spanSize = span.itemSize, directionSize = direction.itemSize, emissionSize = emission.itemSize;
-          for (let i = from; i < until; i++) {
-            const at = (entry.start + i) * 4, c = i * colorSize, oi = i * offsetSize, si = i * spanSize;
-            out[at] = o[oi] | (o[oi + 1] << 16);
-            out[at + 1] = o[oi + 2] | (s[si] << 16);
-            out[at + 2] = s[si + 1] | (d[i * directionSize] << 16) | (e[i * emissionSize] << 24);
+        const until = entry.prepacked && !entry.attributes
+          ? entry.count
+          : Math.min(entry.count, from + Math.min(entry.prepacked ? 65536 : 4096, Math.max(1, budgetFaces - copied)));
+        if (entry.prepacked) {
+          out.set(entry.prepacked.subarray(from * 4, until * 4), (entry.start + from) * 4);
+        } else {
+          const [offset, span, direction, emission, colors] = entry.attributes!;
+          const packed = colors.array, colorSize = colors.itemSize;
+          if ([offset, span, direction, emission].every(a => !a.normalized && !(a as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute)) {
+            // Plain attributes: the accessors below reduce to these array reads.
+            const o = offset.array, s = span.array, d = direction.array, e = emission.array;
+            const offsetSize = offset.itemSize, spanSize = span.itemSize, directionSize = direction.itemSize, emissionSize = emission.itemSize;
+            for (let i = from; i < until; i++) {
+              const at = (entry.start + i) * 4, c = i * colorSize, oi = i * offsetSize, si = i * spanSize;
+              out[at] = o[oi] | (o[oi + 1] << 16);
+              out[at + 1] = o[oi + 2] | (s[si] << 16);
+              out[at + 2] = s[si + 1] | (d[i * directionSize] << 16) | (e[i * emissionSize] << 24);
+              out[at + 3] = packed[c] | (packed[c + 1] << 8) | (packed[c + 2] << 16) | 0xff000000;
+            }
+          } else for (let i = from; i < until; i++) {
+            const at = (entry.start + i) * 4, c = i * colorSize;
+            out[at] = offset.getX(i) | (offset.getY(i) << 16);
+            out[at + 1] = offset.getZ(i) | (span.getX(i) << 16);
+            out[at + 2] = span.getY(i) | (direction.getX(i) << 16) | (emission.getX(i) << 24);
             out[at + 3] = packed[c] | (packed[c + 1] << 8) | (packed[c + 2] << 16) | 0xff000000;
           }
-        } else for (let i = from; i < until; i++) {
-          const at = (entry.start + i) * 4, c = i * colorSize;
-          out[at] = offset.getX(i) | (offset.getY(i) << 16);
-          out[at + 1] = offset.getZ(i) | (span.getX(i) << 16);
-          out[at + 2] = span.getY(i) | (direction.getX(i) << 16) | (emission.getX(i) << 24);
-          out[at + 3] = packed[c] | (packed[c + 1] << 8) | (packed[c + 2] << 16) | 0xff000000;
         }
         entry.copied = until; copied += until - from;
         entry.page.data.addUpdateRange((entry.start + from) * 4, (until - from) * 4); entry.page.data.needsUpdate = true;
         if (until === entry.count) {
-          // Notify Three before deleting attributes so every renderer releases its
-          // buffers and invalidates cached bindings. No second terrain copy stays.
-          entry.releasing = true; mesh.geometry.dispose(); entry.releasing = false;
-          names.forEach(name => mesh.geometry.deleteAttribute(name)); entry.attributes = undefined;
+          if (entry.attributes) {
+            // Notify Three before deleting attributes so every renderer releases its
+            // buffers and invalidates cached bindings. No second terrain copy stays.
+            entry.releasing = true; mesh.geometry.dispose(); entry.releasing = false;
+            names.forEach(name => mesh.geometry.deleteAttribute(name)); entry.attributes = undefined;
+            // The renderer adapter drops cached CPU arrays after geometry disposal.
+            (mesh.geometry as any).dispatchEvent({ type: 'voxelarenaretire' });
+          }
+          entry.prepacked = undefined;
+          delete mesh.geometry.userData.voxelArenaRecords;
           this.residentFaces += entry.count;
-          // The renderer adapter drops cached CPU arrays after geometry disposal.
-          (mesh.geometry as any).dispatchEvent({ type: 'voxelarenaretire' });
           this.root.needsUpdate = true;
         } else pending++;
       }
@@ -929,7 +964,7 @@ export class VoxelFaceArena {
       this.stats.pages = this.pages.length;
     } else this.idle();
     const drawing = this.incrementalMaintenance ? this.nextDrawing : sources.filter(mesh => mesh.visible).map(mesh => {
-      const entry = entryOf(mesh); return entry && !entry.attributes ? entry : mesh;
+      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry : mesh;
     });
     const materials = this.incrementalMaintenance ? this.nextMaterials
       : drawing.map(item => 'page' in item ? item.mesh.material : item.material);
@@ -937,7 +972,7 @@ export class VoxelFaceArena {
       drawing.length = materials.length = 0;
       for (const mesh of sources) if (mesh.visible) {
         const entry = entryOf(mesh);
-        drawing.push(entry && !entry.attributes ? entry : mesh); materials.push(mesh.material);
+        drawing.push(entry && !entry.attributes && !entry.prepacked ? entry : mesh); materials.push(mesh.material);
       }
     }
     const unchanged=!this.visibilityDirty && this.previousGrouping === this.groupPageDraws && drawing.length===this.drawing.length
@@ -952,6 +987,9 @@ export class VoxelFaceArena {
     this.visibilityDirty = false;
     Object.assign(this.stats,{visibleFaces:0,paddedFaces:0,drawnFaces:0,instancePaddingFaces:0,draws:0,sourceDraws:0,backFaces:0,outsideFaces:0,coveredFaces:0});
     // A migration refreshes the stale entries in at most refreshSlices syncs.
+    if (this.staleEpoch >= 0 && this.refreshSlices > maxRefreshSlices) {
+      this.refreshSlices = Math.max(1, maxRefreshSlices);
+    }
     this.refreshBudget = this.staleEpoch >= 0
       ? Math.max(REFRESH_MIN_ENTRIES, Math.ceil((this.refreshPending || this.entries.size) / this.refreshSlices)) : Infinity;
     if (this.staleEpoch >= 0) this.refreshSlices = Math.max(1, this.refreshSlices - 1);
@@ -964,7 +1002,7 @@ export class VoxelFaceArena {
     let lastPage: Page | null = null, run: VoxelFaceMesh | null = null;
     let lastMaterial: THREE.Material | null = null;
     const pageFor = (mesh: VoxelFaceMesh) => {
-      const entry = entryOf(mesh); return entry && !entry.attributes ? entry.page : mesh;
+      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry.page : mesh;
     };
     if (this.groupPageDraws && (sources.length !== this.groupedSources.length
       || sources.some((mesh, i) => mesh !== this.groupedSources[i] || pageFor(mesh) !== this.groupedPages[i]))) {
@@ -978,7 +1016,7 @@ export class VoxelFaceArena {
       mesh.renderOrder = drawOrder;
       if (!mesh.visible) continue;
       const entry = entryOf(mesh);
-      if (!entry || entry.attributes) { lastPage = null; stream.push(mesh); continue; }
+      if (!entry || entry.attributes || entry.prepacked) { lastPage = null; stream.push(mesh); continue; }
       const page = entry.page, at = blocks.get(page) ?? 0;
       const masked = mesh.material === mesh.userData.maskedMaterial;
       if (masked) hasMasked = true;

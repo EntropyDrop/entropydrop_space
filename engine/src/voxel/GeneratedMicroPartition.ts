@@ -16,7 +16,7 @@ export class GeneratedMicroPartition {
   readonly key: string;
   readonly records: Uint32Array;
   private readonly chunkOrigin: number;
-  private readonly ranges = new Uint32Array(16);
+  readonly ranges = new Uint32Array(16);
   size = 0;
   materialCount = 0;
   minY = Infinity;

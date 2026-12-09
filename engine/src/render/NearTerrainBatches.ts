@@ -58,6 +58,7 @@ export class NearTerrainBatches {
     });
     this.members.set(mesh, { region, visible: mesh.visible, leaves });
     if (this.enabled && leaves.every(leaf => this.isOpaque(leaf.mesh))) {
+      if (!mesh.matrixAutoUpdate) region.group.registerStaticLeaf(mesh);
       region.group.add(mesh);
       if (mesh.visible) { region.group.visible = true; region.group.needsUpdate = true; }
     } else this.root.add(mesh);
@@ -85,7 +86,9 @@ export class NearTerrainBatches {
     this.enabled = enabled;
     for (const [mesh, member] of this.members) {
       member.region.group.visible = enabled;
-      (enabled && member.leaves.every(leaf => this.isOpaque(leaf.mesh)) ? member.region.group : this.root).add(mesh);
+      const target = enabled && member.leaves.every(leaf => this.isOpaque(leaf.mesh)) ? member.region.group : this.root;
+      if (target === member.region.group && !mesh.matrixAutoUpdate) member.region.group.registerStaticLeaf(mesh);
+      target.add(mesh);
       member.region.group.needsUpdate = true;
     }
   }
@@ -111,19 +114,25 @@ export class NearTerrainBatches {
         opaque &&= this.isOpaque(leaf);
         changed ||= leaf.visible !== state.visible || leaf.castShadow !== state.castShadow || leaf.geometry !== state.geometry;
         state.visible = leaf.visible; state.castShadow = leaf.castShadow; state.geometry = leaf.geometry;
-        const count = Array.isArray(leaf.material) ? leaf.material.length : 1;
+        const leafMaterial = leaf.material;
+        const isArray = Array.isArray(leafMaterial);
+        const count = isArray ? leafMaterial.length : 1;
         if (state.materials.length !== count) { state.materials.length = count; changed = true; }
         for (let i = 0; i < count; i++) {
-          const material = Array.isArray(leaf.material) ? leaf.material[i] : leaf.material;
+          const material = isArray ? leafMaterial[i] : leafMaterial;
           const previous = state.materials[i];
-          if (!previous || previous.material !== material || previous.version !== material.version || previous.visible !== material.visible) {
+          if (!previous) {
             state.materials[i] = { material, version: material.version, visible: material.visible };
+            changed = true;
+          } else if (previous.material !== material || previous.version !== material.version || previous.visible !== material.visible) {
+            previous.material = material; previous.version = material.version; previous.visible = material.visible;
             changed = true;
           }
         }
       }
       const parent = opaque ? member.region.group : this.root;
       if (mesh.parent !== parent) {
+        if (parent === member.region.group && !mesh.matrixAutoUpdate) member.region.group.registerStaticLeaf(mesh);
         parent.add(mesh);
         member.region.group.needsUpdate = true;
       }

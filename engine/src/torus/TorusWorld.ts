@@ -630,15 +630,21 @@ function projectedCullingBounds(bs: BentSphereBounds) {
   return _cullingViewBounds;
 }
 
-function isLocalShadowCaster(camera: THREE.Camera, bs: BentSphereBounds): boolean {
+function isLocalShadowCaster(camera: THREE.Camera, bs: BentSphereBounds, alreadyCasting = false): boolean {
+  const hysteresis = alreadyCasting ? 6 : 0;
   return Math.hypot(
     camera.position.x - bs.cx,
     camera.position.y - bs.cy,
     camera.position.z - bs.cz,
-  ) <= bs.radius + TERRAIN_SHADOW_CASTER_DISTANCE;
+  ) <= bs.radius + TERRAIN_SHADOW_CASTER_DISTANCE + hysteresis;
 }
 
-function isBentSphereVisible(camera: THREE.Camera, bs: BentSphereBounds, retainLocalShadowCasters: boolean): boolean {
+function isBentSphereVisible(
+  camera: THREE.Camera,
+  bs: BentSphereBounds,
+  retainLocalShadowCasters: boolean,
+  alreadyVisible = false,
+): boolean {
   // Parent visibility also gates the directional-light shadow pass. Keep a
   // compact ring of nearby casters even when they sit just behind the camera.
   const cameraDistance = Math.hypot(
@@ -648,13 +654,28 @@ function isBentSphereVisible(camera: THREE.Camera, bs: BentSphereBounds, retainL
   );
   if (retainLocalShadowCasters && cameraDistance <= bs.radius + 80) return true;
 
+  // Small exit hysteresis keeps peripheral chunks stable in recorded opaque
+  // command bundles during fast flight yaw/pitch oscillation.
+  const margin = bs.radius + (alreadyVisible ? 16 : 0);
   for (let i = 0; i < 6; i++) {
     const p = _frustum.planes[i];
-    if (p.normal.x * bs.cx + p.normal.y * bs.cy + p.normal.z * bs.cz + p.constant < -bs.radius) {
+    if (p.normal.x * bs.cx + p.normal.y * bs.cy + p.normal.z * bs.cz + p.constant < -margin) {
       return false;
     }
   }
   return true;
+}
+
+function setSubtreeCastShadow(root: THREE.Object3D, castShadow: boolean) {
+  if (root.userData?.lastCastShadow === castShadow) return;
+  if (root.userData) root.userData.lastCastShadow = castShadow;
+  if ((root as THREE.Mesh).isMesh) root.castShadow = castShadow;
+  const children = root.children;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if ((child as THREE.Mesh).isMesh) child.castShadow = castShadow;
+    else if (child.children.length) child.traverse(node => { if ((node as THREE.Mesh).isMesh) node.castShadow = castShadow; });
+  }
 }
 
 export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | undefined, retainLocalShadowCasters = true) {
@@ -685,11 +706,10 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
 
-    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters);
-    const castShadow = mesh.visible && isLocalShadowCaster(camera, bs);
-    mesh.traverse((child) => {
-      if (child instanceof THREE.Mesh) child.castShadow = castShadow;
-    });
+    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters, mesh.visible);
+    const prevCast = mesh.userData?.lastCastShadow === true;
+    const castShadow = mesh.visible && isLocalShadowCaster(camera, bs, prevCast);
+    setSubtreeCastShadow(mesh, castShadow);
   }
 
   world.nearTerrainBatches?.sync();
@@ -727,8 +747,8 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphere = bs;
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
-    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters);
-    mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, bs);
+    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters, mesh.visible);
+    mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, bs, mesh.castShadow);
   }
   world.microVoxels?.syncRenderCommands?.();
 }

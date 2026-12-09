@@ -10,7 +10,7 @@ import * as THREE from 'three/webgpu';
 import type { SurfaceZoneSnapshot } from '../voxel/SurfaceZoneSnapshot.ts';
 import { getTerrainKernels, type SurfaceMip, type SurfaceConnectionKernel } from '../wasm/TerrainKernels.ts';
 import { prepareSurfaceSelection, surfaceNodeIndex } from '../wasm/SurfaceSelection.ts';
-import { surfaceSubdivisionWorldArea, surfaceSubdivisionDistance, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
+import { surfaceSubdivisionWorldArea, voxelSubdivisionWorldArea, surfaceSubdivisionDistance, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import {
   TORUS_SIZE_X, TORUS_SIZE_Z, TORUS_RHO, TORUS_GREF,
   computeBentBoundsSphere, getWorldProjection, getWorldProjectionRevision, hookSceneMaterials,
@@ -460,6 +460,7 @@ export class DistantSurfaceLayer {
     this.mesh = new THREE.Mesh(createTopGeometry(), createMaterial(this.handoff.texture));
     this.mesh.name = 'DistantSurfaceZones';
     this.mesh.userData.distantSurfaceZones = true;
+    this.mesh.userData.skipShadowTraversal = true;
     this.mesh.visible = false;
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = false;
@@ -578,7 +579,9 @@ export class DistantSurfaceLayer {
         const error = zone?.volumetric ? Infinity : mip?.maxResidual ?? Infinity;
         const previous = this.zoneDemandSizes.get(key) ?? 64;
         const hysteresis = size > previous ? SURFACE_AREA_HYSTERESIS : 1;
-        const area = surfaceSubdivisionWorldArea(size, high, zone?.volumetric ? high - size : low);
+        const area = zone?.volumetric
+          ? voxelSubdivisionWorldArea(size, high, low)
+          : surfaceSubdivisionWorldArea(size, high, low);
         if (distance >= surfaceSubdivisionDistance(area, error, this.pixelScale,
           this.settings.subdivisionSizePx2 * hysteresis)) break;
       }
@@ -587,7 +590,19 @@ export class DistantSurfaceLayer {
     return { sampleSize, priority: distance };
   }
 
+  private hasHeightfieldZones() {
+    for (const zone of this.zones.values()) {
+      if (!zone.volumetric) return true;
+    }
+    return false;
+  }
+
   private requestRebuild() {
+    if (!this.hasHeightfieldZones() && this.writeIndex === 0 && this.sideWriteIndex === 0) {
+      this.connectionsDirty = false;
+      this.rebuildQueued = false;
+      return;
+    }
     // Coalesce downloads and camera updates. Keep the uploaded batches alive
     // until one complete top/side replacement can be published atomically.
     if (this.connectionBuildPending) { this.rebuildQueued = true; return; }
@@ -1465,7 +1480,8 @@ export class DistantSurfaceLayer {
     ) {
       throw new Error('Surface zone does not match this world.');
     }
-    this.ensureStorage();
+    const isVolumetric = Boolean(zone.voxelMips);
+    if (!isVolumetric || this.hasHeightfieldZones()) this.ensureStorage();
     const key = `${zone.zoneX},${zone.zoneZ}`;
     const replacing = this.zones.has(key);
     if ((this.zones.get(key)?.sourceTerrainRevision ?? -1) > zone.sourceTerrainRevision) return;
@@ -1474,7 +1490,7 @@ export class DistantSurfaceLayer {
     else this.voxels.removeZone(zone.zoneX, zone.zoneZ);
     const mips = buildMipPyramid(zone);
     const coarsest = mips.get(64)!;
-    const stored = { volumetric: Boolean(zone.voxelMips), zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize,
+    const stored = { volumetric: isVolumetric, zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize,
       sourceTerrainRevision: zone.sourceTerrainRevision,
       bounds: computeBentBoundsSphere({ minX: zone.zoneX * 512, maxX: (zone.zoneX + 1) * 512,
         minZ: zone.zoneZ * 512, maxZ: (zone.zoneZ + 1) * 512,
@@ -1482,6 +1498,11 @@ export class DistantSurfaceLayer {
     };
     this.zones.set(key, stored);
     this.loadedZones.add(key);
+    if (!this.hasHeightfieldZones() && this.writeIndex === 0 && this.sideWriteIndex === 0) {
+      this.connectionsDirty = false;
+      this.syncVisibility();
+      return;
+    }
     this.connectionsDirty = true;
     if (!this.enabled) return;
     if (replacing || this.hasView || this.connectionBuildPending || this.rebuildTimer !== null) {
@@ -1501,6 +1522,11 @@ export class DistantSurfaceLayer {
   async finalizeConnections(waitForIdle = true) {
     this.connectionsReady = true;
     if (!this.enabled) return;
+    if (!this.hasHeightfieldZones() && this.writeIndex === 0 && this.sideWriteIndex === 0
+      && !this.connectionBuildPending && this.rebuildTimer === null) {
+      this.connectionsDirty = false;
+      return;
+    }
     if (!waitForIdle) {
       if (this.connectionsDirty) this.requestRebuild();
       return;
@@ -1572,7 +1598,7 @@ export class DistantSurfaceLayer {
     this.settings = next;
     this.voxels.setTorusBackfaceCullingEnabled(next.torusBackfaceCulling);
     this.voxels.setTextureBakeSettings(next);
-    this.voxels.setTextureBatching(next.textureProxyEnabled ? next.textureProxyBatching : 0);
+    this.voxels.setTextureBatching(next.textureProxyBatching === 0 ? 0 : next.textureProxyEnabled ? next.textureProxyBatching : 1);
     if (geometryChanged) { this.geometryAreaScale = 1; this.rootCache.clear(); }
     if (geometryChanged && this.enabled && this.zones.size > 0) {
       if (this.connectionsReady) this.requestRebuild();

@@ -100,7 +100,7 @@ test('texture bake settings persist, normalize old saves, apply and reset togeth
   assert.equal(layer.voxels.getArenaPageCapacity(),256*1024);
   restored.setDistantSurfaceSetting('textureProxyBatching',2);
   restored.setDistantSurfaceSetting('textureProxyEnabled',false);
-  assert.equal(layer.voxels.getArenaPageCapacity(),256*1024);assert.equal(layer.voxels.getUnifiedBakedArena(),false);
+  assert.equal(layer.voxels.getArenaPageCapacity(),1024*1024);assert.equal(layer.voxels.getUnifiedBakedArena(),false);
   restored.resetDistantSurfaceSettings();
   assert.equal(restored.getSnapshot().distantSurfaceSettings.textureProxyBatching,1);
   const saved=JSON.parse(values.get('space_setting_distant_surface')!);

@@ -37,14 +37,15 @@ export class StaticTerrainGroup extends THREE.BundleGroup {
     const parentChanged = !this.previousWorld.equals(this.matrixWorld);
     if (parentChanged) this.previousWorld.copy(this.matrixWorld);
     for (const child of this.children) {
+      if (this.ownedLeaves.has(child) && !child.matrixAutoUpdate && child.matrixWorldAutoUpdate
+        && child.updateMatrixWorld === THREE.Object3D.prototype.updateMatrixWorld) {
+        if (parentChanged || child.matrixWorldNeedsUpdate) child.updateMatrixWorld(true);
+        continue;
+      }
       if (child.matrixAutoUpdate || !child.matrixWorldAutoUpdate || child.children.length
         || child.updateMatrixWorld !== THREE.Object3D.prototype.updateMatrixWorld) {
         this.leaves.delete(child);
         child.updateMatrixWorld(force);
-        continue;
-      }
-      if (this.ownedLeaves.has(child)) {
-        if (parentChanged || child.matrixWorldNeedsUpdate) child.updateMatrixWorld(parentChanged);
         continue;
       }
       const previous = this.leaves.get(child);

@@ -16,7 +16,7 @@ import * as THREE from 'three/webgpu';
  */
 export class ShadowMapCache {
   enabled = true;
-  maxReuseFrames = 60;
+  maxReuseFrames = 300;
   readonly stats = { rendered: 0, reused: 0, captureMs: 0 };
 
   private values = new Float64Array(4096);
@@ -67,7 +67,7 @@ export class ShadowMapCache {
 
   private visit(object: THREE.Object3D) {
     // Three skips invisible subtrees in the shadow pass as well.
-    if (!object.visible) return;
+    if (!object.visible || object.userData.skipShadowTraversal) return;
     if (object.castShadow) this.writeCaster(object);
     const children = object.children;
     for (let i = 0; i < children.length; i++) this.visit(children[i]);

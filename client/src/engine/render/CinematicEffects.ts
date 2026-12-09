@@ -1,7 +1,6 @@
 import * as THREE from 'three/webgpu';
-import { Fn, If, Loop, Continue, uv, texture, uniform, vec2, vec3, vec4, float, int,
-  max, min, abs, dot, cross, mix, clamp, smoothstep, exp, exp2, log2, pow, sin, cos, sqrt, floor, fract, renderOutput } from 'three/tsl';
-import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
+import { Fn, If, Loop, Continue, Break, uv, texture, uniform, vec2, vec3, vec4, float, int,
+  max, min, abs, dot, cross, mix, clamp, select, smoothstep, exp, exp2, log2, pow, sin, cos, sqrt, floor, fract, renderOutput } from 'three/tsl';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
 import { applyVoxelMetalSSR } from './VoxelMetalSSR.ts';
@@ -40,7 +39,7 @@ export class CinematicEffects {
   readonly secondary: THREE.NodeMaterial;
   readonly output: THREE.NodeMaterial;
   readonly bloom: BoundedBloom;
-  readonly antialias: ReturnType<typeof fxaa>;
+  readonly antialias: THREE.Node<'vec4'>;
   private readonly quad = new THREE.QuadMesh();
   private pipeline: THREE.RenderPipeline | null = null;
   private secondaryScale = .5;
@@ -173,9 +172,80 @@ export class CinematicEffects {
       color.assign(mix(vec3(dot(color,vec3(.2126,.7152,.0722))),color,1.12));
       const edge = uv().mul(2).sub(1);
       color.mulAssign(dot(edge,edge).mul(.035).oneMinus());
-      return vec4(clamp(color,0,1),1);
+      const clamped = clamp(color,0,1);
+      // Pack perceptual luma into displayTarget.a so FXAA early-outs in 5 cardinal fetches.
+      return vec4(clamped, dot(clamped, vec3(.299,.587,.114)));
     })(), 'Space.Ultra.Output');
-    this.antialias = fxaa(texture(this.displayTarget.texture));
+    const displayTex = this.displayTarget.texture;
+    this.antialias = Fn(() => {
+      const p = uv(), inv = vec2(1).div(this.resolution);
+      const ix = inv.x, iy = inv.y, nix = ix.negate(), niy = iy.negate();
+      const mSample = texture(displayTex, p);
+      const outRgb = mSample.rgb.toVar();
+      const lM = mSample.a;
+      const lN = texture(displayTex, p.add(vec2(0, niy))).a;
+      const lS = texture(displayTex, p.add(vec2(0, iy))).a;
+      const lW = texture(displayTex, p.add(vec2(nix, 0))).a;
+      const lE = texture(displayTex, p.add(vec2(ix, 0))).a;
+      const hi = max(lM, max(max(lN, lS), max(lW, lE)));
+      const lo = min(lM, min(min(lN, lS), min(lW, lE)));
+      const contrast = hi.sub(lo);
+      If(contrast.greaterThanEqual(max(float(.0312), hi.mul(.063))), () => {
+        const lNW = texture(displayTex, p.add(vec2(nix, niy))).a;
+        const lNE = texture(displayTex, p.add(vec2(ix, niy))).a;
+        const lSW = texture(displayTex, p.add(vec2(nix, iy))).a;
+        const lSE = texture(displayTex, p.add(vec2(ix, iy))).a;
+        const filt = abs(lN.add(lS).add(lW).add(lE).mul(2).add(lNW.add(lNE).add(lSW).add(lSE)).mul(1 / 12).sub(lM));
+        const subpix = smoothstep(0, 1, clamp(filt.div(max(contrast, .0001)), 0, 1));
+        const pixelBlend = subpix.mul(subpix);
+        const horiz = abs(lN.add(lS).sub(lM.mul(2))).mul(2).add(abs(lNE.add(lSE).sub(lE.mul(2)))).add(abs(lNW.add(lSW).sub(lW.mul(2))));
+        const vert = abs(lW.add(lE).sub(lM.mul(2))).mul(2).add(abs(lSW.add(lSE).sub(lS.mul(2)))).add(abs(lNW.add(lNE).sub(lN.mul(2))));
+        const isH = horiz.greaterThanEqual(vert);
+        const pL = select(isH, lS, lE), nL = select(isH, lN, lW);
+        const pG = abs(pL.sub(lM)), nG = abs(nL.sub(lM));
+        const negStep = pG.lessThan(nG);
+        const pixelStep = select(isH, iy, ix).mul(select(negStep, float(-1), float(1)));
+        const oppL = select(negStep, nL, pL), gradThresh = select(negStep, nG, pG).mul(.25);
+        const edgeL = lM.add(oppL).mul(.5);
+        const uvEdge = select(isH, vec2(p.x, p.y.add(pixelStep.mul(.5))), vec2(p.x.add(pixelStep.mul(.5)), p.y));
+        const edgeStep = select(isH, vec2(ix, 0), vec2(0, iy));
+        const puv = uvEdge.add(edgeStep).toVar();
+        const pDelta = texture(displayTex, puv).a.sub(edgeL).toVar();
+        const pEnd = abs(pDelta).greaterThanEqual(gradThresh).toVar();
+        Loop(3, ({ i }) => {
+          If(pEnd, () => { Break(); });
+          const mult = float(i).add(1.5);
+          puv.addAssign(edgeStep.mul(mult));
+          pDelta.assign(texture(displayTex, puv).a.sub(edgeL));
+          pEnd.assign(abs(pDelta).greaterThanEqual(gradThresh));
+        });
+        If(pEnd.not(), () => { puv.addAssign(edgeStep.mul(4)); });
+        const nuv = uvEdge.sub(edgeStep).toVar();
+        const nDelta = texture(displayTex, nuv).a.sub(edgeL).toVar();
+        const nEnd = abs(nDelta).greaterThanEqual(gradThresh).toVar();
+        Loop(3, ({ i }) => {
+          If(nEnd, () => { Break(); });
+          const mult = float(i).add(1.5);
+          nuv.subAssign(edgeStep.mul(mult));
+          nDelta.assign(texture(displayTex, nuv).a.sub(edgeL));
+          nEnd.assign(abs(nDelta).greaterThanEqual(gradThresh));
+        });
+        If(nEnd.not(), () => { nuv.subAssign(edgeStep.mul(4)); });
+        const pDist = select(isH, puv.x.sub(p.x), puv.y.sub(p.y));
+        const nDist = select(isH, p.x.sub(nuv.x), p.y.sub(nuv.y));
+        const useP = pDist.lessThanEqual(nDist);
+        const shortDist = select(useP, pDist, nDist);
+        const deltaPos = select(useP, pDelta, nDelta).greaterThanEqual(0);
+        const centerPos = lM.sub(edgeL).greaterThanEqual(0);
+        const sameSign = deltaPos.and(centerPos).or(deltaPos.not().and(centerPos.not()));
+        const edgeBlend = select(sameSign, float(0),
+          float(.5).sub(shortDist.div(max(pDist.add(nDist), .00001))));
+        const finalOffset = pixelStep.mul(max(pixelBlend, edgeBlend));
+        const finalUv = select(isH, vec2(p.x, p.y.add(finalOffset)), vec2(p.x.add(finalOffset), p.y));
+        outRgb.assign(texture(displayTex, finalUv).rgb);
+      });
+      return vec4(outRgb, 1);
+    })();
   }
 
   setAtmosphere(look: Readonly<WorldLook>) {

@@ -232,6 +232,8 @@ export class MicroRenderBatches {
     draw.name = source.name;
     draw.position.copy(source.position);
     draw.scale.copy(source.scale);
+    draw.matrixAutoUpdate = false;
+    draw.updateMatrix();
     draw.frustumCulled = source.frustumCulled;
     draw.castShadow = source.castShadow;
     draw.receiveShadow = source.receiveShadow;
@@ -408,6 +410,8 @@ export class MicroRenderBatches {
     });
     mesh.position.set(originX, originY, originZ);
     mesh.scale.setScalar(MICRO_SIZE);
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
     mesh.frustumCulled = false;
     mesh.castShadow = mesh.receiveShadow = true;
     return mesh;

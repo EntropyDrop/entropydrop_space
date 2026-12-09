@@ -333,6 +333,8 @@ export class SceneRenderer {
     this.sceneMsaaSamples = import.meta.env.DEV && new URLSearchParams(location.search).get('dev_msaa') === '0' ? 0 : 4;
     this.renderer = new SpaceRenderer({
       antialias: false,
+      depth: false,
+      stencil: false,
       powerPreference: 'high-performance', trackTimestamp: import.meta.env.DEV
     });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -435,9 +437,9 @@ export class SceneRenderer {
    * far terrain fades seamlessly into it.
    */
   setupSkyDome() {
-    // Radius must exceed the far ring (~4563 m) but stay inside the camera far
-    // plane (10000 m). 7000 m gives comfortable headroom for the torus.
-    const RADIUS = 7000;
+    // Radius must exceed the far ring (~4563 m) and flat horizon while staying
+    // inside the camera far plane (10000 m) so post-opaque Early-Z depth tests work.
+    const RADIUS = 9900;
     const geometry = new THREE.SphereGeometry(RADIUS, 32, 16);
 
     this.skyDomeUniforms = {
@@ -465,7 +467,9 @@ export class SceneRenderer {
     this.skyDome = new THREE.Mesh(geometry, material);
     this.skyDome.name = 'SkyDome';
     this.skyDome.frustumCulled = false;
-    this.skyDome.renderOrder = -1;
+    // Negative renderOrder on the NoBlending post-opaque queue draws immediately
+    // after opaque terrain bundles (reaping Early-Z occlusion) and before transparents.
+    this.skyDome.renderOrder = -1000;
     // Keep the GPU torus-bend hook off this dome: it is a camera-centered
     // background sphere, not world geometry.
     this.skyDome.userData.torusPreBent = true;
@@ -1837,7 +1841,7 @@ export class SceneRenderer {
     this.hemiLight.intensity = preset.hemisphereIntensity;
     this.fillLight.intensity = preset.fillIntensity;
     this.fillLight.visible = preset.fillIntensity > 0;
-    const look = this.worldLook;
+    const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
     if (look.sunColor !== undefined) this.sunLight.color.setHex(look.sunColor);
     this.sunLight.intensity *= look.sunIntensityScale ?? 1;
     if (look.hemisphereSkyColor !== undefined) this.hemiLight.color.setHex(look.hemisphereSkyColor);
@@ -2277,14 +2281,15 @@ export class SceneRenderer {
     this.updatePlayerAvatar(playerPos, playerYaw, dt, playerMotion);
 
     // Ultra's lower morning sun creates long shadows and warm grazing light.
-    const sunHour = this.lightingQuality === 'ultra' ? this.worldLook.ultraSunHour : this.worldLook.sunHour;
+    const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
+    const sunHour = this.lightingQuality === 'ultra' ? look.ultraSunHour : look.sunHour;
     const sunAngle = ((sunHour - 6) / 24) * Math.PI * 2;
     const sunDist = 80;
     bendPoint(playerPos.x, playerPos.y, playerPos.z, this.bentLightTarget);
     const flatSunDirection = this.bentLightDirection.set(
       Math.cos(sunAngle),
       Math.max(0.1, Math.sin(sunAngle)),
-      this.worldLook.sunSide
+      look.sunSide
     ).normalize();
     bendDirection(playerPos.x, playerPos.y, playerPos.z, flatSunDirection, this.bentLightDirection);
 
@@ -2367,10 +2372,11 @@ export class SceneRenderer {
   }
 
   private renderWorld() {
+    const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
     const cinematic = this.lightingQuality === 'ultra';
     if (cinematic) {
       this.cinematicEffects ??= new CinematicEffects();
-      this.cinematicEffects.setAtmosphere(this.worldLook);
+      this.cinematicEffects.setAtmosphere?.(look);
       // The HDR atmosphere pass owns distance haze.
       // Stacking material fog on top bleaches the kilometre-scale opposite ring.
       // Keep the fog object/program intact and restore it for non-HDR rendering.
@@ -2385,7 +2391,7 @@ export class SceneRenderer {
       }
     } else {
       this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
-      this.emissiveBloom.saturation.value = this.worldLook.saturation;
+      this.emissiveBloom.saturation.value = look.saturation;
       this.emissiveBloom.render(this.scene, this.camera, this.lightingQuality !== 'low');
     }
   }
@@ -2509,6 +2515,11 @@ export class SceneRenderer {
       roots.push(this.world.distantSurface.mesh, this.world.distantSurface.sideMesh);
     }
     // Match the color/depth attachments used for gameplay, including HDR effects.
+    if (this.lightingQuality === 'ultra') {
+      this.cinematicEffects ??= new CinematicEffects();
+    } else {
+      this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
+    }
     const target = this.cinematicEffects?.sceneTarget ?? this.emissiveBloom?.sceneTarget ?? null;
     await warmTerrainPipelines(this.renderer, this.scene, this.camera, roots, target);
     this.warmTransientTerrainPrograms();

@@ -104,8 +104,9 @@ type MicroMeshBuildJob = {
   halo: Uint32Array | null;
   haloIndex: number;
   interactive: boolean;
-  snapshotIterator: Iterator<void> | null;
-  snapshotCells: number[];
+  snapshotStep: number;
+  snapshotBuffer: Uint32Array | null;
+  snapshotLength: number;
   colorManagementEnabled: boolean;
 };
 
@@ -1432,48 +1433,52 @@ export class MicroVoxelLayer {
     console.warn(`Micro mesh worker disabled; using budgeted local meshing: ${message}`);
   }
 
-  private *packMeshSnapshot(job: MicroMeshBuildJob): Generator<void> {
+  private packMeshSnapshotStep(job: MicroMeshBuildJob, step: number) {
+    const offsets = [[0, 0, 0], [-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]] as const;
+    const [dx, dy, dz] = offsets[step];
     const cy = Math.floor(job.minMicroY / MICRO_MESH_CHUNK_SIZE);
     const maxY = job.dimensions![1];
-    let visited = 0;
-    // Only the six face neighbors contribute to the mesher's halo.
-    for (const [dx, dy, dz] of [[0, 0, 0], [-1, 0, 0], [1, 0, 0],
-      [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]]) {
-      const mx = wrapMicroX(job.originMx + dx * MICRO_MESH_CHUNK_SIZE);
-      const mz = wrapMicroZ(job.originMz + dz * MICRO_MESH_CHUNK_SIZE);
-      const cells = this.chunkCells.get(meshChunkKey(mx, (cy + dy) * MICRO_MESH_CHUNK_SIZE, mz));
-      if (!cells) continue;
-      if (cells instanceof GeneratedMicroPartition) {
-        const offsetX = dx * MICRO_MESH_CHUNK_SIZE - mx % STANDARD_CHUNK_MICRO_SIZE;
-        const offsetZ = dz * MICRO_MESH_CHUNK_SIZE - mz % STANDARD_CHUNK_MICRO_SIZE;
-        for (const run of cells.brickRuns()) {
-          // Reject entire 1 m bricks outside the one-cell halo. Within a brick
-          // the original records are contiguous and ordered by height.
-          const left = (run[0] & ~7) + offsetX, front = (run[2] & ~7) + offsetZ;
-          if (left > 16 || left + 7 < -1 || front > 16 || front + 7 < -1
-            || run[1] - job.minMicroY > maxY || run[run.length - 3] - job.minMicroY < -1) continue;
-          for (let i = 0; i < run.length; i += 4) {
-            const x = run[i] + offsetX, y = run[i + 1] - job.minMicroY, z = run[i + 2] + offsetZ;
-            if (x >= -1 && x <= 16 && y >= -1 && y <= maxY && z >= -1 && z <= 16) {
-              job.snapshotCells.push((y + 1) * 324 + (z + 1) * 18 + x + 1, run[i + 3] + 1);
-            }
-            if (++visited % MESH_TIME_CHECK_INTERVAL === 0) yield;
+    const mx = wrapMicroX(job.originMx + dx * MICRO_MESH_CHUNK_SIZE);
+    const mz = wrapMicroZ(job.originMz + dz * MICRO_MESH_CHUNK_SIZE);
+    const cells = this.chunkCells.get(meshChunkKey(mx, (cy + dy) * MICRO_MESH_CHUNK_SIZE, mz));
+    if (!cells) return;
+    const out = job.snapshotBuffer!;
+    let write = job.snapshotLength;
+    const minMicroY = job.minMicroY;
+    if (cells instanceof GeneratedMicroPartition) {
+      const offsetX = dx * MICRO_MESH_CHUNK_SIZE - mx % STANDARD_CHUNK_MICRO_SIZE;
+      const offsetZ = dz * MICRO_MESH_CHUNK_SIZE - mz % STANDARD_CHUNK_MICRO_SIZE;
+      const records = cells.records, ranges = cells.ranges;
+      for (let r = 0; r < 16; r += 2) {
+        const start = ranges[r], end = ranges[r + 1];
+        if (end <= start) continue;
+        // Reject entire 1 m bricks outside the one-cell halo. Within a brick
+        // the original records are contiguous and ordered by height.
+        const left = (records[start] & ~7) + offsetX, front = (records[start + 2] & ~7) + offsetZ;
+        if (left > 16 || left + 7 < -1 || front > 16 || front + 7 < -1
+          || records[start + 1] - minMicroY > maxY || records[end - 3] - minMicroY < -1) continue;
+        for (let i = start; i < end; i += 4) {
+          const x = records[i] + offsetX, y = records[i + 1] - minMicroY, z = records[i + 2] + offsetZ;
+          if (x >= -1 && x <= 16 && y >= -1 && y <= maxY && z >= -1 && z <= 16) {
+            out[write++] = (y + 1) * 324 + (z + 1) * 18 + x + 1;
+            out[write++] = records[i + 3] + 1;
           }
         }
-        continue;
       }
-      for (const packed of cells) {
-        const [wx, my, wz] = unpackMicroKey(packed), y = my - job.minMicroY;
-        const x = unwrapPeriodicNear(wx, job.originMx, MICRO_WORLD_SIZE_X) - job.originMx;
-        const z = unwrapPeriodicNear(wz, job.originMz, MICRO_WORLD_SIZE_Z) - job.originMz;
-        const color = this.packedColors.get(packed);
-        if (x >= -1 && x <= 16 && z >= -1 && z <= 16 && y >= -1 && y <= maxY && color !== undefined) {
-          job.snapshotCells.push((y + 1) * 324 + (z + 1) * 18 + x + 1,
-            color + (this.packedMaterials.get(packed) ?? 0) * 0x1000000 + 1);
-        }
-        if (++visited % MESH_TIME_CHECK_INTERVAL === 0) yield;
+      job.snapshotLength = write;
+      return;
+    }
+    for (const packed of cells) {
+      const [wx, my, wz] = unpackMicroKey(packed), y = my - minMicroY;
+      const x = unwrapPeriodicNear(wx, job.originMx, MICRO_WORLD_SIZE_X) - job.originMx;
+      const z = unwrapPeriodicNear(wz, job.originMz, MICRO_WORLD_SIZE_Z) - job.originMz;
+      const color = this.packedColors.get(packed);
+      if (x >= -1 && x <= 16 && z >= -1 && z <= 16 && y >= -1 && y <= maxY && color !== undefined) {
+        out[write++] = (y + 1) * 324 + (z + 1) * 18 + x + 1;
+        out[write++] = color + (this.packedMaterials.get(packed) ?? 0) * 0x1000000 + 1;
       }
     }
+    job.snapshotLength = write;
   }
 
   updateMesh(
@@ -1625,8 +1630,9 @@ export class MicroVoxelLayer {
       halo: null,
       haloIndex: 0,
       interactive: this.interactiveMeshChunks.delete(chunkKey),
-      snapshotIterator: null,
-      snapshotCells: [],
+      snapshotStep: 0,
+      snapshotBuffer: null,
+      snapshotLength: 0,
       colorManagementEnabled: THREE.ColorManagement.enabled,
     };
   }
@@ -1667,7 +1673,9 @@ export class MicroVoxelLayer {
       ];
       if (getTerrainKernels() && THREE.ColorManagement.workingColorSpace === THREE.LinearSRGBColorSpace) {
         if (this.meshWorker && !job.interactive) {
-          job.snapshotIterator = this.packMeshSnapshot(job);
+          job.snapshotBuffer = new Uint32Array(18 * 18 * (job.dimensions[1] + 2) * 2);
+          job.snapshotStep = 0;
+          job.snapshotLength = 0;
           job.phase = 'worker-pack';
         } else {
           job.halo = new Uint32Array(18 * 18 * (job.dimensions[1] + 2));
@@ -1678,19 +1686,21 @@ export class MicroVoxelLayer {
 
     if (job.phase === 'worker-pack') {
       if (!this.meshWorker) {
-        job.snapshotIterator = null;
-        job.snapshotCells = [];
+        job.snapshotBuffer = null;
+        job.snapshotLength = 0;
         job.halo = new Uint32Array(18 * 18 * (job.dimensions![1] + 2));
         job.phase = 'wasm-pack';
       } else {
-        while (!job.snapshotIterator!.next().done) {
-          if (performance.now() >= deadline) return 'pending';
+        while (job.snapshotStep < 7) {
+          this.packMeshSnapshotStep(job, job.snapshotStep++);
+          if (job.snapshotStep < 7 && performance.now() >= deadline) return 'pending';
         }
+        const cells = job.snapshotBuffer!.slice(0, job.snapshotLength);
+        job.snapshotBuffer = null;
+        job.snapshotLength = 0;
         const requestId = this.nextMeshRequestId++;
         const request: MicroMeshSnapshot = { requestId, height: job.dimensions![1], minY: job.minMicroY,
-          cells: new Uint32Array(job.snapshotCells), linear: linearSrgbLookup()! };
-        job.snapshotCells = [];
-        job.snapshotIterator = null;
+          cells, linear: linearSrgbLookup()! };
         const worker = this.nextMeshWorker() ?? this.meshWorker;
         job.worker = worker;
         this.workerBuilds.set(requestId, job);
@@ -2012,6 +2022,8 @@ export class MicroVoxelLayer {
     mesh.userData.bentSphereRevision = getWorldProjectionRevision();
     mesh.position.set(job.originMx * MICRO_SIZE, 0, job.originMz * MICRO_SIZE);
     mesh.scale.setScalar(MICRO_SIZE);
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
     mesh.frustumCulled = false;
     mesh.castShadow = true;
     mesh.receiveShadow = true;

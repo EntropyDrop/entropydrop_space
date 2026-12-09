@@ -114,6 +114,9 @@ class Game {
   distantTerrainProgress: DistantTerrainProgress = { completedFiles: 0, totalFiles: 0, building: false };
   distantTerrainInstalled = false;
   readonly offline: boolean;
+  private readonly lastAimSamplePos = new THREE.Vector3(NaN, NaN, NaN);
+  private lastAimSampleTime = 0;
+  private aimThrottleTick = 0;
 
   constructor(
     session: ReadySpaceSession,
@@ -611,7 +614,30 @@ class Game {
 
     // Pick only after programmable child motion and rigid-body physics have
     // finished, before presentation-only interpolation changes the scene graph.
-    this.controller.updateAimRaycast();
+    // During passive high-speed flight (>18 m/s with no active drag/placement),
+    // throttle hover DDA picking to 30 Hz; clicks always refresh synchronously.
+    const aimNow = performance.now();
+    let aimSpeed = Math.hypot(this.playerPhysics.velocity.x, this.playerPhysics.velocity.y, this.playerPhysics.velocity.z);
+    if (Number.isFinite(this.lastAimSamplePos.x)) {
+      const aimDt = (aimNow - this.lastAimSampleTime) * 0.001;
+      if (aimDt >= 0.002 && aimDt <= 0.25) {
+        const dispSpeed = this.lastAimSamplePos.distanceTo(playerPos) / aimDt;
+        if (dispSpeed <= 500) aimSpeed = Math.max(aimSpeed, dispSpeed);
+      }
+    }
+    this.lastAimSamplePos.copy(playerPos);
+    this.lastAimSampleTime = aimNow;
+    const throttlePassiveFlightAim = this.playerPhysics.isFlying
+      && aimSpeed > 18
+      && !this.controller.isDriving
+      && !this.controller.wrenchGrab
+      && !this.controller.boxSelectionPreview
+      && !this.controller.hammerPlacementActive
+      && !this.controller.inventoryPlacementPreview
+      && !this.controller.modeling?.isDragging;
+    if (!throttlePassiveFlightAim || (++this.aimThrottleTick & 3) === 0) {
+      this.controller.updateAimRaycast();
+    }
 
     // Physics state stays on exact 50 ms boundaries. Only the temporary scene
     // graph pose is interpolated for this render, then restored below.

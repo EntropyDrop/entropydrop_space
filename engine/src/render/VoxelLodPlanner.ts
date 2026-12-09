@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { bendTorusPoint, computeBentBoundsSphere, type WorldProjection } from '../torus/TorusWorld.ts';
-import { surfaceSubdivisionWorldArea, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
+import { voxelSubdivisionWorldArea, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import type { VoxelSurfaceMip } from '../voxel/SurfaceZoneSnapshot.ts';
 import { voxelFaceVisibility } from './VoxelFaceVisibility.ts';
 import { bakeVoxelTile, type BakedVoxelTile, type VoxelTextureBakeSettings } from './VoxelTextureBake.ts';
@@ -14,7 +14,8 @@ export type VoxelLodStats = { faces: number; budget: number; requestedAreaPx2: n
 export type VoxelLodTile = { key: string; token: number; tile: number; count: number;
   bounds: [number, number, number, number]; offset: Uint16Array; span: Uint16Array;
   flatBounds: [number, number, number, number];
-  color: Uint8Array; direction: Uint8Array; emission: Uint8Array; visibility?: Float32Array; projection?: WorldProjection;
+  color: Uint8Array; direction: Uint8Array; emission: Uint8Array;
+  arenaRecords?: Uint32Array; visibility?: Float32Array; projection?: WorldProjection;
   baked?: BakedVoxelTile; bakeRevision?: number };
 type Range = { start: number; end: number };
 type Brick = { x: number; y: number; z: number; size: number; bounds: THREE.Sphere };
@@ -26,6 +27,7 @@ export const voxelTileBytes = (tile: VoxelLodTile) => tile.count * 15 + (tile.vi
   + (tile.baked ? tile.baked.count * 15 + (tile.baked.visibility?.byteLength ?? 0) + tile.baked.pixels.byteLength : 0);
 export const voxelTileTransfers = (tile: VoxelLodTile) =>
   [tile.offset.buffer, tile.span.buffer, tile.color.buffer, tile.direction.buffer, tile.emission.buffer,
+    ...(tile.arenaRecords ? [tile.arenaRecords.buffer] : []),
     ...(tile.visibility ? [tile.visibility.buffer] : []), ...(tile.baked ? [tile.baked.offset.buffer,
       tile.baked.span.buffer, tile.baked.color.buffer, tile.baked.direction.buffer, tile.baked.emission.buffer,
       tile.baked.pixels.buffer, ...(tile.baked.visibility ? [tile.baked.visibility.buffer] : [])] : [])] as ArrayBuffer[];
@@ -90,7 +92,7 @@ export class VoxelLodPlanner {
       let size = 64;
       if (view.hasView && distance <= view.distance) for (const candidate of zone.sizes) {
         size = candidate;
-        const area = surfaceSubdivisionWorldArea(size, brick.y * 64 + size, brick.y * 64);
+        const area = voxelSubdivisionWorldArea(size, brick.y * 64 + size, brick.y * 64);
         if (area * (view.focal / distance) ** 2 <= view.area * scale * (size > brick.size ? SURFACE_AREA_HYSTERESIS : 1)) break;
       }
       selected.set(id, size);
@@ -171,28 +173,43 @@ export class VoxelLodPlanner {
         if (zone.signatures.get(tile) === signature) continue;
         const offset = new Uint16Array(count * 3), span = new Uint16Array(count * 2);
         const color = new Uint8Array(count * 3), direction = new Uint8Array(count), emission = new Uint8Array(count);
+        const arenaRecords = new Uint32Array(count * 4);
         let index = 0, minX = Infinity, minY = Infinity, minZ = Infinity;
         let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
         for (const range of ranges) {
           const data = new DataView(range.faces.buffer, range.faces.byteOffset, range.faces.byteLength);
           for (let at = range.start; at < range.end; at += 16) {
-            offset[index * 3] = data.getUint16(at, true);
-            offset[index * 3 + 1] = data.getUint16(at + 2, true);
-            offset[index * 3 + 2] = data.getUint16(at + 4, true);
-            span[index * 2] = data.getUint16(at + 6, true); span[index * 2 + 1] = data.getUint16(at + 8, true);
-            direction[index] = range.faces[at + 10]; emission[index] = range.faces[at + 11];
+            const ox = data.getUint16(at, true);
+            const oy = data.getUint16(at + 2, true);
+            const oz = data.getUint16(at + 4, true);
+            const su = data.getUint16(at + 6, true);
+            const sv = data.getUint16(at + 8, true);
+            const dir = range.faces[at + 10];
+            const em = range.faces[at + 11];
+            offset[index * 3] = ox;
+            offset[index * 3 + 1] = oy;
+            offset[index * 3 + 2] = oz;
+            span[index * 2] = su; span[index * 2 + 1] = sv;
+            direction[index] = dir; emission[index] = em;
             // Include all four corners of every selected quad, including cave
             // ceilings and vertical walls. Curvature is bounded after packing.
-            const x = offset[index * 3] / 8, y = offset[index * 3 + 1] / 8, z = offset[index * 3 + 2] / 8;
-            const u = span[index * 2] / 8, v = span[index * 2 + 1] / 8, axis = direction[index] >> 1;
+            const x = ox / 8, y = oy / 8, z = oz / 8;
+            const u = su / 8, v = sv / 8, axis = dir >> 1;
             minX = Math.min(minX, x); minY = Math.min(minY, y); minZ = Math.min(minZ, z);
             maxX = Math.max(maxX, x + (axis === 0 ? 0 : axis === 1 ? v : u));
             maxY = Math.max(maxY, y + (axis === 1 ? 0 : axis === 0 ? u : v));
             maxZ = Math.max(maxZ, z + (axis === 2 ? 0 : axis === 0 ? v : u));
-            for (let channel = 0; channel < 3; channel++) {
-              const value = range.faces[at + 12 + channel];
-              color[index * 3 + channel] = emission[index] ? value : LINEAR[value];
-            }
+            const r0 = em ? range.faces[at + 12] : LINEAR[range.faces[at + 12]];
+            const r1 = em ? range.faces[at + 13] : LINEAR[range.faces[at + 13]];
+            const r2 = em ? range.faces[at + 14] : LINEAR[range.faces[at + 14]];
+            color[index * 3] = r0;
+            color[index * 3 + 1] = r1;
+            color[index * 3 + 2] = r2;
+            const recAt = index * 4;
+            arenaRecords[recAt] = ox | (oy << 16);
+            arenaRecords[recAt + 1] = oz | (su << 16);
+            arenaRecords[recAt + 2] = sv | (dir << 16) | (em << 24);
+            arenaRecords[recAt + 3] = r0 | (r1 << 8) | (r2 << 16) | 0xff000000;
             if ((++index & 2047) === 0) yield;
           }
         }
@@ -205,7 +222,7 @@ export class VoxelLodPlanner {
         zone.signatures.set(tile, signature);
         const result: VoxelLodTile = { key: zone.source.key, token: zone.source.token, tile, count,
           bounds: [bounds.center.x, bounds.center.y, bounds.center.z, bounds.radius],
-          flatBounds: [minX, maxX, minZ, maxZ], offset, span, color, direction, emission, visibility, projection, bakeRevision: view.bakeRevision ?? 0 };
+          flatBounds: [minX, maxX, minZ, maxZ], offset, span, color, direction, emission, arenaRecords, visibility, projection, bakeRevision: view.bakeRevision ?? 0 };
         if (bakeAllowed && count >= 64) {
           let proxy = result, projectionDepth = 0;
           if ((view.bake!.textureProxyLodBias ?? 0) > 0) {

@@ -11,6 +11,16 @@ export function surfaceSubdivisionWorldArea(size: number, height: number, minimu
   return size * (size + 2 * Math.max(0, height - minimum)) * stretch * stretch;
 }
 
+/** Rotation-independent upper estimate of a volumetric voxel face's projected
+ * area. Greedy-meshed volumetric bricks emit planar size x size quads directly
+ * rather than 2.5D heightfield columns with tall vertical cliff skirts. */
+export function voxelSubdivisionWorldArea(size: number, height: number, minimum: number) {
+  const boundRho = Math.max(Math.abs(Math.min(TORUS_RHO + minimum - 16, TORUS_R - 1)),
+    Math.abs(Math.min(TORUS_RHO + height - 16, TORUS_R - 1)));
+  const stretch = Math.max(1, (TORUS_R + boundRho) / TORUS_R, boundRho / TORUS_RHO);
+  return 1.2 * size * size * stretch * stretch;
+}
+
 /** Flat, nearly uniform surfaces already accurate to half a pixel need no
  * extra triangles. All other detail is governed by the requested px^2 area. */
 export const SURFACE_SUBPIXEL_ERROR = 0.5;
