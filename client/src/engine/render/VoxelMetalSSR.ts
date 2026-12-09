@@ -85,8 +85,8 @@ export function applyVoxelMetalSSR({
           const center = positionAtTexel(centerTexel);
           const viewDepth = center.z.negate();
 
-          // Keep SSR within the near/mid interaction range where reflections are crisp.
-          If(viewDepth.greaterThan(0.15).and(viewDepth.lessThan(140.0)), () => {
+          // Keep SSR within the near/mid interaction range so nearby chrome monuments & spheres reflect crisply.
+          If(viewDepth.greaterThan(0.15).and(viewDepth.lessThan(220.0)), () => {
             const neighbor = (offset: any) => positionAtTexel(clamp(centerTexel.add(offset), vec2(0), maxTexel));
             const l = neighbor(vec2(-1, 0));
             const r = neighbor(vec2(1, 0));

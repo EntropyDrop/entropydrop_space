@@ -21,6 +21,7 @@ export const TERRAIN_FADE_MS = 400;
 export class TerrainHandoff {
   readonly data = new Uint8Array(1024 * 128 * 2);
   readonly texture = new THREE.DataTexture(this.data, 1024, 128, THREE.RGFormat);
+  private readonly tileVersions = new Uint32Array(128 * 16);
   readonly enabled = { value: false };
   private readonly changes = new Map<number, { from: number; to: number; start: number; duration: number }>();
   private readonly roots = new WeakMap<THREE.Object3D, NearDraw[]>();
@@ -31,6 +32,8 @@ export class TerrainHandoff {
 
   constructor() {
     this.texture.userData.voxelVisibilityVersion = 0;
+    this.texture.userData.voxelTileVersionEpoch = 0;
+    this.texture.userData.voxelTileVersions = this.tileVersions;
     this.texture.name = 'TerrainHandoffCoverage';
     this.texture.magFilter = this.texture.minFilter = THREE.NearestFilter;
     this.texture.wrapS = this.texture.wrapT = THREE.RepeatWrapping;
@@ -42,11 +45,32 @@ export class TerrainHandoff {
     return ((cz % 128 + 128) % 128 * 1024 + (cx % 1024 + 1024) % 1024) * 2;
   }
 
+  private touchTiles(byteIndex: number) {
+    // Each 128 m distant tile spans 8x8 chunks; voxelHandoffMode pads tile
+    // bounds by 0.02 m, so chunk changes on tile borders also touch neighbors.
+    const chunk = byteIndex >> 1;
+    const cx = chunk & 1023, cz = chunk >> 10;
+    const tx = cx >> 3, tz = cz >> 3;
+    const lx = cx & 7, lz = cz & 7;
+    const dxMin = lx === 0 ? -1 : 0, dxMax = lx === 7 ? 1 : 0;
+    const dzMin = lz === 0 ? -1 : 0, dzMax = lz === 7 ? 1 : 0;
+    const version = this.texture.userData.voxelVisibilityVersion as number;
+    this.texture.userData.voxelTileVersionEpoch = version;
+    for (let dz = dzMin; dz <= dzMax; dz++) {
+      const ntz = (tz + dz + 16) & 15;
+      for (let dx = dxMin; dx <= dxMax; dx++) {
+        const ntx = (tx + dx + 128) & 127;
+        this.tileVersions[(ntx << 4) | ntz] = version;
+      }
+    }
+  }
+
   setAuthored(cx: number, cz: number) {
     const index = this.index(cx, cz) + 1;
     if (this.data[index] === 255) return;
     this.data[index] = 255;
     this.texture.userData.voxelVisibilityVersion++;
+    this.touchTiles(index - 1);
     this.texture.needsUpdate = true;
   }
 
@@ -54,7 +78,10 @@ export class TerrainHandoff {
     const previous = this.data[index];
     if (previous === value) return;
     const classification = (v: number) => v === 0 ? 0 : v === 255 ? 2 : 1;
-    if (classification(previous) !== classification(value)) this.texture.userData.voxelVisibilityVersion++;
+    if (classification(previous) !== classification(value)) {
+      this.texture.userData.voxelVisibilityVersion++;
+      this.touchTiles(index);
+    }
     this.data[index] = value; this.texture.needsUpdate = true;
   }
 

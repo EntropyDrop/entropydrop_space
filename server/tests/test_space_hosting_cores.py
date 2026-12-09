@@ -38,6 +38,9 @@ def test_development_worker_always_hosts_development_worlds(monkeypatch, environ
         settings.SPACE_ASTRAL_FOUNDRY_WORLD_ID,
         settings.SPACE_BRUTALIST_DUSK_WORLD_ID,
         settings.SPACE_MIXED_WORLD_ID,
+        settings.SPACE_SKYWEAVE_WORLD_ID,
+        settings.SPACE_ATOMS_WORLD_ID,
+        settings.SPACE_ATOMIC_WORLD_ID,
     ]
 
 

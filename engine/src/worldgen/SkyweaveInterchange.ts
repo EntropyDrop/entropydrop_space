@@ -186,6 +186,46 @@ export interface WeavePark { id: string; x: number; z: number; r: number; base: 
 
 export interface WeavePylon { id: string; kind: 'tube' | 'track'; x: number; z: number; y: number; tx: number; tz: number }
 
+export interface WeaveStationAccess {
+  kind: 'building' | 'sidewalk';
+  side: -1 | 1;
+  stationAx: number;
+  bridgeEndX: number;
+  bridgeEndZ: number;
+  buildingId?: string;
+  buildingCenterX?: number;
+  buildingCenterZ?: number;
+  buildingRadius?: number;
+  buildingTopY?: number;
+  buildingDock?: 'mid' | 'roof' | 'rooftop-core';
+  towerX?: number;
+  towerZ?: number;
+  towerDirX?: number;
+  towerDirZ?: number;
+  sidewalkX?: number;
+  sidewalkZ?: number;
+  sidewalkY?: number;
+}
+
+export interface WeaveTubeStation {
+  id: string;
+  spanId: string;
+  x: number;
+  z: number;
+  y: number;
+  floorY: number;
+  sCenter: number;
+  tx: number;
+  tz: number;
+  bx: number;
+  bz: number;
+  halfLen: number;
+  widthPos: number;
+  widthNeg: number;
+  accesses: WeaveStationAccess[];
+  support: { x: number; z: number }[];
+}
+
 const M = 0.125;
 const DETAIL_FACES = [
   [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 1, 0],
@@ -2055,6 +2095,20 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     const slot = ((iy & 7) << 6) | ((iz & 7) << 3) | (ix & 7);
     if (!brick[slot]) brick[slot] = val;
   };
+  const clearMicroRaw = (ix: number, iy: number, iz: number) => {
+    if (!includeDetails || ix < 0 || iz < 0 || ix >= mw || iz >= md || iy < 0 || iy >= mh) return;
+    const bKey = (ix >> 3) + (iz >> 3) * width + (iy >> 3) * layer;
+    const brick = mBricks.get(bKey);
+    if (brick) brick[((iy & 7) << 6) | ((iz & 7) << 3) | (ix & 7)] = 0;
+  };
+  const clearCellAndMicro = (x: number, y: number, z: number) => {
+    const lx = Math.floor(x) - ox, lz = Math.floor(z) - oz;
+    y = Math.floor(y);
+    if (lx < 0 || lx >= width || lz < 0 || lz >= depth || y < 0 || y >= ceiling) return;
+    const key = lx + lz * width + y * layer;
+    cells[key] = 0;
+    mBricks.delete(key);
+  };
   const micro = (x: number, y: number, z: number, color: number, kind: WeaveMaterialKind = 'normal', level = 0) => {
     const ix = Math.round((x - ox) * 8), iy = Math.round(y * 8), iz = Math.round((z - oz) * 8);
     microRaw(ix, iy, iz, packMicroVal(color, kind === 'normal' ? 0 : encodeSpaceMaterialId(kind, level)));
@@ -2087,7 +2141,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   // -------------------------------------------------------------------------
   // 1. World planning over a margin around the crop (all decisions world-addressed).
   // -------------------------------------------------------------------------
-  const MG = 160;
+  const MG = 196;
   const PX0 = ox - MG, PZ0 = oz - MG, PW = width + 2 * MG, PD = depth + 2 * MG;
   const rmask = new Uint8Array(PW * PD);
   const deckMin = new Int16Array(PW * PD).fill(32767);
@@ -2096,7 +2150,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     const lx = Math.floor(x) - PX0, lz = Math.floor(z) - PZ0;
     return lx < 0 || lz < 0 || lx >= PW || lz >= PD ? -1 : lx + lz * PW;
   };
-  const BIT_EXP = 1, BIT_ART = 2, BIT_PYLON = 8, BIT_BUILD = 16, BIT_BUFFER = 32, BIT_UNDER = 64;
+  const BIT_EXP = 1, BIT_ART = 2, BIT_TRACK = 4, BIT_PYLON = 8, BIT_BUILD = 16, BIT_BUFFER = 32, BIT_UNDER = 64;
 
   const plan = world.collect(PX0, PX0 + PW, PZ0, PZ0 + PD);
   const decks = plan.decks;
@@ -2122,9 +2176,71 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     });
   });
 
-  // Sky-tubes & guideways: pylons stand only on free ground; lines cap building heights.
+  // Sky-tubes & guideways: pylons stand only on free ground and never punch through
+  // lower maglev guideways or crossing spans; lines cap building heights.
   const spans = [...world.spansIn(1, PX0, PX0 + PW, PZ0, PZ0 + PD), ...world.spansIn(0, PX0, PX0 + PW, PZ0, PZ0 + PD)];
   const pylons: WeavePylon[] = [];
+  const isPylonSpotClear = (x: number, z: number, r: number, mask: number) => {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx * dx + dz * dz > r * r) continue;
+        const i = rIdx(x + dx, z + dz);
+        if (i < 0 || (rmask[i] & mask)) return false;
+      }
+    }
+    return true;
+  };
+  const hitsPylonMask = (x: number, z: number, r: number, mask: number) => {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx * dx + dz * dz > r * r) continue;
+        const i = rIdx(x + dx, z + dz);
+        if (i >= 0 && (rmask[i] & mask)) return true;
+      }
+    }
+    return false;
+  };
+  const markPylonMask = (x: number, z: number, r: number) => {
+    for (let dz = -r - 2; dz <= r + 2; dz++) {
+      for (let dx = -r - 2; dx <= r + 2; dx++) {
+        const i = rIdx(x + dx, z + dz);
+        if (i >= 0) rmask[i] |= BIT_PYLON;
+      }
+    }
+  };
+  const spanChainKey = (sp: WeaveSpan) => sp.id.split(':')[1];
+  const hitsLowerSpan = (x: number, z: number, yTop: number, ownSpan: WeaveSpan | null, pad: number) => {
+    const ownChain = ownSpan ? spanChainKey(ownSpan) : '';
+    for (const other of spans) {
+      if (other === ownSpan) continue;
+      if (ownSpan && other.kind === ownSpan.kind && spanChainKey(other) === ownChain) continue;
+      const rad = (other.kind === 'tube' ? TUBE_R + 1.5 : 4.5) + pad;
+      for (let ok = 0; ok < other.pts.length; ok += 2) {
+        const op = other.pts[ok];
+        if (op.h >= yTop - 1) continue;
+        if (Math.hypot(op.x - x, op.z - z) < rad) return true;
+      }
+    }
+    return false;
+  };
+
+  for (const sp of spans) {
+    const isTube = sp.kind === 'tube';
+    const bottom = isTube ? TUBE_R + 3 : 4;
+    const half = isTube ? TUBE_R + 3 : 7;
+    for (const p of sp.pts) {
+      for (let w = -half; w <= half; w += 0.7) {
+        const i = rIdx(p.x - p.tz * w, p.z + p.tx * w);
+        if (i >= 0) {
+          ceilMap[i] = Math.min(ceilMap[i], Math.floor(p.h - bottom));
+          if (!isTube && Math.abs(w) <= 6.0) rmask[i] |= BIT_TRACK;
+        }
+      }
+    }
+  }
+
+  const basePylonMask = BIT_EXP | BIT_ART | BIT_BUFFER | BIT_UNDER | BIT_PYLON;
+  const tubePylonMask = basePylonMask | BIT_TRACK;
   for (const sp of spans) {
     const isTube = sp.kind === 'tube';
     const stepS = isTube ? 62 : 38;
@@ -2132,31 +2248,29 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
     const L = sp.pts[sp.pts.length - 1].s;
     for (let s = stepS / 2; s < L; s += stepS) {
       const k = Math.round(s);
-      const p = sp.pts[k];
-      let free = true;
-      for (let dz = -r; dz <= r && free; dz++) {
-        for (let dx = -r; dx <= r && free; dx++) {
-          if (dx * dx + dz * dz > r * r) continue;
-          const i = rIdx(p.x + dx, p.z + dz);
-          if (i >= 0 && rmask[i] & (BIT_EXP | BIT_ART | BIT_BUFFER | BIT_UNDER | BIT_PYLON)) free = false;
-        }
+      if (!isTube) {
+        const p = sp.pts[k];
+        if (!isPylonSpotClear(p.x, p.z, r, basePylonMask)) continue;
+        if (hitsLowerSpan(p.x, p.z, p.h, sp, r)) continue;
+        if (world.terrain(p.x, p.z) < WATER + 0.5) continue;
+        pylons.push({ id: `${sp.id}:${k}`, kind: sp.kind, x: p.x, z: p.z, y: p.h, tx: p.tx, tz: p.tz });
+        markPylonMask(p.x, p.z, r);
+        continue;
       }
-      if (!free) continue;
-      if (world.terrain(p.x, p.z) < WATER + 0.5 && !isTube) continue;
-      pylons.push({ id: `${sp.id}:${k}`, kind: sp.kind, x: p.x, z: p.z, y: p.h, tx: p.tx, tz: p.tz });
-      for (let dz = -r - 2; dz <= r + 2; dz++) {
-        for (let dx = -r - 2; dx <= r + 2; dx++) {
-          const i = rIdx(p.x + dx, p.z + dz);
-          if (i >= 0) rmask[i] |= BIT_PYLON;
-        }
-      }
-    }
-    const bottom = isTube ? TUBE_R + 3 : 4;
-    const half = isTube ? TUBE_R + 3 : 7;
-    for (const p of sp.pts) {
-      for (let w = -half; w <= half; w += 0.7) {
-        const i = rIdx(p.x - p.tz * w, p.z + p.tx * w);
-        if (i >= 0) ceilMap[i] = Math.min(ceilMap[i], Math.floor(p.h - bottom));
+      const p0 = sp.pts[k];
+      if (rIdx(p0.x, p0.z) < 0) continue;
+      const shifts = hitsPylonMask(p0.x, p0.z, r, BIT_TRACK)
+        ? [-14, 14, -20, 20]
+        : [0];
+      for (const shift of shifts) {
+        const ck = k + shift;
+        if (shift !== 0 && (ck < 14 || ck >= sp.pts.length - 14)) continue;
+        const p = sp.pts[ck];
+        if (!isPylonSpotClear(p.x, p.z, r, tubePylonMask)) continue;
+        if (hitsLowerSpan(p.x, p.z, p.h, sp, r)) continue;
+        pylons.push({ id: `${sp.id}:${ck}`, kind: sp.kind, x: p.x, z: p.z, y: p.h, tx: p.tx, tz: p.tz });
+        markPylonMask(p.x, p.z, r);
+        break;
       }
     }
   }
@@ -2167,7 +2281,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   const buildings: WeaveBuilding[] = [];
   const parks: WeavePark[] = [];
   {
-    const bx0 = ox - 90, bx1 = X1 + 90, bz0 = oz - 90, bz1 = Z1 + 90;
+    const bx0 = ox - 148, bx1 = X1 + 148, bz0 = oz - 148, bz1 = Z1 + 148;
     const diskClear = (cx: number, cz: number, r: number) => {
       const rr = Math.ceil(r);
       for (let dz = -rr; dz <= rr; dz++) {
@@ -2297,6 +2411,405 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           if (dx * dx + dz * dz > rr * rr) continue;
           const i = rIdx(bd.x + dx, bd.z + dz);
           if (i >= 0) rmask[i] |= BIT_BUILD;
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2b. Sky-tube transit stations: logically docked to adjacent towers and/or
+  //     arterial sidewalks via panoramic vertical transfer towers.
+  // -------------------------------------------------------------------------
+  const STATION_HALF_LEN = 12;
+  const stations: WeaveTubeStation[] = [];
+  {
+    const expDecks: { d: WeaveDeck; mode: Uint8Array }[] = [];
+    const artDecks: { d: WeaveDeck; mode: Uint8Array }[] = [];
+    for (let di = 0; di < decks.length; di++) {
+      const d = decks[di];
+      if (d.kind === 'exp' || d.kind === 'ramp') expDecks.push({ d, mode: modes[di] });
+      else if (d.kind === 'art') artDecks.push({ d, mode: modes[di] });
+    }
+    const isFootprintClear = (cx: number, cz: number, r: number, maskBits: number) => {
+      const rr = Math.ceil(r);
+      for (let dz = -rr; dz <= rr; dz++) {
+        for (let dx = -rr; dx <= rr; dx++) {
+          if (dx * dx + dz * dz > r * r) continue;
+          const i = rIdx(cx + dx, cz + dz);
+          if (i < 0 || (rmask[i] & maskBits)) return false;
+        }
+      }
+      return true;
+    };
+    const isCorridorClear = (
+      x0: number, z0: number, x1: number, z1: number,
+      yLevel: number, ownSpan: WeaveSpan, ignoreBldg?: WeaveBuilding,
+    ) => {
+      const dx = x1 - x0, dz = z1 - z0;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.5) return true;
+      const steps = Math.max(2, Math.ceil(len / 1.5));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const sx = x0 + dx * t, sz = z0 + dz * t;
+        for (const b of buildings) {
+          if (b === ignoreBldg) continue;
+          if (b.base + b.height < yLevel - 3) continue;
+          if (Math.hypot(sx - b.x, sz - b.z) < b.radius + 2.4) return false;
+        }
+        for (const { d, mode } of expDecks) {
+          if (sx < d.minX - d.hw - 3 || sx > d.maxX + d.hw + 3 || sz < d.minZ - d.hw - 3 || sz > d.maxZ + d.hw + 3) continue;
+          for (let dk = 0; dk < d.pts.length; dk += 2) {
+            if (mode[dk] === MODE_TUNNEL) continue;
+            const ep = d.pts[dk];
+            if (ep.h < yLevel - 5 || ep.h > yLevel + 6) continue;
+            if (Math.hypot(sx - ep.x, sz - ep.z) < d.hw + 2.8) return false;
+          }
+        }
+        for (const other of spans) {
+          if (other === ownSpan) continue;
+          const clearanceY = other.kind === 'tube' ? TUBE_R + 5 : 6;
+          const clearanceR = other.kind === 'tube' ? TUBE_R + 3 : 7;
+          for (let ok = 0; ok < other.pts.length; ok += 3) {
+            const op = other.pts[ok];
+            if (Math.abs(op.h - (yLevel + 2)) > clearanceY) continue;
+            if (Math.hypot(sx - op.x, sz - op.z) < clearanceR) return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    for (const sp of spans) {
+      if (sp.kind !== 'tube') continue;
+      const pts = sp.pts;
+      const n = pts.length;
+      if (n < 70) continue;
+      const kMid = Math.floor(n * 0.5);
+      const midPt = pts[kMid];
+      if (!near(midPt.x, midPt.z, 92)) continue;
+
+      let bestCand: {
+        score: number;
+        k: number;
+        p: WeaveRoadPoint;
+        floorY: number;
+        tx: number; tz: number; bx: number; bz: number;
+        accesses: WeaveStationAccess[];
+      } | null = null;
+
+      for (const off of [0, -14, 14, -28, 28]) {
+        const k = kMid + off;
+        if (k < 20 || k >= n - 20) continue;
+        const p = pts[k];
+        if (Math.abs(pts[k + 10].h - pts[k - 10].h) / 20 > 0.045) continue;
+        const floorY = Math.floor(p.h - 3.4);
+        if (floorY < WATER + 12 || floorY + 11 >= ceiling) continue;
+        const tl = Math.hypot(p.tx, p.tz) || 1;
+        const tx = p.tx / tl, tz = p.tz / tl;
+        const bx = tz, bz = -tx;
+
+        // Station hall must not collide with crossing spans, expressways, or existing buildings.
+        let hallBlocked = false;
+        for (const other of spans) {
+          if (other === sp) continue;
+          for (let ok = 0; ok < other.pts.length; ok += 3) {
+            const op = other.pts[ok];
+            if (Math.abs(op.h - p.h) < 16 && Math.hypot(op.x - p.x, op.z - p.z) < 20) {
+              hallBlocked = true;
+              break;
+            }
+          }
+          if (hallBlocked) break;
+        }
+        if (hallBlocked) continue;
+        for (const b of buildings) {
+          if (b.base + b.height < floorY - 3) continue;
+          const dx = b.x - p.x, dz = b.z - p.z;
+          const ax = dx * tx + dz * tz, lat = dx * bx + dz * bz;
+          if (Math.abs(ax) < STATION_HALF_LEN + b.radius + 1.5 && Math.abs(lat) < 9.5 + b.radius) {
+            hallBlocked = true;
+            break;
+          }
+        }
+        if (hallBlocked) continue;
+        for (const { d, mode } of expDecks) {
+          if (p.x < d.minX - 24 || p.x > d.maxX + 24 || p.z < d.minZ - 24 || p.z > d.maxZ + 24) continue;
+          for (let dk = 0; dk < d.pts.length; dk += 2) {
+            if (mode[dk] === MODE_TUNNEL) continue;
+            const ep = d.pts[dk];
+            if (ep.h < floorY - 5 || ep.h > floorY + 11) continue;
+            if (Math.hypot(ep.x - p.x, ep.z - p.z) < d.hw + 12) {
+              hallBlocked = true;
+              break;
+            }
+          }
+          if (hallBlocked) break;
+        }
+        if (hallBlocked) continue;
+
+        const pickSide = (side: -1 | 1): { bldg: { score: number; access: WeaveStationAccess } | null; walk: { score: number; access: WeaveStationAccess } | null } => {
+          let bestBldg: { score: number; access: WeaveStationAccess } | null = null;
+          for (const b of buildings) {
+            if (b.family === 4 || b.radius < 6) continue;
+            // For twin towers (family 6), evaluate each individual tower shaft cleanly.
+            const targets: { cx: number; cz: number; rad: number; topY: number }[] = [];
+            if (b.family === 6) {
+              const cA = Math.cos(b.angle), sA = Math.sin(b.angle);
+              const tr = Math.min(9, b.radius * 0.36);
+              const tGap = Math.max(5, b.radius - tr * 2 + 3);
+              const r140 = hash(world.xKey(b.x), world.zKey(b.z), 140, seed);
+              const hs = [b.height, Math.round(b.height * (0.82 + r140 * 0.1))];
+              const offs = [-(tGap / 2 + tr), tGap / 2 + tr];
+              for (let ti = 0; ti < 2; ti++) {
+                targets.push({ cx: b.x + offs[ti] * cA, cz: b.z + offs[ti] * sA, rad: tr, topY: b.base + hs[ti] });
+              }
+            } else {
+              targets.push({ cx: b.x, cz: b.z, rad: b.radius, topY: b.base + b.height });
+            }
+
+            for (const tgt of targets) {
+              const dx = tgt.cx - p.x, dz = tgt.cz - p.z;
+              const ax = dx * tx + dz * tz;
+              const lat = dx * bx + dz * bz;
+              if (lat * side <= 0 || Math.abs(ax) > 8.5) continue;
+              const aLat = Math.abs(lat);
+              const gap = aLat - tgt.rad;
+              if (gap < 9.6 || gap > 34) continue;
+              const midDock = b.base + 4 <= floorY && tgt.topY >= floorY + 5;
+              const roofDock = !midDock && tgt.topY >= floorY - 3 && tgt.topY <= floorY + 4 && b.family !== 7;
+              const coreDock = !midDock && !roofDock && b.family !== 7 && tgt.rad >= 7 && b.height >= 14
+                && gap <= 26 && tgt.topY >= floorY - 34 && tgt.topY < floorY - 3;
+              if (!midDock && !roofDock && !coreDock) continue;
+              const stationAx = clamp(ax, -7.5, 7.5);
+              const sx0 = p.x + tx * stationAx + bx * side * 9.0;
+              const sz0 = p.z + tz * stationAx + bz * side * 9.0;
+              if (coreDock) {
+                // Rooftop glass transfer core sits cleanly on top of the building roof and bridges to the station.
+                const bdx = tgt.cx - sx0, bdz = tgt.cz - sz0;
+                const bLen = Math.hypot(bdx, bdz) || 1;
+                const stopDist = Math.max(0.5, bLen - 3.3);
+                if (!isCorridorClear(sx0, sz0, sx0 + (bdx / bLen) * stopDist, sz0 + (bdz / bLen) * stopDist, floorY, sp, b)) continue;
+                // Ensure the vertical rooftop transfer shaft clears crossing spans.
+                let shaftBlocked = false;
+                for (const other of spans) {
+                  if (other === sp) continue;
+                  for (let ok = 0; ok < other.pts.length; ok += 3) {
+                    const op = other.pts[ok];
+                    if (op.h >= tgt.topY - 2 && op.h <= floorY + 8 && Math.hypot(op.x - tgt.cx, op.z - tgt.cz) < 10) {
+                      shaftBlocked = true;
+                      break;
+                    }
+                  }
+                  if (shaftBlocked) break;
+                }
+                if (shaftBlocked) continue;
+                const score = 29 - gap * 0.5 - (floorY - tgt.topY) * 0.15 - Math.abs(ax) * 0.35;
+                if (!bestBldg || score > bestBldg.score + 1e-6) {
+                  bestBldg = {
+                    score,
+                    access: {
+                      kind: 'building',
+                      side,
+                      stationAx,
+                      bridgeEndX: tgt.cx,
+                      bridgeEndZ: tgt.cz,
+                      buildingId: b.id,
+                      buildingCenterX: tgt.cx,
+                      buildingCenterZ: tgt.cz,
+                      buildingRadius: tgt.rad,
+                      buildingTopY: tgt.topY,
+                      buildingDock: 'rooftop-core',
+                      towerX: tgt.cx,
+                      towerZ: tgt.cz,
+                      towerDirX: -bx * side,
+                      towerDirZ: -bz * side,
+                      sidewalkY: tgt.topY - 1,
+                    },
+                  };
+                }
+                continue;
+              }
+              const offAxis = ax - stationAx;
+              const wallChord = Math.sqrt(Math.max(0, tgt.rad * tgt.rad - offAxis * offAxis));
+              const wallDist = Math.max(9.6, aLat - wallChord);
+              const checkDist = Math.max(9.4, wallDist - 1.5);
+              const cx1 = p.x + tx * stationAx + bx * side * checkDist;
+              const cz1 = p.z + tz * stationAx + bz * side * checkDist;
+              if (!isCorridorClear(sx0, sz0, cx1, cz1, floorY, sp, b)) continue;
+              const endDist = Math.min(aLat, wallDist + 3.0);
+              const score = (midDock ? 38 : 28) - gap * 0.55 - Math.abs(ax) * 0.35;
+              if (!bestBldg || score > bestBldg.score + 1e-6) {
+                bestBldg = {
+                  score,
+                  access: {
+                    kind: 'building',
+                    side,
+                    stationAx,
+                    bridgeEndX: p.x + tx * stationAx + bx * side * endDist,
+                    bridgeEndZ: p.z + tz * stationAx + bz * side * endDist,
+                    buildingId: b.id,
+                    buildingCenterX: tgt.cx,
+                    buildingCenterZ: tgt.cz,
+                    buildingRadius: tgt.rad,
+                    buildingTopY: tgt.topY,
+                    buildingDock: midDock ? 'mid' : 'roof',
+                  },
+                };
+              }
+            }
+          }
+
+          let bestWalk: { score: number; access: WeaveStationAccess } | null = null;
+          for (const { d, mode } of artDecks) {
+            if (d.maxX < p.x - 46 || d.minX > p.x + 46 || d.maxZ < p.z - 46 || d.minZ > p.z + 46) continue;
+            for (let ak = 3; ak < d.pts.length - 3; ak += 2) {
+              if (mode[ak] === MODE_TUNNEL || mode[ak - 2] === MODE_TUNNEL || mode[ak + 2] === MODE_TUNNEL) continue;
+              const q = d.pts[ak];
+              if (Math.hypot(q.x - p.x, q.z - p.z) > 46) continue;
+              const artY = Math.floor(Math.round(q.h * 8) / 8);
+              if (floorY - artY < 10 || floorY - artY > 92) continue;
+              const arx = -q.tz, arz = q.tx;
+              for (const sSide of [-1, 1] as const) {
+                for (const wOff of [13.2, 13.8, 14.4]) {
+                  const towerX = q.x + arx * sSide * wOff;
+                  const towerZ = q.z + arz * sSide * wOff;
+                  const dx = towerX - p.x, dz = towerZ - p.z;
+                  const ax = dx * tx + dz * tz;
+                  const lat = dx * bx + dz * bz;
+                  if (lat * side <= 0 || Math.abs(ax) > 7.5) continue;
+                  const aLat = Math.abs(lat);
+                  if (aLat < 13.0 || aLat > 32.0) continue;
+                  const terr = world.terrain(towerX, towerZ);
+                  if (terr < WATER + 0.5 || terr > artY + 3.5) continue;
+                  if (!isFootprintClear(towerX, towerZ, 3.1, BIT_EXP | BIT_ART | BIT_UNDER | BIT_BUILD | BIT_PYLON)) continue;
+                  if (!isFootprintClear(towerX, towerZ, 3.8, BIT_TRACK)) continue;
+                  if (hitsLowerSpan(towerX, towerZ, floorY + 8, sp, 4.5)) continue;
+                  const stationAx = clamp(ax, -7.5, 7.5);
+                  const sx0 = p.x + tx * stationAx + bx * side * 9.0;
+                  const sz0 = p.z + tz * stationAx + bz * side * 9.0;
+                  const bdx = towerX - sx0, bdz = towerZ - sz0;
+                  const bLen = Math.hypot(bdx, bdz) || 1;
+                  const stopDist = Math.max(0.5, bLen - 3.3);
+                  if (!isCorridorClear(sx0, sz0, sx0 + (bdx / bLen) * stopDist, sz0 + (bdz / bLen) * stopDist, floorY, sp)) continue;
+                  const score = 22 - aLat * 0.42 - Math.abs(ax) * 0.35 - (wOff - 13.2) * 0.9;
+                  if (!bestWalk || score > bestWalk.score + 1e-6) {
+                    bestWalk = {
+                      score,
+                      access: {
+                        kind: 'sidewalk',
+                        side,
+                        stationAx,
+                        bridgeEndX: towerX,
+                        bridgeEndZ: towerZ,
+                        towerX,
+                        towerZ,
+                        towerDirX: -arx * sSide,
+                        towerDirZ: -arz * sSide,
+                        sidewalkX: q.x + arx * sSide * 8.8,
+                        sidewalkZ: q.z + arz * sSide * 8.8,
+                        sidewalkY: artY,
+                      },
+                    };
+                  }
+                }
+              }
+            }
+          }
+
+          return { bldg: bestBldg, walk: bestWalk };
+        };
+
+        const posSide = pickSide(1);
+        const negSide = pickSide(-1);
+        // Combine sides logically: allow building+building, building+sidewalk (hybrid TOD hub),
+        // single building, or a single best sidewalk tower (avoiding redundant twin sidewalk towers).
+        const combos: { score: number; accesses: WeaveStationAccess[] }[] = [];
+        if (posSide.bldg && negSide.bldg) {
+          combos.push({ score: posSide.bldg.score + negSide.bldg.score + 12, accesses: [posSide.bldg.access, negSide.bldg.access] });
+        }
+        if (posSide.bldg && negSide.walk) {
+          combos.push({ score: posSide.bldg.score + negSide.walk.score + 14, accesses: [posSide.bldg.access, negSide.walk.access] });
+        }
+        if (negSide.bldg && posSide.walk) {
+          combos.push({ score: negSide.bldg.score + posSide.walk.score + 14, accesses: [posSide.walk.access, negSide.bldg.access] });
+        }
+        if (posSide.bldg) combos.push({ score: posSide.bldg.score, accesses: [posSide.bldg.access] });
+        if (negSide.bldg) combos.push({ score: negSide.bldg.score, accesses: [negSide.bldg.access] });
+        if (posSide.walk) combos.push({ score: posSide.walk.score, accesses: [posSide.walk.access] });
+        if (negSide.walk) combos.push({ score: negSide.walk.score, accesses: [negSide.walk.access] });
+        if (combos.length === 0) continue;
+        combos.sort((a, b) => b.score - a.score);
+        const bestCombo = combos[0];
+        const totalScore = bestCombo.score - Math.abs(off) * 0.08;
+        if (!bestCand || totalScore > bestCand.score + 1e-6) {
+          bestCand = { score: totalScore, k, p, floorY, tx, tz, bx, bz, accesses: bestCombo.accesses };
+        }
+      }
+
+      if (!bestCand) continue;
+      const { k, p, floorY, tx, tz, bx, bz, accesses } = bestCand;
+      const support: { x: number; z: number }[] = [];
+      for (const al of [-8.5, 8.5]) {
+        for (const lat of [0, -4.5, 4.5]) {
+          const sx = p.x + tx * al + bx * lat;
+          const sz = p.z + tz * al + bz * lat;
+          if (world.terrain(sx, sz) < WATER + 0.5) continue;
+          if (!isFootprintClear(sx, sz, 2.8, BIT_EXP | BIT_ART | BIT_UNDER | BIT_BUILD | BIT_PYLON)) continue;
+          if (!isFootprintClear(sx, sz, 3.6, BIT_TRACK)) continue;
+          if (hitsLowerSpan(sx, sz, floorY, sp, 4.0)) continue;
+          support.push({ x: sx, z: sz });
+          break;
+        }
+      }
+      const hasPos = accesses.some(a => a.side === 1);
+      const hasNeg = accesses.some(a => a.side === -1);
+      stations.push({
+        id: `${sp.id}:st:${k}`,
+        spanId: sp.id,
+        x: p.x,
+        z: p.z,
+        y: p.h,
+        floorY,
+        sCenter: p.s,
+        tx,
+        tz,
+        bx,
+        bz,
+        halfLen: STATION_HALF_LEN,
+        widthPos: hasPos ? 9.2 : 7.2,
+        widthNeg: hasNeg ? 9.2 : 7.2,
+        accesses,
+        support,
+      });
+
+      // Reserve sidewalk tower & support pier footprints so trees and street lamps stay clear.
+      for (const acc of accesses) {
+        if (acc.kind !== 'sidewalk' || acc.towerX === undefined || acc.towerZ === undefined) continue;
+        const tr = 4;
+        for (let dz = -tr; dz <= tr; dz++) {
+          for (let dx = -tr; dx <= tr; dx++) {
+            const i = rIdx(acc.towerX + dx, acc.towerZ + dz);
+            if (i >= 0) rmask[i] |= BIT_PYLON;
+          }
+        }
+      }
+      for (const sup of support) {
+        const sr = 3;
+        for (let dz = -sr; dz <= sr; dz++) {
+          for (let dx = -sr; dx <= sr; dx++) {
+            const i = rIdx(sup.x + dx, sup.z + dz);
+            if (i >= 0) rmask[i] |= BIT_PYLON;
+          }
+        }
+      }
+    }
+    if (stations.length > 0) {
+      for (let i = pylons.length - 1; i >= 0; i--) {
+        const py = pylons[i];
+        if (py.kind !== 'tube') continue;
+        if (stations.some(st => Math.hypot(py.x - st.x, py.z - st.z) < st.halfLen + 9)) {
+          pylons.splice(i, 1);
         }
       }
     }
@@ -4167,8 +4680,9 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   }
 
   // -------------------------------------------------------------------------
-  // 8. Aerospace-grade 0.125 m crystal glass sky-tubes (hollow interior, dual maglev tracks,
-  //    machined multi-profile collar rings, secondary hoop ribs & sculpted pylon cradles)
+  // 8. Aerospace-grade 0.125 m glowing crystal glass sky-tubes (hollow interior,
+  //    dual maglev tracks, luminous collar rings, glowing structural ribs & keel,
+  //    integrated elevated stations with building skybridges & sidewalk transfer towers)
   //    and smooth sloped 0.125 m open twin maglev guideways.
   // -------------------------------------------------------------------------
   const tubeTopGlassVal = packMicroVal(C.tubeGlassTop, encodeSpaceMaterialId('translucent', Math.round(68 + glassBase * 14)));
@@ -4179,9 +4693,13 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   const valTubeSteel = packMicroVal(C.steelDark, 0);
   const valTrackBed = packMicroVal(C.trackBed, 0);
   const valRailSilver = packMicroVal(C.railSilver, 0);
-  const valRailGlow = packMicroVal(0x5ee6ff, encodeSpaceMaterialId('emissive', 50));
-  const valSillGlow = packMicroVal(0xc6f4ff, encodeSpaceMaterialId('emissive', 38));
-  const valCollarGlow = packMicroVal(0xcaf4ff, encodeSpaceMaterialId('emissive', 54));
+  const valRailGlow = packMicroVal(0x5ee6ff, encodeSpaceMaterialId('emissive', 62));
+  const valSillGlow = packMicroVal(0xbff6ff, encodeSpaceMaterialId('emissive', 54));
+  const valCollarGlow = packMicroVal(0x9ef4ff, encodeSpaceMaterialId('emissive', 68));
+  const valTubeHaloGlow = packMicroVal(0x6ceeff, encodeSpaceMaterialId('emissive', 72));
+  const valTubeRibGlow = packMicroVal(0xa4f6ff, encodeSpaceMaterialId('emissive', 58));
+  const valTubeKeelGlow = packMicroVal(0x42dcff, encodeSpaceMaterialId('emissive', 66));
+  const valStationAmber = packMicroVal(0xffd27d, encodeSpaceMaterialId('emissive', 64));
   const valWindGlass = packMicroVal(C.railingGlass, encodeSpaceMaterialId('translucent', railingGlassTrans));
   const guideSideId = normalMat(C.girder);
   const guideUnderId = normalMat(C.girderShade);
@@ -4200,12 +4718,20 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   const microWorldIfEmpty = (wx: number, wy: number, wz: number, val: number) =>
     microRawIfEmpty(Math.round((wx - ox) * 8), Math.round(wy * 8), Math.round((wz - oz) * 8), val);
 
+  const stationsBySpan = new Map<string, WeaveTubeStation[]>();
+  for (const st of stations) {
+    let list = stationsBySpan.get(st.spanId);
+    if (!list) { list = []; stationsBySpan.set(st.spanId, list); }
+    list.push(st);
+  }
+
   for (const sp of spans) {
     const pts = sp.pts;
     const n = pts.length;
     if (sp.kind === 'tube') {
       const R = TUBE_R;
       const uDeck = -R * 0.45;
+      const spStations = stationsBySpan.get(sp.id);
       for (let k = 1; k < n; k++) {
         const prev = pts[k - 1], cur = pts[k];
         if (!near((prev.x + cur.x) * 0.5, (prev.z + cur.z) * 0.5, R + 3)) continue;
@@ -4221,75 +4747,86 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         for (let st = 0; st < axialSteps; st++) {
           const t = (st + 0.5) / axialSteps;
           const cx = prev.x + dx * t, cy = prev.h + dy * t, cz = prev.z + dz * t;
+          const sSpan = prev.s + segLen * t;
+          let inStation = false;
+          let isStationPortal = false;
+          if (spStations) {
+            for (const station of spStations) {
+              const ds = Math.abs(sSpan - station.sCenter);
+              if (ds <= station.halfLen) {
+                inStation = true;
+                if (ds >= station.halfLen - 0.85) isStationPortal = true;
+                break;
+              }
+            }
+          }
           // 18,240 m is close to the diagonal winding length and is a multiple of
           // every hoop/light period, so these details also join after a full turn.
-          const sCoord = world.wrapped ? cx * (18240 / SKYWEAVE_WORLD_X) : sp.base + prev.s + segLen * t;
+          const sCoord = world.wrapped ? cx * (18240 / SKYWEAVE_WORLD_X) : sp.base + sSpan;
           const ringPhase = mod(sCoord, 16);
-          const isMajor = ringPhase < 1.5;
-          const isSecHoop = !isMajor && (Math.abs(ringPhase - 5.33) < 0.13 || Math.abs(ringPhase - 10.67) < 0.13);
-          const isBevel = ringPhase < 0.25 || ringPhase > 1.25;
-          const isGroove = ringPhase >= 0.55 && ringPhase <= 0.95;
-          const isSillDash = mod(sCoord, 4) < 0.45;
-          const isCoilLit = mod(sCoord, 1.0) < 0.5;
-          const isWalkDash = mod(sCoord, 2.5) < 0.55;
-          const isCenterDash = mod(sCoord, 3.0) < 0.55;
+          const isMajor = isStationPortal || (!inStation && ringPhase < 1.5);
+          const isSecHoop = !inStation && !isMajor && (Math.abs(ringPhase - 5.33) < 0.13 || Math.abs(ringPhase - 10.67) < 0.13);
+          const isBevel = !isStationPortal && (ringPhase < 0.25 || ringPhase > 1.25);
+          const isGroove = isStationPortal || (ringPhase >= 0.55 && ringPhase <= 0.95);
+          const isCoilLit = mod(sCoord, 1.0) < 0.72;
 
-          // 1. Razor-thin 0.125 m crystal glass canopy, aerodynamic curved keel belly,
-          //    6 longitudinal titanium stringers, machined major collar rings & secondary divider hoops.
+          // 1. Razor-thin 0.125 m crystal glass canopy, glowing longitudinal stringers,
+          //    luminous collar bulkhead rings, glowing secondary hoops & glowing ventral keel.
           for (let a = 0; a < TUBE_ANG_N; a++) {
             const ca = tubeCos[a], sa = tubeSin[a];
+            if (inStation && !isStationPortal && sa > -0.44) continue;
             const nx = bx * ca + ux * sa, ny = uy * sa, nz = bz * ca + uz * sa;
 
             if (isMajor) {
-              // Precision multi-profile machined aerospace collar bulkhead ring (hollow core skips buried micros).
+              // Precision multi-profile machined aerospace collar bulkhead ring with 360° luminous groove.
               const maxDr = isBevel ? 3 : isGroove ? 4 : 5;
-              const isSideLight = !isBevel && !isGroove && Math.abs(sa) < 0.15;
-              const isStepWall = isBevel || Math.abs(ringPhase - 0.55) < 0.14 || Math.abs(ringPhase - 0.95) < 0.14 || ringPhase < 0.38 || ringPhase > 1.12;
+              const isSideLight = !isBevel && !isGroove && Math.abs(sa) < 0.36;
+              const isStepWall = isStationPortal || isBevel || Math.abs(ringPhase - 0.55) < 0.14 || Math.abs(ringPhase - 0.95) < 0.14 || ringPhase < 0.38 || ringPhase > 1.12;
               if (!isBevel) microWorld(cx + nx * (R - 0.125), cy + ny * (R - 0.125), cz + nz * (R - 0.125), valTubeSteel);
               for (let dr = 0; dr <= maxDr; dr++) {
                 if (dr > 0 && dr < maxDr && !isStepWall) continue;
                 const rr = R + dr * M;
                 const val = dr === maxDr
-                  ? (isSideLight ? valCollarGlow : isGroove ? valTubeSteel : isBevel ? valTubeTitanium : valTubeWhite)
+                  ? (isGroove ? valTubeHaloGlow : isSideLight ? valCollarGlow : isBevel ? valTubeTitanium : valTubeWhite)
                   : isGroove && dr >= 2 ? valTubeSteel
                   : dr === 0 ? valTubeTitMid : valTubeTitanium;
                 microWorld(cx + nx * rr, cy + ny * rr, cz + nz * rr, val);
               }
             } else if (isSecHoop) {
-              // Slim 0.25 m brushed-titanium secondary divider hoop ring (3 panoramic window bays per collar).
+              // Slim 0.25 m brushed-titanium secondary divider hoop ring with glowing outer cyan trim.
               microWorld(cx + nx * R, cy + ny * R, cz + nz * R, valTubeTitanium);
-              microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), valTubeWhite);
+              microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), sa > -0.68 ? valTubeRibGlow : valTubeWhite);
             } else if (sa > -0.44) {
-              // Upper crystal-glass curved canopy + 6 precision longitudinal titanium stringers.
+              // Upper crystal-glass curved canopy + 6 continuous glowing longitudinal stringers.
               const isCrown = sa > 0.996;
               const isShoulder = sa > 0 && Math.abs(Math.abs(ca) - 0.55) < 0.017;
               const isMidMullion = Math.abs(sa - 0.20) < 0.017;
               const isSill = sa <= -0.39;
               if (isCrown) {
-                const isGrooveCenter = Math.abs(ca) < 0.022;
+                const isGrooveCenter = Math.abs(ca) < 0.045;
                 microWorld(cx + nx * R, cy + ny * R, cz + nz * R, valTubeTitanium);
-                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), isGrooveCenter ? valTubeSteel : valTubeWhite);
+                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), isGrooveCenter ? valTubeRibGlow : valTubeWhite);
               } else if (isShoulder || isMidMullion) {
                 microWorld(cx + nx * R, cy + ny * R, cz + nz * R, valTubeTitanium);
-                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), valTubeWhite);
+                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), isMidMullion ? valTubeHaloGlow : valTubeRibGlow);
               } else if (isSill) {
                 microWorld(cx + nx * R, cy + ny * R, cz + nz * R, valTubeWhite);
-                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), isSillDash && sa < -0.41 ? valSillGlow : valTubeTitanium);
+                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), sa < -0.405 ? valSillGlow : valTubeTitanium);
               } else {
                 microWorld(cx + nx * R, cy + ny * R, cz + nz * R, sa > 0.34 ? tubeTopGlassVal : tubeSideGlassVal);
               }
             } else {
-              // Aerodynamic curved white/titanium fuselage keel belly + twin ventral strakes & center spine.
-              const isCheekSeam = Math.abs(sa + 0.57) < 0.02;
-              const isStrake = sa < -0.72 && Math.abs(Math.abs(ca) - 0.24) < 0.026;
+              // Aerodynamic curved fuselage keel belly with continuous glowing ventral strakes & keel spine.
+              const isCheekSeam = Math.abs(sa + 0.57) < 0.022;
+              const isStrake = sa < -0.72 && Math.abs(Math.abs(ca) - 0.24) < 0.028;
               const isCenterKeel = sa < -0.94 && Math.abs(ca) < 0.09;
-              const hullVal = isCheekSeam ? valTubeSteel : sa > -0.70 ? valTubeWhite : sa > -0.86 ? valTubeTitanium : valTubeTitMid;
+              const hullVal = isCheekSeam ? valSillGlow : sa > -0.70 ? valTubeWhite : sa > -0.86 ? valTubeTitanium : valTubeTitMid;
               microWorld(cx + nx * R, cy + ny * R, cz + nz * R, hullVal);
               if (isStrake) {
-                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), valTubeSteel);
+                microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), valTubeKeelGlow);
               } else if (isCenterKeel) {
                 microWorld(cx + nx * (R + 0.125), cy + ny * (R + 0.125), cz + nz * (R + 0.125), valTubeSteel);
-                microWorld(cx + nx * (R + 0.25), cy + ny * (R + 0.25), cz + nz * (R + 0.25), valTubeTitMid);
+                microWorld(cx + nx * (R + 0.25), cy + ny * (R + 0.25), cz + nz * (R + 0.25), valTubeKeelGlow);
               }
             }
           }
@@ -4298,25 +4835,26 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const dxBase = cx + ux * uDeck, dyBase = cy + uy * uDeck, dzBase = cz + uz * uDeck;
           for (let bb = -5.12; bb <= 5.13; bb += 0.116) {
             const ab = Math.abs(bb);
+            if (inStation && ab >= 3.85) continue;
             const px = dxBase + bx * bb, py2 = dyBase, pz = dzBase + bz * bb;
             if (ab >= 3.85) {
-              // Raised side maintenance walkways with white kerb trim & recessed edge guide lights.
-              const isCurb = ab < 4.02;
+              // Raised side maintenance walkways with white kerb trim & continuous luminous edge strip.
+              const isCurb = ab < 4.04;
               microWorld(px, py2 + 0.125, pz, isCurb ? valTubeWhite : valTubeTitMid);
-              microWorld(px, py2 + 0.25, pz, isCurb && isWalkDash ? valSillGlow : valTubeTitanium);
+              microWorld(px, py2 + 0.25, pz, isCurb ? valSillGlow : valTubeTitanium);
             } else {
               microWorld(px, py2, pz, valTrackBed);
               if (isSloping) microWorldIfEmpty(px, py2 - 0.125, pz, valTrackBed);
               if (ab <= 0.22) {
-                // Sleek central divider spine separating twin maglev guideway lanes.
+                // Sleek central divider spine with continuous glowing cyan guide core.
                 microWorld(px, py2 + 0.125, pz, valTubeTitanium);
-                microWorld(px, py2 + 0.25, pz, ab < 0.08 && isCenterDash ? valRailGlow : valTubeWhite);
+                microWorld(px, py2 + 0.25, pz, ab < 0.09 ? valRailGlow : valTubeWhite);
               } else if (Math.abs(ab - 1.46) < 0.08 || Math.abs(ab - 2.74) < 0.08) {
                 // Twin raised brushed-silver maglev rails for each lane.
                 microWorld(px, py2 + 0.125, pz, valTubeTitMid);
                 microWorld(px, py2 + 0.25, pz, valRailSilver);
-              } else if (Math.abs(ab - 2.10) < 0.18) {
-                // Linear-induction stator coil dashes centered between each pair of rails.
+              } else if (Math.abs(ab - 2.10) < 0.20) {
+                // Dense glowing linear-induction stator coils centered between each pair of rails.
                 microWorld(px, py2 + 0.125, pz, isCoilLit ? valRailGlow : valTubeSteel);
               }
             }
@@ -4439,7 +4977,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
         const ca = tubeCos[a], sa = tubeSin[a];
         if (!inClamp && sa > -0.14) continue;
         const maxDr = inClamp ? (aAl < 0.25 ? 6 : 8) : saddleDr;
-        const isSideGlow = inClamp && aAl < 0.35 && Math.abs(sa) < 0.16;
+        const isSideGlow = inClamp && aAl < 0.28 && Math.abs(sa) < 0.65;
         const isGroove = inClamp && aAl > 0.3 && aAl < 0.55;
         for (let dr = 1; dr <= maxDr; dr++) {
           if (dr < maxDr && aAl < 2.25 && !(inClamp && aAl > 0.68)) {
@@ -4449,7 +4987,7 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const rr = R + dr * M;
           const wx = cx + fbx * ca * rr, wy = py.y + sa * rr, wz = cz + fbz * ca * rr;
           const val = dr === maxDr
-            ? (isSideGlow ? valCollarGlow : isGroove ? valTubeSteel : valTubeWhite)
+            ? (isSideGlow ? valTubeHaloGlow : isGroove ? valTubeSteel : valTubeWhite)
             : valTubeTitanium;
           microWorld(wx, wy, wz, val);
         }
@@ -4472,6 +5010,582 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const isRib = Math.abs(al) < 0.2 || Math.abs(Math.abs(al) - 1.1) < 0.16;
           const wx = py.x + ftx * al + fbx * bb, wz = py.z + ftz * al + fbz * bb;
           microWorld(wx, yy, wz, isRib ? valTubeWhite : isAlEdge ? valTubeTitanium : valTubeTitMid);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 8b. Integrated sky-tube transit stations: aerospace 0.125 m vaulted glowing
+  //     terminal halls, smooth 0.125 m enclosed glass skybridges into adjacent
+  //     towers, and panoramic glass vertical transfer towers (lift core +
+  //     walkable 0.5 m spiral stairs) anchored flush onto arterial sidewalks.
+  // -------------------------------------------------------------------------
+  for (const st of stations) {
+    if (!near(st.x, st.z, 64)) continue;
+    const maxW = Math.max(st.widthPos, st.widthNeg);
+
+    // 1. Station terminal hall: recessed solid 1 m walkable platforms + aerospace 0.125 m curved canopy.
+    if (near(st.x, st.z, 26)) {
+      const ext = Math.ceil(Math.hypot(st.halfLen + 1, maxW + 1)) + 1;
+      const xMin = Math.max(ox, Math.floor(st.x - ext));
+      const xMax = Math.min(X1 - 1, Math.ceil(st.x + ext));
+      const zMin = Math.max(oz, Math.floor(st.z - ext));
+      const zMax = Math.min(Z1 - 1, Math.ceil(st.z + ext));
+      for (let wz = zMin; wz <= zMax; wz++) {
+        for (let wx = xMin; wx <= xMax; wx++) {
+          const dx = wx + 0.5 - st.x, dz = wz + 0.5 - st.z;
+          const al = dx * st.tx + dz * st.tz;
+          const b = dx * st.bx + dz * st.bz;
+          const aAl = Math.abs(al);
+          const outerW = b >= 0 ? st.widthPos : st.widthNeg;
+          const ab = Math.abs(b);
+          if (aAl > st.halfLen + 0.4 || ab > outerW + 0.4) continue;
+
+          const normB = clamp(ab / maxW);
+          const roofY = Math.min(ceiling - 1, st.floorY + Math.round(9.4 - 4.7 * normB * normB));
+
+          // Recessed solid 1 m walkable boarding platform (no jagged 1 m corners protruding outside the 0.125 m fairing).
+          if (aAl <= st.halfLen - 0.55 && ab >= 4.05 && ab <= outerW - 0.65) {
+            put(wx, st.floorY, wz, pavingId);
+            if (ab >= 4.4 && ab <= outerW - 1.25 && st.floorY - 1 >= 0) {
+              put(wx, st.floorY - 1, wz, concreteId);
+            }
+          }
+
+          // Clear passenger concourse interior headroom.
+          if (ab >= 3.9 && ab <= outerW - 0.3 && aAl <= st.halfLen - 0.3) {
+            for (let y = st.floorY + 1; y < roofY; y++) clearCellAndMicro(wx, y, wz);
+          }
+
+          // Coarse 1 m fallback envelope only when micro-details are disabled.
+          if (!includeDetails && aAl <= st.halfLen && ab <= outerW) {
+            if (ab >= 3.85 && ab <= outerW) put(wx, st.floorY, wz, pavingId);
+            if (roofY < ceiling) put(wx, roofY, wz, domeGlassId);
+          }
+        }
+      }
+
+      // Aerospace-grade 0.125 m curved station vault, tapered lower fairing, glass walls,
+      // platform screen doors, glowing arch ribs & warm-amber fascia strips.
+      if (includeDetails) {
+        const yDeckTop = st.floorY + 1.0 - M;
+        const yEave = st.floorY + 4.75;
+        const yCrown = Math.min(ceiling - 1.2, st.y + TUBE_R + 1.25);
+        const vaultH = Math.max(3.5, yCrown - yEave);
+        const stSteps = Math.ceil(st.halfLen * 2 * 8);
+
+        for (let si = 0; si <= stSteps; si++) {
+          const al = -st.halfLen + (si / stSteps) * (st.halfLen * 2);
+          const aAl = Math.abs(al);
+          const cx = st.x + st.tx * al, cz = st.z + st.tz * al;
+          if (!near(cx, cz, maxW + 1.5)) continue;
+          const isEnd = aAl >= st.halfLen - 0.14;
+          const ribDist = Math.min(Math.abs(mod(al + 2, 4) - 2), st.halfLen - aAl);
+          const isRib = ribDist < 0.19;
+          const isRibCenter = ribDist < 0.07;
+
+          // A. Smooth platform deck edges, safety strips & aerodynamic curved under-belly fairing.
+          for (const side of [-1, 1] as const) {
+            const outerW = side > 0 ? st.widthPos : st.widthNeg;
+            for (let ab = 3.875; ab <= outerW + 1e-4; ab += M) {
+              const wx = cx + st.bx * side * ab, wz = cz + st.bz * side * ab;
+              if (!inCrop(wx, wz)) continue;
+              const isSafety = ab >= 3.98 && ab <= 4.24 && aAl <= 9.8;
+              const isOuterCurb = ab >= outerW - 0.32;
+              if (ab < 4.4 || ab > outerW - 0.85 || aAl > st.halfLen - 0.85) {
+                microWorld(wx, yDeckTop, wz, isSafety ? valStationAmber : isOuterCurb ? valTubeWhite : valTubeTitanium);
+                microWorld(wx, yDeckTop - M, wz, valTubeTitanium);
+              } else if (isSafety) {
+                microWorld(wx, yDeckTop, wz, valStationAmber);
+              }
+              // Swept aerodynamic belly hull beneath the platform.
+              const f = clamp((ab - 3.875) / Math.max(1, outerW - 3.875));
+              const bellyDrop = 1.65 * (1 - 0.72 * f * f);
+              const yBelly = st.floorY + 0.75 - bellyDrop;
+              const isUnderLight = Math.abs(f - 0.72) < 0.035;
+              microWorld(wx, yBelly, wz, isUnderLight ? valTubeKeelGlow : isRib ? valTubeWhite : f > 0.82 ? valTubeWhite : valTubeTitanium);
+              if (ab >= outerW - 0.14) {
+                for (let yy = yBelly; yy <= yDeckTop; yy += M) {
+                  microWorld(wx, yy, wz, isRib ? valTubeWhite : valTubeTitanium);
+                }
+              }
+            }
+
+            // B. Razor-thin panoramic glass flank wall + warm-amber illuminated eave visor (with open bridge portals).
+            const inDoor = st.accesses.some(acc => acc.side === side && Math.abs(al - acc.stationAx) <= 1.85);
+            const fxWall = cx + st.bx * side * outerW, fzWall = cz + st.bz * side * outerW;
+            if (inCrop(fxWall, fzWall)) {
+              for (let yy = yDeckTop + M; yy <= yEave; yy += M) {
+                const hRel = yy - (st.floorY + 1.0);
+                if (inDoor && hRel < 3.15) continue;
+                const isVisor = hRel >= 3.35;
+                const isAmberFascia = hRel >= 3.46 && hRel <= 3.64;
+                const isWaist = hRel < 0.75;
+                const isDoorHeader = inDoor && hRel >= 3.15 && hRel < 3.35;
+                const val = isAmberFascia ? (isRib ? valTubeTitanium : valStationAmber)
+                  : isVisor ? valTubeWhite
+                  : isDoorHeader ? valTubeHaloGlow
+                  : isRib ? (isRibCenter && hRel > 1.0 && hRel < 3.2 ? valTubeRibGlow : valTubeTitanium)
+                  : isWaist ? (hRel > 0.62 ? valTubeWhite : valTubeTitanium)
+                  : tubeSideGlassVal;
+                microWorld(fxWall, yy, fzWall, val);
+                if (isVisor) {
+                  microWorld(fxWall + st.bx * side * M, yy, fzWall + st.bz * side * M, isAmberFascia ? valStationAmber : valTubeWhite);
+                  microWorld(fxWall + st.bx * side * 2 * M, yy, fzWall + st.bz * side * 2 * M, valTubeTitanium);
+                }
+              }
+            }
+          }
+
+          // C. Smooth arched crystal-glass canopy vault curving seamlessly across [-widthNeg, +widthPos].
+          const arcN = Math.ceil((st.widthNeg + st.widthPos) * 9.5);
+          for (let ai = 0; ai <= arcN; ai++) {
+            const uArc = -1 + (ai / arcN) * 2;
+            const b = uArc >= 0 ? uArc * st.widthPos : uArc * st.widthNeg;
+            const yy = yEave + vaultH * Math.sqrt(Math.max(0, 1 - uArc * uArc * 0.96));
+            const wx = cx + st.bx * b, wz = cz + st.bz * b;
+            if (!inCrop(wx, wz)) continue;
+            const isCrownRidge = Math.abs(b) < 0.19;
+            if (isRib) {
+              microWorld(wx, yy, wz, valTubeTitanium);
+              microWorld(wx, yy + M, wz, isRibCenter ? valTubeHaloGlow : valTubeWhite);
+            } else if (isCrownRidge) {
+              microWorld(wx, yy, wz, valTubeTitanium);
+              microWorld(wx, yy + M, wz, Math.abs(b) < 0.08 ? valTubeRibGlow : valTubeWhite);
+            } else {
+              microWorld(wx, yy, wz, Math.abs(uArc) < 0.55 ? tubeTopGlassVal : tubeSideGlassVal);
+            }
+          }
+
+          // D. Crisp end-bulkhead panoramic glazing around the R = 6 m circular sky-tube portal.
+          if (isEnd) {
+            for (const side of [-1, 1] as const) {
+              const outerW = side > 0 ? st.widthPos : st.widthNeg;
+              for (let ab = 0; ab <= outerW; ab += M) {
+                const uArc = ab / outerW;
+                const yTopArc = yEave + vaultH * Math.sqrt(Math.max(0, 1 - uArc * uArc * 0.96));
+                const wx = cx + st.bx * side * ab, wz = cz + st.bz * side * ab;
+                if (!inCrop(wx, wz)) continue;
+                for (let yy = yDeckTop + M; yy <= yTopArc; yy += M) {
+                  const rTube = Math.hypot(ab, yy - st.y);
+                  if (rTube <= TUBE_R + 0.5) continue;
+                  if (ab < 3.9 && yy < st.y) continue;
+                  const isPortalRing = rTube <= TUBE_R + 0.78;
+                  const isFrame = isPortalRing || ab >= outerW - 0.16 || yy >= yTopArc - 0.16 || Math.abs(ab - 4.0) < 0.14;
+                  microWorld(wx, yy, wz, isPortalRing ? valTubeHaloGlow : isFrame ? valTubeTitanium : tubeSideGlassVal);
+                }
+              }
+            }
+          }
+        }
+
+        // E. Platform screen doors, luminous boarding gate headers, warm ceiling lamps & benches.
+        const yBase = st.floorY + 1;
+        for (const side of [-1, 1] as const) {
+          const bEdge = side * 4.0;
+          for (let al = -11.2; al <= 11.21; al += M) {
+            const px = st.x + st.tx * al + st.bx * bEdge;
+            const pz = st.z + st.tz * al + st.bz * bEdge;
+            if (!inCrop(px, pz)) continue;
+            const inGate = (al >= -6.6 && al <= -3.4) || (al >= -1.6 && al <= 1.6) || (al >= 3.4 && al <= 6.6);
+            const isPost = Math.abs(al + 6.6) < 0.16 || Math.abs(al + 3.4) < 0.16 || Math.abs(al + 1.6) < 0.16
+              || Math.abs(al - 1.6) < 0.16 || Math.abs(al - 3.4) < 0.16 || Math.abs(al - 6.6) < 0.16
+              || Math.abs(al + 11.1) < 0.16 || Math.abs(al - 11.1) < 0.16;
+            if (!inGate) {
+              for (let hy = 0; hy < 26; hy++) {
+                const wy = yBase + hy * M;
+                const val = isPost ? valTubeTitanium : hy < 2 ? valTubeWhite : hy === 25 ? valTubeTitanium : valWindGlass;
+                microWorld(px, wy, pz, val);
+              }
+            }
+            microWorld(px, yBase + 26 * M, pz, valTubeTitanium);
+            microWorld(px, yBase + 27 * M, pz, inGate ? valStationAmber : valTubeHaloGlow);
+            microWorld(px, yBase + 28 * M, pz, valTubeWhite);
+          }
+          // Warm architectural linear ceiling fixtures & benches on each platform.
+          const outerW = side > 0 ? st.widthPos : st.widthNeg;
+          const lampB = side * (outerW * 0.68);
+          for (const lAl of [-8, -4, 0, 4, 8]) {
+            for (let dl = -0.75; dl <= 0.75; dl += M) {
+              const lx2 = st.x + st.tx * (lAl + dl) + st.bx * lampB;
+              const lz2 = st.z + st.tz * (lAl + dl) + st.bz * lampB;
+              if (inCrop(lx2, lz2)) microWorld(lx2, yEave + 0.625, lz2, valStationAmber);
+            }
+          }
+          const benchAng = Math.atan2(st.tz, st.tx) + (side > 0 ? Math.PI / 2 : -Math.PI / 2);
+          for (const bAl of [-9.2, 9.2]) {
+            const bx2 = st.x + st.tx * bAl + st.bx * side * (outerW - 1.8);
+            const bz2 = st.z + st.tz * bAl + st.bz * side * (outerW - 1.8);
+            if (inCrop(bx2, bz2)) drawBench(bx2, st.floorY + 1, bz2, benchAng);
+          }
+        }
+      }
+
+      // Grounded sculpted support piers beneath the station hall (only on free ground).
+      for (const sup of st.support) {
+        if (!near(sup.x, sup.z, 8)) continue;
+        const ground = terrainAt(sup.x, sup.z);
+        const px0 = Math.round(sup.x), pz0 = Math.round(sup.z);
+        const topPier = st.floorY - 2;
+        for (let y = Math.max(0, ground - 6); y <= topPier && y < ceiling; y++) {
+          const t = clamp((topPier - y) / Math.max(12, topPier - ground));
+          const hr = Math.round(2 + t * 1.4);
+          const band = y % 6 === 0;
+          for (let dz = -hr; dz <= hr; dz++) {
+            for (let dx = -hr; dx <= hr; dx++) {
+              if (Math.abs(dx) === hr && Math.abs(dz) === hr) continue;
+              const edge = Math.abs(dx) === hr || Math.abs(dz) === hr;
+              put(px0 + dx, y, pz0 + dz,
+                band ? whiteId : edge && (dx === 0 || dz === 0) ? darkGlassId : concreteId);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Vertical transfer towers (sidewalk towers AND mid-rise building rooftop transit cores).
+    for (const acc of st.accesses) {
+      const isSidewalkTower = acc.kind === 'sidewalk';
+      const isRooftopCore = acc.kind === 'building' && acc.buildingDock === 'rooftop-core';
+      if ((!isSidewalkTower && !isRooftopCore) || acc.towerX === undefined || acc.towerZ === undefined || acc.sidewalkY === undefined) continue;
+      const twX = acc.towerX, twZ = acc.towerZ;
+      if (!near(twX, twZ, 12)) continue;
+      const fx = acc.towerDirX!, fz = acc.towerDirZ!;
+      const rx = -fz, rz = fx;
+      const entryY = acc.sidewalkY;
+      const topY = st.floorY;
+      const groundY = isSidewalkTower ? terrainAt(twX, twZ) : entryY;
+      const totalRise = Math.max(1, topY - entryY);
+      const totalSteps = totalRise * 2;
+      const lastPhase = (totalSteps - 1) % 12;
+      const arrivalOpening = (u: number, v: number) => {
+        if (lastPhase <= 2) return v >= 1.0 && v <= 2.65 && u >= -2.55 && u <= 1.1;
+        if (lastPhase <= 5) return u >= -2.65 && u <= -1.0 && v >= -2.55 && v <= 1.1;
+        if (lastPhase <= 8) return v >= -2.65 && v <= -1.0 && u >= -1.1 && u <= 2.55;
+        return u >= 1.0 && u <= 2.65 && v >= -1.1 && v <= 2.55;
+      };
+
+      const ext = 7;
+      const xMin = Math.max(ox, Math.floor(twX - ext));
+      const xMax = Math.min(X1 - 1, Math.ceil(twX + ext));
+      const zMin = Math.max(oz, Math.floor(twZ - ext));
+      const zMax = Math.min(Z1 - 1, Math.ceil(twZ + ext));
+      const midLiftY = Math.round((entryY + topY) * 0.5);
+
+      for (let wz = zMin; wz <= zMax; wz++) {
+        for (let wx = xMin; wx <= xMax; wx++) {
+          const dx = wx + 0.5 - twX, dz = wz + 0.5 - twZ;
+          const u = dx * fx + dz * fz;
+          const v = dx * rx + dz * rz;
+          const au = Math.abs(u), av = Math.abs(v);
+
+          // Connecting entrance apron & cantilevered glass canopy facing sidewalk or rooftop terrace.
+          const apronEnd = isSidewalkTower ? 5.4 : 4.5;
+          if (u >= 2.7 && u <= apronEnd && av <= 2.4) {
+            if (av <= 2.15) {
+              if (isSidewalkTower) {
+                const apronBase = Math.max(0, Math.min(groundY, entryY) - 4);
+                for (let y = apronBase; y < entryY; y++) putSoft(wx, y, wz, concreteId);
+              }
+              put(wx, entryY, wz, pavingId);
+              for (let y = entryY + 1; y <= entryY + 3; y++) clearCellAndMicro(wx, y, wz);
+            }
+            if (u <= apronEnd - 0.3 && entryY + 4 < ceiling) {
+              const isEdge = av >= 1.95 || u >= apronEnd - 0.85;
+              put(wx, entryY + 4, wz, isEdge ? whiteId : domeGlassId);
+            }
+            continue;
+          }
+
+          if (au > 3.25 || av > 3.25) continue;
+          const isOuter = au >= 2.55 || av >= 2.55;
+          const isCorner = au >= 2.25 && av >= 2.25;
+          const isCore = au <= 1.05 && av <= 1.05;
+
+          const foundBase = isSidewalkTower ? Math.max(0, Math.min(groundY, entryY) - 6) : Math.max(0, entryY - 2);
+          for (let y = foundBase; y < entryY; y++) {
+            put(wx, y, wz, isCorner ? titaniumId : concreteId);
+          }
+          put(wx, entryY, wz, isCorner ? titaniumId : isOuter ? whiteId : pavingId);
+
+          const shaftTop = Math.min(ceiling - 1, topY + 5);
+          for (let y = entryY + 1; y <= shaftTop; y++) {
+            if (y === topY + 5) {
+              put(wx, y, wz, isOuter ? whiteId : isCore ? domeGlassId : concreteId);
+              continue;
+            }
+            if (y === topY) {
+              if (isCorner) put(wx, y, wz, titaniumId);
+              else if (isOuter) put(wx, y, wz, whiteId);
+              else if (isCore) put(wx, y, wz, domeGlassId);
+              else if (!arrivalOpening(u, v)) put(wx, y, wz, pavingId);
+              else clearCellAndMicro(wx, y, wz);
+              continue;
+            }
+            if (isOuter) {
+              const inGroundDoor = u >= 2.4 && av <= 1.65 && y >= entryY + 1 && y <= entryY + 3;
+              if (inGroundDoor) {
+                clearCellAndMicro(wx, y, wz);
+              } else if (isCorner) {
+                put(wx, y, wz, titaniumId);
+              } else if ((y - entryY) % 6 === 0 || y === topY + 4) {
+                put(wx, y, wz, whiteId);
+              } else {
+                put(wx, y, wz, bridgeGlassId);
+              }
+            } else if (isCore) {
+              const isCoreRail = au >= 0.65 && av >= 0.65;
+              const isLiftDoor = u >= 0.55 && av <= 0.65 && ((y >= entryY + 1 && y <= entryY + 3) || (y >= topY + 1 && y <= topY + 3));
+              if (isCoreRail) put(wx, y, wz, titaniumId);
+              else if (isLiftDoor) clearCellAndMicro(wx, y, wz);
+              else if (y >= midLiftY && y <= midLiftY + 2 && au < 0.65 && av < 0.65) {
+                put(wx, y, wz, y === midLiftY + 1 ? warmGlowMid : whiteId);
+              } else if (au >= 0.65 || av >= 0.65) {
+                put(wx, y, wz, domeGlassId);
+              } else {
+                clearCellAndMicro(wx, y, wz);
+              }
+            } else {
+              clearCellAndMicro(wx, y, wz);
+              if (y === entryY + 4 && au < 2.2 && av < 2.2 && (Math.abs(au - 1.8) < 0.55 && Math.abs(av - 1.8) < 0.55)) {
+                put(wx, y, wz, warmGlowSoft);
+              }
+            }
+          }
+        }
+      }
+
+      // Crisp 0.125 m luminous corner accent strips, roof halo trim, entrance sign bar & lift guide rails.
+      if (includeDetails) {
+        const yShaftEnd = Math.min(ceiling - 1, topY + 5);
+        for (const su of [-1, 1] as const) {
+          for (const sv of [-1, 1] as const) {
+            const cx2 = twX + fx * su * 3.32 + rx * sv * 3.32;
+            const cz2 = twZ + fz * su * 3.32 + rz * sv * 3.32;
+            if (inCrop(cx2, cz2)) {
+              for (let yy = entryY + 1; yy <= yShaftEnd + 0.875; yy += M) {
+                microWorld(cx2, yy, cz2, valTubeHaloGlow);
+              }
+            }
+            // Inner glowing elevator guide rails on two opposite shaft corners.
+            if (su === sv) {
+              const lx2 = twX + fx * su * 0.92 + rx * sv * 0.92;
+              const lz2 = twZ + fz * su * 0.92 + rz * sv * 0.92;
+              if (inCrop(lx2, lz2)) {
+                for (let yy = entryY + 1; yy <= topY + 4.5; yy += M) microWorld(lx2, yy, lz2, valRailGlow);
+              }
+            }
+          }
+        }
+        // Sleek glowing cyan crown ring around the top parapet & warm-amber entrance fascia on canopy lip.
+        const yCrownRing = Math.min(ceiling - 0.25, topY + 5.75);
+        for (let s = -3.25; s <= 3.26; s += M) {
+          for (const side of [-3.32, 3.32]) {
+            const p1x = twX + fx * s + rx * side, p1z = twZ + fz * s + rz * side;
+            const p2x = twX + fx * side + rx * s, p2z = twZ + fz * side + rz * s;
+            if (inCrop(p1x, p1z)) microWorld(p1x, yCrownRing, p1z, valTubeHaloGlow);
+            if (inCrop(p2x, p2z)) microWorld(p2x, yCrownRing, p2z, valTubeHaloGlow);
+          }
+        }
+        const canopyLip = (isSidewalkTower ? 5.4 : 4.5) - 0.25;
+        for (let lv = -2.25; lv <= 2.26; lv += M) {
+          const ex = twX + fx * canopyLip + rx * lv, ez = twZ + fz * canopyLip + rz * lv;
+          if (inCrop(ex, ez) && entryY + 5 < ceiling) {
+            microWorld(ex, entryY + 4.5, ez, valStationAmber);
+            microWorld(ex, entryY + 4.625, ez, valStationAmber);
+          }
+        }
+      }
+
+      // Walkable 0.5 m-step perimeter spiral staircase (6 m pitch per lap -> 5.5 m+ headroom).
+      const placeStairTread = (u0: number, u1: number, v0: number, v1: number, hTop: number, noseEdge: 0 | 1 | 2 | 3) => {
+        if (hTop >= ceiling - 0.5) return;
+        const isWholeY = Math.abs(hTop - Math.round(hTop)) < 0.05;
+        if (!includeDetails) {
+          if (isWholeY) {
+            const by = Math.round(hTop) - 1;
+            for (let lu = u0 + 0.25; lu <= u1 - 0.2; lu += 0.5) {
+              for (let lv = v0 + 0.25; lv <= v1 - 0.2; lv += 0.5) {
+                put(twX + fx * lu + rx * lv, by, twZ + fz * lu + rz * lv, whiteId);
+              }
+            }
+          }
+          return;
+        }
+        const yTop = hTop - M;
+        const yBot = hTop - 2 * M;
+        for (let lu = u0; lu <= u1 + 1e-4; lu += M) {
+          for (let lv = v0; lv <= v1 + 1e-4; lv += M) {
+            const wx = twX + fx * lu + rx * lv;
+            const wz = twZ + fz * lu + rz * lv;
+            if (!inCrop(wx, wz)) continue;
+            const isNose = (noseEdge === 0 && lu > u1 - 0.16)
+              || (noseEdge === 1 && lv > v1 - 0.16)
+              || (noseEdge === 2 && lu < u0 + 0.16)
+              || (noseEdge === 3 && lv < v0 + 0.16);
+            microWorld(wx, yTop, wz, isNose ? valSillGlow : valTubeWhite);
+            microWorld(wx, yBot, wz, valTubeTitanium);
+          }
+        }
+      };
+
+      for (let stepIdx = 0; stepIdx < totalSteps; stepIdx++) {
+        const hStep = entryY + 1.0 + (stepIdx + 1) * 0.5;
+        const phase = stepIdx % 12;
+        if (phase === 0) placeStairTread(0.35, 1.35, 1.12, 2.48, hStep, 0);
+        else if (phase === 1) placeStairTread(-0.65, 0.35, 1.12, 2.48, hStep, 0);
+        else if (phase === 2) placeStairTread(-2.48, -0.65, 1.12, 2.48, hStep, 0);
+        else if (phase === 3) placeStairTread(-2.48, -1.12, 0.35, 1.15, hStep, 1);
+        else if (phase === 4) placeStairTread(-2.48, -1.12, -0.65, 0.35, hStep, 1);
+        else if (phase === 5) placeStairTread(-2.48, -1.12, -2.48, -0.65, hStep, 1);
+        else if (phase === 6) placeStairTread(-1.15, -0.35, -2.48, -1.12, hStep, 2);
+        else if (phase === 7) placeStairTread(-0.35, 0.65, -2.48, -1.12, hStep, 2);
+        else if (phase === 8) placeStairTread(0.65, 2.48, -2.48, -1.12, hStep, 2);
+        else if (phase === 9) placeStairTread(1.12, 2.48, -1.15, -0.35, hStep, 3);
+        else if (phase === 10) placeStairTread(1.12, 2.48, -0.35, 0.65, hStep, 3);
+        else placeStairTread(1.12, 2.48, 0.65, 2.48, hStep, 3);
+      }
+    }
+
+    // 3. Enclosed luminous glass skybridges: recessed 1 m walkable floor + aerospace 0.125 m glass tunnel.
+    for (const acc of st.accesses) {
+      const isTowerDock = acc.kind === 'sidewalk' || acc.buildingDock === 'rooftop-core';
+      const isRoofDock = acc.kind === 'building' && acc.buildingDock === 'roof';
+      const isMidBldgDock = acc.kind === 'building' && acc.buildingDock === 'mid';
+      const x0 = st.x + st.tx * acc.stationAx + st.bx * acc.side * 8.6;
+      const z0 = st.z + st.tz * acc.stationAx + st.bz * acc.side * 8.6;
+      let x1 = acc.bridgeEndX, z1 = acc.bridgeEndZ;
+      const rawDx = x1 - x0, rawDz = z1 - z0;
+      const rawLen = Math.hypot(rawDx, rawDz) || 1;
+      const bdx = rawDx / rawLen, bdz = rawDz / rawLen;
+      const bpx = -bdz, bpz = bdx;
+      if (isTowerDock) {
+        const trim = Math.max(0.5, rawLen - 1.55);
+        x1 = x0 + bdx * trim;
+        z1 = z0 + bdz * trim;
+      }
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 0.5 || !near((x0 + x1) * 0.5, (z0 + z1) * 0.5, len * 0.5 + 6)) continue;
+
+      const bMinX = Math.max(ox, Math.floor(Math.min(x0, x1) - 4));
+      const bMaxX = Math.min(X1 - 1, Math.ceil(Math.max(x0, x1) + 4));
+      const bMinZ = Math.max(oz, Math.floor(Math.min(z0, z1) - 4));
+      const bMaxZ = Math.min(Z1 - 1, Math.ceil(Math.max(z0, z1) + 4));
+      const targetFloorY = isRoofDock && acc.buildingTopY !== undefined
+        ? acc.buildingTopY - 1
+        : st.floorY;
+      const deltaY = targetFloorY - st.floorY;
+      const rampStart = Math.max(1.5, len - Math.max(3, Math.abs(deltaY) * 2.2 + 2));
+
+      for (let wz = bMinZ; wz <= bMaxZ; wz++) {
+        for (let wx = bMinX; wx <= bMaxX; wx++) {
+          const dx = wx + 0.5 - x0, dz = wz + 0.5 - z0;
+          const s = dx * bdx + dz * bdz;
+          const w = dx * bpx + dz * bpz;
+          const aw = Math.abs(w);
+          if (s < -1.0 || s > len + 0.8 || aw > 2.35) continue;
+
+          const rampT = deltaY !== 0 && s > rampStart ? clamp((s - rampStart) / Math.max(1, len - rampStart)) : 0;
+          const yDeck = st.floorY + Math.round(deltaY * rampT);
+          const inBuildingVestibule = isMidBldgDock && s >= len - 2.6;
+          const isBackWall = inBuildingVestibule && s >= len + 0.1;
+
+          // Recessed solid 1 m walkable core deck (hidden inside the smooth 0.125 m outer fairing).
+          if (aw <= (includeDetails ? 1.35 : 2.1) && yDeck >= 0 && yDeck < ceiling) {
+            put(wx, yDeck, wz, pavingId);
+          }
+
+          // Clear interior corridor (carves cleanly through tower curtain walls & glass shafts).
+          if (aw <= 1.75 && !isBackWall) {
+            for (let y = yDeck + 1; y <= yDeck + 3 && y < ceiling; y++) clearCellAndMicro(wx, y, wz);
+          }
+
+          // Building interior sky-lobby alcove finish.
+          if (inBuildingVestibule && yDeck >= 0 && yDeck + 4 < ceiling) {
+            if (aw <= 2.15) put(wx, yDeck, wz, pavingId);
+            if (isBackWall && aw <= 1.9) {
+              for (let y = yDeck + 1; y <= yDeck + 3; y++) {
+                put(wx, y, wz, y === yDeck + 2 && aw <= 1.0 ? coolLobbyGlow : whiteId);
+              }
+            }
+            if (aw <= 2.15) put(wx, yDeck + 4, wz, aw < 0.7 && Math.abs(s - (len - 1.2)) < 0.7 ? warmGlowMid : whiteId);
+          }
+
+          if (!includeDetails && aw > 1.65 && aw <= 2.2 && s >= 0.45 && s <= len - 1.0) {
+            for (let y = yDeck + 1; y <= yDeck + 3 && y < ceiling; y++) put(wx, y, wz, bridgeGlassId);
+          }
+        }
+      }
+
+      // Smooth aerospace 0.125 m glass skybridge tunnel, tapered under-girder, glowing keel & portal arches.
+      if (includeDetails) {
+        const wallEnd = isTowerDock ? len - 1.25 : (isRoofDock ? len - 1.2 : len - 2.3);
+        const roofEnd = isTowerDock ? len - 0.85 : (isRoofDock ? rampStart + 1.0 : len - 1.8);
+        const sSteps = Math.ceil((len + 1.2) * 8);
+        for (let si = 0; si <= sSteps; si++) {
+          const s = -0.5 + (si / Math.max(1, sSteps)) * (len + 0.8);
+          const cx = x0 + bdx * s, cz = z0 + bdz * s;
+          if (!near(cx, cz, 3.2)) continue;
+          const rampT = deltaY !== 0 && s > rampStart ? clamp((s - rampStart) / Math.max(1, len - rampStart)) : 0;
+          const yDeckF = st.floorY + deltaY * rampT;
+          const yFloorTop = yDeckF + 1.0 - M;
+          const ribDist = Math.abs(mod(s + 2, 4) - 2);
+          const isRib = ribDist < 0.18 && s >= 0.2 && s <= wallEnd + 0.2;
+          const isRibCenter = ribDist < 0.07;
+
+          // Deck outer wings + smooth tapered under-belly girder with glowing cyan spine.
+          for (let w = -2.125; w <= 2.126; w += M) {
+            const aw = Math.abs(w);
+            const wx = cx + bpx * w, wz = cz + bpz * w;
+            if (!inCrop(wx, wz)) continue;
+            if (aw >= 1.125) {
+              const isGuide = Math.abs(aw - 1.75) < 0.08;
+              microWorld(wx, yFloorTop, wz, aw > 1.92 ? valTubeWhite : valTubeTitanium);
+              if (isGuide && s >= 0) microWorld(wx, yFloorTop + M, wz, valSillGlow);
+            }
+            const bellyDepth = 0.75 * (1 - 0.55 * (aw / 2.125) ** 2);
+            const yBelly = yFloorTop - bellyDepth;
+            const isKeelSpine = aw < 0.14;
+            microWorld(wx, yBelly, wz, isKeelSpine ? valTubeKeelGlow : isRib ? valTubeWhite : valTubeTitanium);
+            if (aw >= 1.98) {
+              for (let yy = yBelly; yy <= yFloorTop; yy += M) microWorld(wx, yy, wz, valTubeWhite);
+            }
+          }
+
+          // Smooth translucent glass side walls & machined portal arch ribs.
+          if (s >= 0.35 && s <= wallEnd) {
+            for (const sideW of [-2.0, 2.0]) {
+              const wx = cx + bpx * sideW, wz = cz + bpz * sideW;
+              if (!inCrop(wx, wz)) continue;
+              const maxH = isRoofDock && s > rampStart ? 1.125 : 3.25;
+              for (let hRel = M; hRel <= maxH; hRel += M) {
+                const yy = yFloorTop + hRel;
+                const val = isRib ? (isRibCenter && hRel > 0.6 && hRel < 3.0 ? valTubeRibGlow : valTubeTitanium)
+                  : hRel < 0.45 ? valTubeWhite
+                  : tubeSideGlassVal;
+                microWorld(wx, yy, wz, val);
+                if (isRib) microWorld(wx + bpx * Math.sign(sideW) * M, yy, wz + bpz * Math.sign(sideW) * M, isRibCenter ? valTubeHaloGlow : valTubeWhite);
+              }
+            }
+          }
+
+          // Smooth curved roof with central crystal skylight & warm interior rib ceiling lights.
+          if (s >= 0.15 && s <= roofEnd) {
+            for (let w = -2.125; w <= 2.126; w += M) {
+              const aw = Math.abs(w);
+              const wx = cx + bpx * w, wz = cz + bpz * w;
+              if (!inCrop(wx, wz)) continue;
+              const archLift = 0.375 * Math.max(0, 1 - (aw / 2.125) ** 2);
+              const yRoof = yFloorTop + 3.25 + archLift;
+              if (isRib) {
+                microWorld(wx, yRoof, wz, aw < 0.55 ? valStationAmber : valTubeTitanium);
+                microWorld(wx, yRoof + M, wz, isRibCenter ? valTubeHaloGlow : valTubeWhite);
+              } else {
+                microWorld(wx, yRoof, wz, aw <= 1.25 ? tubeTopGlassVal : valTubeWhite);
+              }
+            }
+          }
         }
       }
     }
@@ -4505,6 +5619,8 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
           const rx = -p.tz, rz = p.tx;
           const w = side * (mode[k] === MODE_ELEV ? 9.3 : 8.6);
           const x = p.x + rx * w, z = p.z + rz * w;
+          if (stations.some(st => st.accesses.some(a => a.kind === 'sidewalk' && a.sidewalkX !== undefined
+            && Math.hypot(x - a.sidewalkX, z - a.sidewalkZ!) < 4.8))) continue;
           const i = rIdx(x, z);
           const h8 = slopeH8(p.h, 'art');
           const ySurf = Math.floor(h8 / 8) + 1 + (h8 & 7) * M;
@@ -4704,5 +5820,5 @@ export function rasterizeSkyweave(config: WeaveConfig, includeDetails: boolean) 
   }
   for (const key of paintedDeckCells) if (isAsphalt(cells[key])) cells[key] = 0;
 
-  return { width, depth, ceiling, halo, cells, palette, mBricks };
+  return { width, depth, ceiling, halo, cells, palette, mBricks, stations, pylons };
 }

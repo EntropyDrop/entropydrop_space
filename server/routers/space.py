@@ -19,7 +19,15 @@ from sqlalchemy.orm import Session, defer
 from space import auth
 from space import models
 from space.decorations import MAX_TERRAIN_DECORATIONS_PER_CHUNK, normalize_terrain_decoration
-from space.worlds import DEFAULT_WORLD_PLAYER_CAPACITY, find_world_spec, world_identity, world_player_capacity
+from space.worlds import (
+    DEFAULT_WORLD_PLAYER_CAPACITY,
+    ATOMIC_TERRAIN_GENERATOR_VERSION,
+    ATOMS_TERRAIN_GENERATOR_VERSION,
+    SKYWEAVE_TERRAIN_GENERATOR_VERSION,
+    find_world_spec,
+    world_identity,
+    world_player_capacity,
+)
 import space_surface
 from config import settings
 from space.database import get_db
@@ -707,14 +715,19 @@ def _world_terrain_revision(db: Session, world: models.SpaceWorld) -> int:
 
 
 def _random_initial_position(world: models.SpaceWorld) -> dict[str, int]:
-    if int(world.terrain_generator_version or 1) in {4, 5, 6, 7, 8}:
+    if int(world.terrain_generator_version or 1) in {4, 5, 6, 7, 8, SKYWEAVE_TERRAIN_GENERATOR_VERSION, ATOMS_TERRAIN_GENERATOR_VERSION,
+                                                      ATOMIC_TERRAIN_GENERATOR_VERSION}:
         # Shared generators align a surveyed landmark deck/plinth with this
         # column. Begin above its skyline while the solid spawn chunks stream.
+        # Atomic's spawn viewpoint looks west (+pi/2 => yaw_q15=16384) across the lake and town.
+        yaw = 16384 if int(world.terrain_generator_version or 1) == ATOMIC_TERRAIN_GENERATOR_VERSION else (
+            secrets.randbelow(65535) - 32767
+        )
         return {
             "x_cm": (world.width_chunks * 16 // 2) * 100 + 50,
             "y_cm": 22000,
             "z_cm": (world.length_chunks * 16 // 2) * 100 + 50,
-            "yaw_q15": secrets.randbelow(65535) - 32767,
+            "yaw_q15": yaw,
         }
     if int(world.terrain_generator_version or 1) == 3:
         # The shared generator aligns a major island with the torus centre.

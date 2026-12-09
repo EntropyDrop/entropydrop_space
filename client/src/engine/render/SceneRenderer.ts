@@ -1,6 +1,7 @@
 import { buildUnifiedInventoryPreviewMesh } from './InventoryPreviewMesh.ts';
 import { createVoxelTextPreviewMaterial } from './VoxelTextPreviewMaterial.ts';
 import { setVoxelMetalLighting } from '@entropydrop/space-engine/render/VoxelMetal.ts';
+import { setVoxelGlassSky } from '@entropydrop/space-engine/render/VoxelTranslucency.ts';
 import { normalizeColor } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
 export { buildUnifiedInventoryPreviewMesh } from './InventoryPreviewMesh.ts';
 import type { Point3, SelectionFrame, MicroCarvePreview, InventoryPlacementPreview, PreviewInteraction, PreviewForceInteraction, RemotePlayerRecord, SelectionGizmoHit } from './PreviewTypes.ts';
@@ -42,6 +43,7 @@ import { CinematicEffects } from './CinematicEffects.ts';
 import { EmissiveBloom } from './EmissiveBloom.ts';
 import { ShadowMapCache, snapShadowToTexels } from './ShadowMapCache.ts';
 import { createSkyMaterial } from './CinematicSky.ts';
+import { DEFAULT_WORLD_LOOK, worldLookFor, type WorldLook } from './WorldLook.ts';
 import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, normalizeLightingQuality,
   type LightingQuality,
@@ -200,6 +202,14 @@ export class SceneRenderer {
   declare lightingQuality: LightingQuality;
   declare cinematicEffects: CinematicEffects | null;
   private emissiveBloom: EmissiveBloom | null = null;
+  private readonly sceneMsaaSamples: number;
+  private warmedPipelineKey = '';
+  private pipelineWarmupInFlight = false;
+  private readonly lastShadowCamera = new THREE.Vector3(NaN, NaN, NaN);
+  private lastShadowCameraTime = 0;
+  private smoothedCameraSpeed = 0;
+  private fastShadowMotionFrames = 0;
+  private shadowThrottleRemaining = 0;
   declare resolutionScale: number;
   declare onResolutionScaleChange: ((state: any) => void) | null;
   declare previewRenderer: SpaceRenderer | null;
@@ -274,6 +284,7 @@ export class SceneRenderer {
   declare skyDome: THREE.Mesh;
   declare skyDomeUniforms: Record<string, { value: any }>;
   declare playerAppearance: PlayerAppearance;
+  worldLook: Readonly<WorldLook> = DEFAULT_WORLD_LOOK;
 
   constructor(canvasContainer: HTMLElement, playerAppearance: PlayerAppearance) {
     this.container = canvasContainer;
@@ -315,8 +326,13 @@ export class SceneRenderer {
     this.scene.add(this.camera);
 
     // 3. Renderer
+    // Every lighting preset renders 3D geometry into an offscreen HDR scene
+    // target and presents a single fullscreen post-process quad to the canvas.
+    // Keeping the swapchain single-sampled avoids a redundant 4x MSAA resolve
+    // while EmissiveBloom retains geometric MSAA on its offscreen scene target.
+    this.sceneMsaaSamples = import.meta.env.DEV && new URLSearchParams(location.search).get('dev_msaa') === '0' ? 0 : 4;
     this.renderer = new SpaceRenderer({
-      antialias: !(import.meta.env.DEV && new URLSearchParams(location.search).get('dev_msaa') === '0'),
+      antialias: false,
       powerPreference: 'high-performance', trackTimestamp: import.meta.env.DEV
     });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -437,6 +453,11 @@ export class SceneRenderer {
       uEast: { value: new THREE.Vector3(1, 0, 0) },
       uNorth: { value: new THREE.Vector3(0, 0, 1) },
       uTime: { value: 0 },
+      uStyled: { value: 0 },
+      uZenith: { value: new THREE.Vector3(...DEFAULT_WORLD_LOOK.zenith) },
+      uHorizon: { value: new THREE.Vector3(...DEFAULT_WORLD_LOOK.horizon) },
+      uCloudCover: { value: DEFAULT_WORLD_LOOK.cloudCover },
+      uCloudScale: { value: DEFAULT_WORLD_LOOK.cloudScale },
     };
 
     const material = createSkyMaterial(this.skyDomeUniforms);
@@ -1816,9 +1837,15 @@ export class SceneRenderer {
     this.hemiLight.intensity = preset.hemisphereIntensity;
     this.fillLight.intensity = preset.fillIntensity;
     this.fillLight.visible = preset.fillIntensity > 0;
-    this.renderer.toneMappingExposure = preset.exposure;
+    const look = this.worldLook;
+    if (look.sunColor !== undefined) this.sunLight.color.setHex(look.sunColor);
+    this.sunLight.intensity *= look.sunIntensityScale ?? 1;
+    if (look.hemisphereSkyColor !== undefined) this.hemiLight.color.setHex(look.hemisphereSkyColor);
+    if (look.hemisphereGroundColor !== undefined) this.hemiLight.groundColor.setHex(look.hemisphereGroundColor);
+    const exposure = preset.exposure * (look.exposureScale ?? 1);
+    this.renderer.toneMappingExposure = exposure;
     this.renderer.toneMapping = cinematic ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping;
-    if (this.previewRenderer) this.previewRenderer.toneMappingExposure = preset.exposure;
+    if (this.previewRenderer) this.previewRenderer.toneMappingExposure = exposure;
     this.skyDomeUniforms.uGradientStrength.value = preset.skyGradient;
     this.skyDomeUniforms.uSunGlow.value = preset.sunGlow;
     this.skyDomeUniforms.uCinematic.value = cinematic ? 1 : 0;
@@ -2250,14 +2277,14 @@ export class SceneRenderer {
     this.updatePlayerAvatar(playerPos, playerYaw, dt, playerMotion);
 
     // Ultra's lower morning sun creates long shadows and warm grazing light.
-    const sunHour = this.lightingQuality === 'ultra' ? 8.2 : 10;
+    const sunHour = this.lightingQuality === 'ultra' ? this.worldLook.ultraSunHour : this.worldLook.sunHour;
     const sunAngle = ((sunHour - 6) / 24) * Math.PI * 2;
     const sunDist = 80;
     bendPoint(playerPos.x, playerPos.y, playerPos.z, this.bentLightTarget);
     const flatSunDirection = this.bentLightDirection.set(
       Math.cos(sunAngle),
       Math.max(0.1, Math.sin(sunAngle)),
-      0.25
+      this.worldLook.sunSide
     ).normalize();
     bendDirection(playerPos.x, playerPos.y, playerPos.z, flatSunDirection, this.bentLightDirection);
 
@@ -2311,15 +2338,39 @@ export class SceneRenderer {
 
   setWorld(world: World | null) {
     this.world = world;
+    this.applyWorldLook(worldLookFor(world?.terrainGen?.version));
     // Enable only with the adapter that preserves opaque ordering and replay statistics.
     world?.distantSurface?.voxels.setCommandCachingEnabled(this.renderer.terrainCommandCaching);
     world?.distantSurface?.voxels.setMergedBuffersEnabled(this.renderer.terrainMergedBuffers);
+  }
+
+  /** Sky, clouds, haze, sun and grade for the current world (other worlds keep the defaults). */
+  applyWorldLook(look: Readonly<WorldLook>) {
+    this.worldLook = look;
+    this.skyColorDay.setHex(look.skyColor);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(this.skyColorDay);
+      this.scene.fog.density = look.fogDensity;
+    }
+    const sky = this.skyDomeUniforms;
+    sky.uSkyColor.value.copy(this.skyColorDay);
+    sky.uHoleColor.value.setHex(look.holeColor);
+    sky.uLimbColor.value.setHex(look.limbColor);
+    sky.uStyled.value = look.styledSky ? 1 : 0;
+    sky.uZenith.value.set(...look.zenith);
+    sky.uHorizon.value.set(...look.horizon);
+    sky.uCloudCover.value = look.cloudCover;
+    sky.uCloudScale.value = look.cloudScale;
+    this.renderer.setClearColor(this.skyColorDay, 1);
+    setVoxelGlassSky(look.glassReflectivity, look.zenith, look.horizon);
+    this.applyLightingQuality();
   }
 
   private renderWorld() {
     const cinematic = this.lightingQuality === 'ultra';
     if (cinematic) {
       this.cinematicEffects ??= new CinematicEffects();
+      this.cinematicEffects.setAtmosphere(this.worldLook);
       // The HDR atmosphere pass owns distance haze.
       // Stacking material fog on top bleaches the kilometre-scale opposite ring.
       // Keep the fog object/program intact and restore it for non-HDR rendering.
@@ -2333,7 +2384,8 @@ export class SceneRenderer {
         if (fog) fog.density = density;
       }
     } else {
-      this.emissiveBloom ??= new EmissiveBloom(this.renderer);
+      this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
+      this.emissiveBloom.saturation.value = this.worldLook.saturation;
       this.emissiveBloom.render(this.scene, this.camera, this.lightingQuality !== 'low');
     }
   }
@@ -2443,6 +2495,10 @@ export class SceneRenderer {
     this.render(false, true);
   }
 
+  private currentPipelineKey() {
+    return `${this.lightingQuality}:${this.renderer?.shadowMap?.enabled ? 1 : 0}`;
+  }
+
   async prepareInitialTerrainPipelines() {
     if (!this.world) return;
     hookSceneMaterials(this.scene);
@@ -2456,6 +2512,7 @@ export class SceneRenderer {
     const target = this.cinematicEffects?.sceneTarget ?? this.emissiveBloom?.sceneTarget ?? null;
     await warmTerrainPipelines(this.renderer, this.scene, this.camera, roots, target);
     this.warmTransientTerrainPrograms();
+    this.warmedPipelineKey = this.currentPipelineKey();
   }
 
   /** Programs first needed mid-movement: the faded/far variants of near
@@ -2512,11 +2569,21 @@ export class SceneRenderer {
     this.shadowDecisionPending = false;
     const shadow = this.sunLight.shadow;
     if (!this.renderer.shadowMap.enabled || !this.shadowCache.enabled || shadow.autoUpdate) return;
+    const fastFlight = (this.fastShadowMotionFrames ?? 0) >= 3;
+    if (fastFlight && !shadow.needsUpdate && this.shadowCache.stats.rendered > 0 && this.shadowThrottleRemaining > 0) {
+      this.shadowThrottleRemaining--;
+      return;
+    }
     const extras = this.shadowCacheExtras ??= [0, 0, 0];
     extras[0] = getWorldProjectionRevision();
-    extras[1] = getTorusViewCorrectionRevision();
+    extras[1] = fastFlight
+      ? ((Math.floor(this.flatCameraPosition.x / 4) * 513) ^ Math.floor(this.flatCameraPosition.z / 4))
+      : getTorusViewCorrectionRevision();
     extras[2] = this.world?.distantSurface?.handoff?.texture.version ?? -1;
-    if (this.shadowCache.needsRender(this.scene, shadow, this.sunLight, extras)) shadow.needsUpdate = true;
+    if (this.shadowCache.needsRender(this.scene, shadow, this.sunLight, extras)) {
+      shadow.needsUpdate = true;
+      this.shadowThrottleRemaining = fastFlight ? 2 : 0;
+    }
   }
 
   private renderFrame(cleanScreenshot: boolean) {
@@ -2544,14 +2611,42 @@ export class SceneRenderer {
     // three-state terrain/sky flicker and incorrect raycasts.
     this.flatCameraPosition.copy(this.camera.position);
     this.flatCameraQuaternion.copy(this.camera.quaternion);
+    const frameNow = performance.now();
+    if (this.lastShadowCamera && Number.isFinite(this.lastShadowCamera.x)) {
+      const dt = (frameNow - this.lastShadowCameraTime) * 0.001;
+      if (dt >= 0.002 && dt <= 0.25) {
+        let dx = Math.abs(this.flatCameraPosition.x - this.lastShadowCamera.x);
+        if (dx > 8192) dx = 16384 - dx;
+        let dz = Math.abs(this.flatCameraPosition.z - this.lastShadowCamera.z);
+        if (dz > 1024) dz = 2048 - dz;
+        const dy = this.flatCameraPosition.y - this.lastShadowCamera.y;
+        const speed = Math.hypot(dx, dy, dz) / dt;
+        if (speed <= 500) {
+          this.smoothedCameraSpeed = this.smoothedCameraSpeed * 0.8 + speed * 0.2;
+          this.fastShadowMotionFrames = this.smoothedCameraSpeed > 15 ? Math.min(10, this.fastShadowMotionFrames + 1) : 0;
+        } else {
+          this.smoothedCameraSpeed = 0;
+          this.fastShadowMotionFrames = 0;
+        }
+      } else if (dt > 0.25) {
+        this.smoothedCameraSpeed = 0;
+        this.fastShadowMotionFrames = 0;
+      }
+    }
+    if (this.lastShadowCamera) {
+      this.lastShadowCamera.copy(this.flatCameraPosition);
+      this.lastShadowCameraTime = frameNow;
+    }
     try {
       setTorusViewCorrection(this.flatCameraPosition);
       applyCameraBend(this.camera);
       cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false);
       // Auto resolution responds to GPU pressure while turning. It must not
       // lower terrain LOD and then refine it again when the camera stops.
+      // Clamp the LOD reference height to 720 CSS px so taller Retina windows
+      // keep consistent distant-face density instead of inflating detail +35%.
       this.world.distantSurface?.updateView(this.camera,
-        this.renderer.domElement.clientHeight || this.renderer.domElement.height);
+        Math.min(720, this.renderer.domElement.clientHeight || this.renderer.domElement.height));
       this.updateSkyDome(this.camera.position);
       // Overlays use the same bent camera and interpolated component transforms
       // as this world pass, not the flat simulation pose or the editor preview.
@@ -2562,6 +2657,19 @@ export class SceneRenderer {
       this.camera.position.copy(this.flatCameraPosition);
       this.camera.quaternion.copy(this.flatCameraQuaternion);
       this.camera.updateMatrixWorld(true);
+    }
+    if (!cleanScreenshot && this.warmedPipelineKey && this.warmedPipelineKey !== this.currentPipelineKey()
+      && !this.pipelineWarmupInFlight) {
+      // Warm transient handoff variants synchronously after the new HDR target
+      // is active, avoiding concurrent compileAsync mutations during rAF.
+      this.warmedPipelineKey = this.currentPipelineKey();
+      this.pipelineWarmupInFlight = true;
+      try {
+        this.warmTransientTerrainPrograms();
+      } catch { /* ignore warmup failures during teardown */ }
+      finally {
+        this.pipelineWarmupInFlight = false;
+      }
     }
     if (!cleanScreenshot) this.renderEntityPreviewIfDue();
   }

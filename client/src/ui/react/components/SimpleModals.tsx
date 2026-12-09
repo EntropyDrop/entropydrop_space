@@ -709,9 +709,32 @@ export function PauseScreen() {
         ) : null}
         <div className="hero-block-icon">■</div>
         <h1 className="game-logo">EntropyDrop · Space <span className="game-logo-beta">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_LOCAL_SESSION ? 'OFFLINE' : 'BETA'}</span></h1>
+        <ul className="controls-guide" aria-label="Controls">
+          <li><kbd className="key-badge">W</kbd><kbd className="key-badge">A</kbd><kbd className="key-badge">S</kbd><kbd className="key-badge">D</kbd> Move / Drive</li>
+          <li><kbd className="key-badge">Space</kbd> Jump / Ascend</li>
+          <li><kbd className="key-badge">Space ×2</kbd> Toggle flight · Land to stop flying</li>
+          <li><kbd className="key-badge">Shift</kbd> Sneak / Descend · <kbd className="key-badge">Ctrl</kbd> Sprint / Fly faster</li>
+          <li><kbd className="key-badge">{altLabel}+1-9</kbd> Palette color · <kbd className="key-badge">I</kbd> Set color</li>
+          <li><kbd className="key-badge">B</kbd> Backpack / Color sets</li>
+          <li><kbd className="key-badge">1</kbd> Selector: select region · Arrows rotate · Tab standard/micro blocks · R copy · X cut</li>
+          <li><kbd className="key-badge">2</kbd> Hammer: LMB preview · Drag XYZ on the current STD/MICRO grid · Enter build / attach · RMB cancel · Arrows rotate · T text · Tab standard/micro positioning</li>
+          <li><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop · RMB menu</li>
+          <li><kbd className="key-badge">4</kbd> Shovel: remove / place 1m blocks</li>
+          <li><kbd className="key-badge">5</kbd> Spoon: micro-carve 8x8x8</li>
+          <li><kbd className="key-badge">6</kbd> Brush: paint / right-click 2-point dye · Tab micro/standard</li>
+          <li><kbd className="key-badge">7</kbd> Modeling: LMB select / drag · RMB add / draw size · R copy · Del delete · right panel: properties</li>
+          <li><kbd className="key-badge">Shift+Click</kbd> Multi-select component blocks</li>
+          <li><kbd className="key-badge">C</kbd> Entity editor</li>
+          <li><kbd className="key-badge">G</kbd> Assemble contraption / sub-contraption</li>
+          <li><kbd className="key-badge">V</kbd> Mount / leave entity seat</li>
+          <li><kbd className="key-badge">F</kbd> Fill selection</li>
+          <li><kbd className="key-badge">F3</kbd> Cycle 1st / 3rd Back / 3rd Front</li>
+          <li><kbd className="key-badge">ESC</kbd> Settings / release cursor</li>
+        </ul>
         <div className="hero-actions">
           <button
             id="start-btn"
+            type="button"
             className="start-btn"
             onClick={() => {
               if (!hasStarted) {
@@ -748,38 +771,6 @@ export function PauseScreen() {
             </button>
           ) : null}
         </div>
-        {!hasStarted && (
-          <div className="quick-controls" aria-label="Basic controls">
-            <span><kbd className="key-badge">W A S D</kbd> Move</span>
-            <span><kbd className="key-badge">Mouse</kbd> Look</span>
-            <span><kbd className="key-badge">Esc</kbd> Release cursor</span>
-          </div>
-        )}
-        <details className="hero-controls" key={hasStarted ? 'help' : 'welcome'} open={hasStarted || undefined}>
-          <summary>Controls</summary>
-          <div className="controls-guide">
-            <span><kbd className="key-badge">W</kbd><kbd className="key-badge">A</kbd><kbd className="key-badge">S</kbd><kbd className="key-badge">D</kbd> Move / Drive</span>
-            <span><kbd className="key-badge">Space</kbd> Jump / Ascend</span>
-            <span><kbd className="key-badge">Space ×2</kbd> Toggle flight · Land to stop flying</span>
-            <span><kbd className="key-badge">Shift</kbd> Sneak / Descend · <kbd className="key-badge">Ctrl</kbd> Sprint / Fly faster</span>
-            <span><kbd className="key-badge">{altLabel}+1-9</kbd> Palette color · <kbd className="key-badge">I</kbd> Set color</span>
-            <span><kbd className="key-badge">B</kbd> Backpack / Color sets</span>
-            <span><kbd className="key-badge">1</kbd> Selector: select region · Arrows rotate · Tab standard/micro blocks · R copy · X cut</span>
-            <span><kbd className="key-badge">2</kbd> Hammer: LMB preview · Drag XYZ on the current STD/MICRO grid · Enter build / attach · RMB cancel · Arrows rotate · T text · Tab standard/micro positioning</span>
-            <span><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop · RMB menu</span>
-            <span><kbd className="key-badge">4</kbd> Shovel: remove / place 1m blocks</span>
-            <span><kbd className="key-badge">5</kbd> Spoon: micro-carve 8x8x8</span>
-            <span><kbd className="key-badge">6</kbd> Brush: paint / right-click 2-point dye · Tab micro/standard</span>
-            <span><kbd className="key-badge">7</kbd> Modeling: LMB select / drag · RMB add / draw size · R copy · Del delete · right panel: properties</span>
-            <span><kbd className="key-badge">Shift+Click</kbd> Multi-select component blocks</span>
-            <span><kbd className="key-badge">C</kbd> Entity editor</span>
-            <span><kbd className="key-badge">G</kbd> Assemble contraption / sub-contraption</span>
-            <span><kbd className="key-badge">V</kbd> Mount / leave entity seat</span>
-            <span><kbd className="key-badge">F</kbd> Fill selection</span>
-            <span><kbd className="key-badge">F3</kbd> Cycle 1st / 3rd Back / 3rd Front</span>
-            <span><kbd className="key-badge">ESC</kbd> Settings / release cursor</span>
-          </div>
-        </details>
       </div>
     </div>
   );

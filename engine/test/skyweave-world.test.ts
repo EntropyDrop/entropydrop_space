@@ -4,7 +4,7 @@ import { TORUS_CHUNKS_X, TORUS_CHUNKS_Z, TORUS_SPAWN_X, TORUS_SPAWN_Z } from '..
 import { Chunk, CHUNK_SIZE_Y } from '../src/voxel/Chunk.ts';
 import { VoxelMaterialIds } from '../src/voxel/VoxelMaterials.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE, TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
-import { planSkyweaveRoads, rasterizeSkyweave, SPACE_MATERIAL_IDS, WEAVE_DEFAULTS, WEAVE_MODE, type WeaveRoadPoint } from '../src/worldgen/SkyweaveInterchange.ts';
+import { planSkyweaveRoads, planSkyweaveSpans, rasterizeSkyweave, SPACE_MATERIAL_IDS, WEAVE_DEFAULTS, WEAVE_MODE, type WeaveRoadPoint } from '../src/worldgen/SkyweaveInterchange.ts';
 
 function detailsByPosition(details: Uint32Array) {
   const cells = new Map<number, number>();
@@ -212,4 +212,172 @@ test('Skyweave keeps road grades smooth, tunnel bores unobstructed, and tree can
   }
   assert.ok(seenLeaves.size >= 7, `Expected at least 7 distinct foliage palettes, got ${seenLeaves.size}`);
   assert.ok(seenBarks.size >= 4, `Expected at least 4 distinct bark palettes, got ${seenBarks.size}`);
+});
+
+test('Skyweave sky-tubes glow and integrate periodic building- and sidewalk-connected stations seamlessly across chunks', () => {
+  const cfg = { ...WEAVE_DEFAULTS, seed: 42, sizeX: 32, sizeZ: 32, sizeY: CHUNK_SIZE_Y, yCutoff: CHUNK_SIZE_Y };
+
+  // 1. Verify glowing sky-tube lighting outside stations (collars, ribs, keel, and rails).
+  const tubeCrop = rasterizeSkyweave({ ...cfg, offsetX: 32, offsetZ: 96 }, true);
+  let tubeEmissiveMicros = 0;
+  for (const [key, brick] of tubeCrop.mBricks) {
+    const y = Math.floor(key / (tubeCrop.width * tubeCrop.depth));
+    if (y < 55 || y > 82) continue;
+    for (let i = 0; i < brick.length; i++) {
+      const v = brick[i];
+      if (!v) continue;
+      if ((v & 255) - 1 >= SPACE_MATERIAL_IDS.EMISSIVE_MIN) tubeEmissiveMicros++;
+    }
+  }
+  assert.ok(tubeEmissiveMicros >= 500, `Expected luminous sky-tube micro-voxels, got ${tubeEmissiveMicros}`);
+
+  // 2. Verify a building-connected station (-356, -198) and a sidewalk-connected station (138, 164).
+  const bldgCrop = rasterizeSkyweave({ ...cfg, sizeX: 80, sizeZ: 80, offsetX: -356, offsetZ: -198 }, true);
+  const bldgStation = bldgCrop.stations.find(st => st.accesses.some(a => a.kind === 'building' && a.buildingDock === 'mid'));
+  assert.ok(bldgStation, 'Expected a mid-tower building-connected sky-tube station near (-356, -198)');
+  const swCrop = rasterizeSkyweave({ ...cfg, sizeX: 64, sizeZ: 64, offsetX: 138, offsetZ: 164 }, true);
+  const swStation = swCrop.stations.find(st => st.accesses.some(a => a.kind === 'sidewalk'));
+  assert.ok(swStation, 'Expected a sidewalk-connected sky-tube station near (138, 164)');
+
+  // Check walkable platform deck + clear headroom on both stations.
+  for (const [label, crop, st] of [
+    ['building-station', bldgCrop, bldgStation],
+    ['sidewalk-station', swCrop, swStation],
+  ] as const) {
+    const ox = Math.floor(Math.round(label === 'building-station' ? -356 : 138) - crop.width / 2);
+    const oz = Math.floor(Math.round(label === 'building-station' ? -198 : 164) - crop.depth / 2);
+    const layer = crop.width * crop.depth;
+    const platX = Math.floor(st.x + st.bx * st.accesses[0].side * 6.0) - ox;
+    const platZ = Math.floor(st.z + st.bz * st.accesses[0].side * 6.0) - oz;
+    assert.ok(crop.cells[platX + platZ * crop.width + st.floorY * layer] > 0, `${label}: solid boarding platform`);
+    for (let dy = 1; dy <= 3; dy++) {
+      assert.equal(crop.cells[platX + platZ * crop.width + (st.floorY + dy) * layer], 0, `${label}: clear platform headroom dy=${dy}`);
+    }
+  }
+
+  // Check sidewalk vertical transfer tower has flush lobby floor, clear entrance, and stair treads.
+  const swAcc = swStation.accesses.find(a => a.kind === 'sidewalk')!;
+  const swOx = Math.floor(138 - swCrop.width / 2);
+  const swOz = Math.floor(164 - swCrop.depth / 2);
+  const swLayer = swCrop.width * swCrop.depth;
+  const entX = Math.floor(swAcc.towerX! + swAcc.towerDirX! * 3.8) - swOx;
+  const entZ = Math.floor(swAcc.towerZ! + swAcc.towerDirZ! * 3.8) - swOz;
+  assert.ok(swCrop.cells[entX + entZ * swCrop.width + swAcc.sidewalkY! * swLayer] > 0, 'Sidewalk apron floor is solid');
+  for (let dy = 1; dy <= 3; dy++) {
+    assert.equal(swCrop.cells[entX + entZ * swCrop.width + (swAcc.sidewalkY! + dy) * swLayer], 0, `Sidewalk entrance clear at dy=${dy}`);
+  }
+  let stairMicros = 0;
+  for (const [key, brick] of swCrop.mBricks) {
+    const y = Math.floor(key / swLayer);
+    if (y <= swAcc.sidewalkY! || y >= swStation.floorY) continue;
+    const wx = (key % swCrop.width) + swOx + 0.5;
+    const wz = Math.floor((key % swLayer) / swCrop.width) + swOz + 0.5;
+    if (Math.hypot(wx - swAcc.towerX!, wz - swAcc.towerZ!) > 3.2) continue;
+    for (let i = 0; i < brick.length; i++) if (brick[i]) stairMicros++;
+  }
+  assert.ok(stairMicros >= 500, `Expected walkable spiral stair micro-voxels in transfer tower, got ${stairMicros}`);
+
+  // 3. Verify chunk-by-chunk TerrainGenerator across a 2x2 generator tile seam matches monolithic crop byte-for-byte.
+  const generator = new TerrainGenerator(42, TERRAIN_GENERATOR_SKYWEAVE);
+  const baseCX = Math.floor((swStation.x + TORUS_SPAWN_X) / 16) | 1;
+  const baseCZ = Math.floor((swStation.z + TORUS_SPAWN_Z) / 16) | 1;
+  const monoOffX = baseCX * 16 + 16 - TORUS_SPAWN_X;
+  const monoOffZ = baseCZ * 16 + 16 - TORUS_SPAWN_Z;
+  const mono = rasterizeSkyweave({ ...cfg, sizeX: 32, sizeZ: 32, offsetX: monoOffX, offsetZ: monoOffZ }, true);
+  const mLayer = mono.width * mono.depth;
+  for (let dz = 0; dz < 2; dz++) for (let dx = 0; dx < 2; dx++) {
+    const chunk = new Chunk(baseCX + dx, baseCZ + dz, null);
+    generator.generateChunk(chunk);
+    const actualDetails = detailsByPosition(chunk.terrainDetails);
+    const x0 = mono.halo + dx * 16, z0 = mono.halo + dz * 16;
+    let micros = 0;
+    for (let y = 0; y < mono.ceiling; y++) for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+      const key = x0 + x + (z0 + z) * mono.width + y * mLayer;
+      const id = mono.cells[key], index = Chunk.getIndex(x, y, z);
+      assert.equal(Boolean(chunk.blocks[index]), Boolean(id), `Block mismatch at chunk (${dx},${dz}) local (${x},${y},${z})`);
+      if (id) {
+        assert.equal(chunk.colors[index], mono.palette[id].color);
+        continue;
+      }
+      const brick = mono.mBricks.get(key);
+      if (!brick) continue;
+      for (let slot = 0; slot < brick.length; slot++) {
+        const value: number = brick[slot];
+        if (!value) continue;
+        const microIndex = x * 8 + (slot & 7) + (z * 8 + ((slot >> 3) & 7)) * 128 + (y * 8 + (slot >> 6)) * 128 ** 2;
+        const materialId = (value & 255) - 1;
+        const normalized = materialId >= SPACE_MATERIAL_IDS.EMISSIVE_MIN ? VoxelMaterialIds.EMISSIVE : materialId;
+        assert.equal(actualDetails.get(microIndex), ((value >>> 8) | (normalized << 24)) >>> 0);
+        micros++;
+      }
+    }
+    assert.equal(actualDetails.size, micros);
+  }
+});
+
+test('Skyweave sky-tube pylons and station towers never pierce lower maglev guideways', () => {
+  const cfg = { ...WEAVE_DEFAULTS, seed: 42, sizeX: 64, sizeZ: 64, sizeY: CHUNK_SIZE_Y, yCutoff: CHUNK_SIZE_Y };
+  const tracks = planSkyweaveSpans({ ...cfg, offsetX: 0, offsetZ: 0 }, -1400, 1000, -800, 600).filter(s => s.kind === 'track');
+
+  // Verify tube pylons, station support piers, and station towers stay clear of every lower track crossing.
+  for (const [ox, oz] of [[20, 97], [-462, -218], [-1128, -517], [736, 325]] as const) {
+    const crop = rasterizeSkyweave({ ...cfg, offsetX: ox, offsetZ: oz }, ox === 20);
+    for (const py of crop.pylons) {
+      if (py.kind !== 'tube') continue;
+      for (const tr of tracks) {
+        for (const tp of tr.pts) {
+          if (tp.h >= py.y) continue;
+          const dist = Math.hypot(tp.x - py.x, tp.z - py.z);
+          assert.ok(dist >= 11.5, `Tube pylon ${py.id} pierces track ${tr.id} at dist=${dist.toFixed(2)}`);
+        }
+      }
+    }
+    for (const st of crop.stations) {
+      for (const sup of st.support) {
+        for (const tr of tracks) {
+          for (const tp of tr.pts) {
+            if (tp.h >= st.floorY) continue;
+            const dist = Math.hypot(tp.x - sup.x, tp.z - sup.z);
+            assert.ok(dist >= 9.0, `Station support ${st.id} pierces track ${tr.id} at dist=${dist.toFixed(2)}`);
+          }
+        }
+      }
+      for (const acc of st.accesses) {
+        if (acc.towerX === undefined || acc.towerZ === undefined) continue;
+        for (const tr of tracks) {
+          for (const tp of tr.pts) {
+            if (tp.h >= st.floorY + 8) continue;
+            const dist = Math.hypot(tp.x - acc.towerX, tp.z - acc.towerZ);
+            assert.ok(dist >= 9.0, `Station tower ${st.id} pierces track ${tr.id} at dist=${dist.toFixed(2)}`);
+          }
+        }
+      }
+    }
+
+    // Verify unobstructed headroom above the track:0:0 guideway directly under tube:0:0 near (20, 97).
+    if (ox === 20) {
+      const tr00 = tracks.find(t => t.id === 'track:0:0');
+      assert.ok(tr00, 'Expected track:0:0 near spawn');
+      const gx0 = Math.floor(ox - crop.width / 2);
+      const gz0 = Math.floor(oz - crop.depth / 2);
+      const layer = crop.width * crop.depth;
+      let checked = 0;
+      for (const tp of tr00.pts) {
+        if (Math.hypot(tp.x - 20.5, tp.z - 97.3) > 22) continue;
+        const rx = -tp.tz, rz = tp.tx;
+        const yTrack = Math.floor(Math.round(tp.h * 8) / 8);
+        for (let w = -3.5; w <= 3.5; w += 1) {
+          const lx = Math.floor(tp.x + rx * w) - gx0;
+          const lz = Math.floor(tp.z + rz * w) - gz0;
+          if (lx < 0 || lx >= crop.width || lz < 0 || lz >= crop.depth) continue;
+          checked++;
+          for (let dy = 1; dy <= 6; dy++) {
+            assert.equal(crop.cells[lx + lz * crop.width + (yTrack + dy) * layer], 0,
+              `Track track:0:0 obstructed above rail at (${Math.round(tp.x)}, ${yTrack + dy}, ${Math.round(tp.z)})`);
+          }
+        }
+      }
+      assert.ok(checked > 80, 'Checked headroom samples across track:0:0 under tube:0:0');
+    }
+  }
 });

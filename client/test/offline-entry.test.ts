@@ -41,4 +41,12 @@ test('nature and default offline fixtures select green terrain instead of silent
   assert.equal(skyweave.world.terrain_generator_version, 14);
   assert.equal(skyweave.world.seed, 42);
   assert.equal(skyweave.token, '');
+  const atoms = offlineSession('atoms');
+  assert.equal(atoms.world.terrain_generator_version, 15);
+  assert.equal(atoms.world.seed, 42);
+  assert.equal(atoms.token, '');
+  const atomic = offlineSession('atomic');
+  assert.equal(atomic.world.terrain_generator_version, 16);
+  assert.equal(atomic.world.seed, 42);
+  assert.equal(atomic.token, '');
 });

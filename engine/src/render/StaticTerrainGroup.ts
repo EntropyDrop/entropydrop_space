@@ -44,7 +44,7 @@ export class StaticTerrainGroup extends THREE.BundleGroup {
         continue;
       }
       if (this.ownedLeaves.has(child)) {
-        child.updateMatrixWorld(parentChanged);
+        if (parentChanged || child.matrixWorldNeedsUpdate) child.updateMatrixWorld(parentChanged);
         continue;
       }
       const previous = this.leaves.get(child);

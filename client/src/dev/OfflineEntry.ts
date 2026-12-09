@@ -5,6 +5,8 @@ import { readResponseBytes } from '../bootstrap/NetworkSafety.ts';
 import { networkTraffic } from '../bootstrap/NetworkTraffic.ts';
 import { installFrameDiagnostics } from './FrameDiagnostics.ts';
 import { MATCHED_SEED, TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/MatchedTerrainSpec.ts';
+import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/AtomsGenerator.ts';
+import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/AtomicGenerator.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/SkyweaveGenerator.ts';
 import type { PhysicsTrialGame } from './PhysicsVehicleTrial.ts';
 
@@ -47,12 +49,14 @@ export function offlineSession(world = 'copper-metropolis'): ReadySpaceSession {
     'brutalist-dusk': { name: 'Brutalist Dusk', version: 7 },
     'mixed': { name: 'Mixed', version: 8 },
     'skyweave': { name: 'Skyweave', version: TERRAIN_GENERATOR_SKYWEAVE },
+    'atoms': { name: 'Atoms', version: TERRAIN_GENERATOR_ATOMS },
+    'atomic': { name: 'Atomic', version: TERRAIN_GENERATOR_ATOMIC },
   };
   const lab = labWorlds[world];
   if (lab) {
     session.world = { ...session.world, id: `dev-offline-${world}`, slug: world, name: `Offline ${lab.name} (development only)`,
       seed: 42, terrain_generator_version: lab.version };
-    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: world === 'skyweave' ? 4800 : 22000, start_z_cm: 102450 });
+    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: world === 'atomic' ? 4200 : world === 'atoms' ? 3000 : world === 'skyweave' ? 4800 : 22000, start_z_cm: 102450 });
   }
   if (world === 'matched-blocks') {
     session.world = { ...session.world, id: 'dev-matched-blocks', slug: world, name: 'Matched unit blocks (development only)',
@@ -133,6 +137,7 @@ export async function startOfflineSpace(create: (session: ReadySpaceSession, sto
     });
     if (status) status.textContent = 'Offline development: Preparing character animations…';
     await game.sceneRenderer.preparePlayerPipelines();
+    await game.sceneRenderer.prepareInitialTerrainPipelines?.();
     if (physicsTrial && (physicsMode === 'space' || physicsMode === 'rapier')) {
       const requested = parameters.get('dev_physics_course');
       const course = requested === 'ramp' || requested === 'flat' ? requested : 'vertical';
@@ -153,9 +158,12 @@ export async function startOfflineSpace(create: (session: ReadySpaceSession, sto
     }
     game.start();
     const lod = parameters.get('dev_lod');
+    // Optional bounded district list for captures, e.g. dev_lod_zones=14:1,14:2,15:1.
+    const zones = parameters.get('dev_lod_zones')?.split(',').map(zone => zone.split(':').map(Number) as [number, number])
+      .filter(([x, z]) => Number.isInteger(x) && Number.isInteger(z) && x >= 0 && x < 32 && z >= 0 && z < 4);
     const surface = ['1', 'world', 'full'].includes(lod ?? '')
       ? (await import('./OfflineSurface.ts')).startOfflineSurface(game.world,
-        lod === 'full' ? 'full' : lod === 'world' ? 'repeat' : 'bounded') : null;
+        lod === 'full' ? 'full' : lod === 'world' ? 'repeat' : 'bounded', zones) : null;
     (window as any).offlineSurfaceStatus = surface;
     installDiagnostics(game, baseline, surface, busyStreaming);
     if (parameters.get('dev_perf') === '1') installFrameDiagnostics(game);

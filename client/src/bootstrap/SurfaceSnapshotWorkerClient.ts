@@ -1,0 +1,143 @@
+import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
+import { sha256Hex } from './NetworkSafety.ts';
+import {
+  decodeSurfaceCacheRecord,
+  encodeSurfaceCacheRecord,
+  parseSurfaceZoneSnapshot,
+  type SurfaceCacheRecord,
+} from './SurfaceSnapshotCodec.ts';
+
+interface PendingRequest {
+  resolve: (value: any) => void;
+  reject: (error: Error) => void;
+}
+
+// Blink's CompressionStream / DecompressionStream executes zlib synchronously
+// in microtasks on the calling thread. Running snapshot codec work in a module
+// worker keeps 12+ MiB fine zones off the 120 Hz render thread.
+let surfaceWorker: Worker | null = null;
+let surfaceWorkerDisabled = false;
+let nextRequestId = 0;
+const pending = new Map<number, PendingRequest>();
+
+function rejectPending(error: Error) {
+  for (const request of pending.values()) request.reject(error);
+  pending.clear();
+}
+
+function getSurfaceWorker(): Worker | null {
+  if (surfaceWorkerDisabled) return null;
+  if (surfaceWorker) return surfaceWorker;
+  if (typeof document === 'undefined' || typeof Worker !== 'function') return null;
+  try {
+    surfaceWorker = new Worker(new URL('./SurfaceSnapshotWorker.ts', import.meta.url), {
+      type: 'module',
+      name: 'space-surface-snapshot',
+    });
+    surfaceWorker.onmessage = event => {
+      const id = Number(event.data?.id);
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (event.data?.ok) entry.resolve(event.data);
+      else entry.reject(new Error(event.data?.error || 'Surface snapshot worker failed.'));
+    };
+    surfaceWorker.onerror = event => {
+      const error = new Error(event.message || 'Surface snapshot worker stopped unexpectedly.');
+      rejectPending(error);
+      surfaceWorker?.terminate();
+      surfaceWorker = null;
+      surfaceWorkerDisabled = true;
+    };
+    return surfaceWorker;
+  } catch {
+    surfaceWorker = null;
+    surfaceWorkerDisabled = true;
+    return null;
+  }
+}
+
+function callWorker<T>(message: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> | null {
+  const worker = getSurfaceWorker();
+  if (!worker) return null;
+  const id = ++nextRequestId;
+  return new Promise<T>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    try {
+      worker.postMessage({ ...message, id }, transfer);
+    } catch (error) {
+      pending.delete(id);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
+function transferableBuffer(bytes: Uint8Array): Transferable[] {
+  return bytes.byteOffset === 0
+    && bytes.buffer instanceof ArrayBuffer
+    && bytes.byteLength === bytes.buffer.byteLength
+    ? [bytes.buffer]
+    : [];
+}
+
+/** Encode a cache row in the worker when available (no caller buffer detachment). */
+export async function encodeSurfaceCacheRecordOffThread(
+  digest: string,
+  bytes: Uint8Array,
+): Promise<SurfaceCacheRecord> {
+  if (bytes.byteLength < 1024 || typeof CompressionStream !== 'function'
+    || typeof DecompressionStream !== 'function') {
+    return { digest, bytes, encodingVersion: 1 };
+  }
+  const request = callWorker<{ row: SurfaceCacheRecord }>({ op: 'encodeCache', digest, bytes });
+  if (!request) return encodeSurfaceCacheRecord(digest, bytes);
+  try {
+    return (await request).row;
+  } catch {
+    return encodeSurfaceCacheRecord(digest, bytes);
+  }
+}
+
+/** Decode a gzip-compressed cache row in the worker when available. */
+export async function decodeSurfaceCacheRecordOffThread(
+  row: SurfaceCacheRecord,
+): Promise<Uint8Array | undefined> {
+  if (row?.codec !== 'gzip') return decodeSurfaceCacheRecord(row);
+  const transfer = row.bytes instanceof Uint8Array ? transferableBuffer(row.bytes) : [];
+  const request = callWorker<{ bytes?: Uint8Array }>({ op: 'decodeCache', row }, transfer);
+  if (!request) return decodeSurfaceCacheRecord(row);
+  try {
+    return (await request).bytes;
+  } catch {
+    return decodeSurfaceCacheRecord(row);
+  }
+}
+
+export interface VerifiedSurfaceZoneResult {
+  checksumMismatch: boolean;
+  zone?: SurfaceZoneSnapshot;
+  rawBytes?: Uint8Array;
+}
+
+/** Verify SHA-256 digest and parse EDSZ binary snapshot off the main thread. */
+export async function verifyAndParseSurfaceZoneOffThread(
+  bytes: Uint8Array,
+  expectedDigest: string,
+  expectedLength: number,
+  keepRawBytes: boolean,
+): Promise<VerifiedSurfaceZoneResult> {
+  const transfer = transferableBuffer(bytes);
+  const request = callWorker<VerifiedSurfaceZoneResult>({
+    op: 'verifyAndParse',
+    bytes,
+    expectedDigest,
+    expectedLength,
+    keepRawBytes,
+  }, transfer);
+  if (request) return request;
+  if (bytes.byteLength !== expectedLength || await sha256Hex(bytes) !== expectedDigest) {
+    return { checksumMismatch: true };
+  }
+  const zone = parseSurfaceZoneSnapshot(bytes);
+  return { checksumMismatch: false, zone, rawBytes: keepRawBytes ? bytes : undefined };
+}

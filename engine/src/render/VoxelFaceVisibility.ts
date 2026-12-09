@@ -13,9 +13,11 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
   const result = new Float32Array(Math.ceil(faces.count / VOXEL_FACE_BLOCK) * VOXEL_VISIBILITY_STRIDE);
   const corners = Array.from({ length: 4 }, () => new THREE.Vector3());
   const edge = new THREE.Vector3(), normal = new THREE.Vector3(), reference = new THREE.Vector3();
+  const blockNormals = new Float32Array(VOXEL_FACE_BLOCK * 2 * 3);
   for (let first = 0; first < faces.count; first += VOXEL_FACE_BLOCK) {
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     let flatMinX = Infinity, flatMaxX = -Infinity, flatMinZ = Infinity, flatMaxZ = -Infinity, deviation = 0;
+    let normalCount = 0, sumX = 0, sumY = 0, sumZ = 0, degenerate = false;
     reference.set(0, 0, 0);
     for (let i = first; i < Math.min(faces.count, first + VOXEL_FACE_BLOCK); i++) {
       const dir = faces.direction[i] & 7, axis = dir >> 1;
@@ -37,10 +39,33 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
       for (let b = 1; b <= 2; b++) {
         const c = b + 1;
         normal.subVectors(corners[b], corners[0]).cross(edge.subVectors(corners[c], corners[0]));
-        if (normal.lengthSq() < 1e-12) { deviation = 2; continue; }
+        if (normal.lengthSq() < 1e-12) { degenerate = true; continue; }
         normal.normalize();
-        if (reference.lengthSq() === 0) reference.copy(normal);
-        deviation = Math.max(deviation, normal.distanceTo(reference));
+        const atNormal = normalCount++ * 3;
+        blockNormals[atNormal] = normal.x;
+        blockNormals[atNormal + 1] = normal.y;
+        blockNormals[atNormal + 2] = normal.z;
+        sumX += normal.x; sumY += normal.y; sumZ += normal.z;
+      }
+    }
+    if (degenerate || normalCount === 0) {
+      deviation = 2;
+      if (normalCount > 0) reference.set(blockNormals[0], blockNormals[1], blockNormals[2]);
+    } else {
+      const meanLen = Math.hypot(sumX, sumY, sumZ);
+      if (meanLen < 1e-6) {
+        reference.set(blockNormals[0], blockNormals[1], blockNormals[2]);
+        deviation = 2;
+      } else {
+        // Centering the cone on the mean normal minimizes angular spread on curved torus patches.
+        reference.set(sumX / meanLen, sumY / meanLen, sumZ / meanLen);
+        for (let k = 0; k < normalCount; k++) {
+          const dx = blockNormals[k * 3] - reference.x;
+          const dy = blockNormals[k * 3 + 1] - reference.y;
+          const dz = blockNormals[k * 3 + 2] - reference.z;
+          const d = Math.hypot(dx, dy, dz);
+          if (d > deviation) deviation = d;
+        }
       }
     }
     const at = first / VOXEL_FACE_BLOCK * VOXEL_VISIBILITY_STRIDE;

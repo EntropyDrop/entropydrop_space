@@ -1,6 +1,6 @@
 import { BackSide, MeshBasicNodeMaterial } from 'three/webgpu';
-import { Fn, If, vec2, vec3, vec4, float, uniform, reference, positionGeometry, varying,
-  dot, fract, floor, sin, mix, max, pow, smoothstep, clamp } from 'three/tsl';
+import { Fn, If, vec2, vec3, float, uniform, reference, positionGeometry, varying,
+  dot, fract, floor, sin, mix, min, max, pow, sqrt, smoothstep, clamp } from 'three/tsl';
 
 const cloudHash = (p: any) => fract(sin(dot(p, vec2(127.1, 311.7))).mul(43758.5453));
 const cloudNoise = (point: any) => {
@@ -9,15 +9,27 @@ const cloudNoise = (point: any) => {
   return mix(mix(cloudHash(cell), cloudHash(cell.add(vec2(1,0))), f.x),
     mix(cloudHash(cell.add(vec2(0,1))), cloudHash(cell.add(1)), f.x), f.y);
 };
-const cloudFbm = (point: any) => Fn(() => {
+const cloudFbm = (point: any, octaves = 5) => Fn(() => {
   const p = point.toVar(), value = float(0).toVar();
   let weight = .5;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < octaves; i++) {
     value.addAssign(cloudNoise(p).mul(weight));
     p.assign(vec2(p.x.mul(1.6).add(p.y.mul(1.2)), p.x.mul(-1.2).add(p.y.mul(1.6))).add(vec2(11.3,7.1)));
     weight *= .5;
   }
   return value;
+})();
+
+/** Rounded billows: one minus the distance to the nearest jittered feature point. */
+const cloudBillow = (point: any) => Fn(() => {
+  const p = vec2(point), cell = floor(p), f = fract(p);
+  const best = float(4).toVar();
+  for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) {
+    const c = cell.add(vec2(x, y));
+    const d = vec2(x, y).add(vec2(cloudHash(c), cloudHash(c.add(vec2(37.1, 17.3)))).mul(.8).add(.1)).sub(f);
+    best.assign(min(best, dot(d, d)));
+  }
+  return clamp(float(1).sub(sqrt(best).mul(1.25)), 0, 1);
 })();
 
 /** Procedural clouds and both sky quality modes share the scene HDR pipeline. */
@@ -31,7 +43,41 @@ export function createSkyMaterial(values: Record<string, { value: any }>) {
     const color = mix(v('uSkyColor'), v('uHoleColor'), smoothstep(.15,.95,dot(dir,v('uHoleDir'))).mul(f('uGradientStrength'))).toVar();
     color.assign(mix(color, v('uLimbColor'), smoothstep(.25,.9,dot(dir,sun)).mul(f('uGradientStrength')).mul(.5)));
     color.addAssign(vec3(1,.78,.48).mul(pow(sunDot,32).add(pow(sunDot,256))).mul(f('uSunGlow')));
-    If(f('uCinematic').greaterThan(.5), () => {
+    If(f('uStyled').greaterThan(.5), () => {
+      // World-styled daylight: deep zenith, luminous horizon and towering fair-weather cumulus.
+      color.assign(mix(v('uHorizon'), v('uZenith'), pow(clamp(height, 0, 1), .55)));
+      color.assign(mix(color, mix(v('uHorizon'), v('uZenith'), .35), smoothstep(0, -.5, height)));
+      color.addAssign(vec3(1,.72,.42).mul(pow(sunDot,6)).mul(.16));
+      color.addAssign(vec3(1,.8,.56).mul(pow(sunDot,80)).mul(.9));
+      color.addAssign(vec3(1,.9,.7).mul(smoothstep(.9994,.9998,sunDot)).mul(10));
+      If(height.greaterThan(.012), () => {
+        const time = f('uTime'), east = v('uEast'), north = v('uNorth');
+        const wind = vec2(time.mul(.004), time.mul(.0015));
+        const plane = vec2(dot(dir,east),dot(dir,north)).div(max(height,.012));
+        const uv = plane.mul(f('uCloudScale')).add(wind).toVar();
+        // Projected outward = lower on the cloud (its flat base); inward = towards its sunlit crown.
+        const radial = plane.div(max(plane.length(), .001)).mul(.06);
+        const cover = f('uCloudCover');
+        // Clustered fair-weather cumulus: a broad coverage field gates two octaves of round
+        // billows, so clouds read as separate cauliflower heaps with crisp, bumpy rims.
+        const shape = (p: any) => cloudNoise(p.mul(.55).add(vec2(3.7,8.1))).mul(.9)
+          .add(cloudBillow(p.mul(1.7)).mul(.55)).add(cloudBillow(p.mul(4.3).add(vec2(9.2,1.7))).mul(.22))
+          .sub(cover.mul(.5).add(.72));
+        const density = shape(uv).toVar();
+        const crown = shape(uv.sub(radial)), base = shape(uv.add(radial));
+        const cloud = smoothstep(0, .06, density).mul(smoothstep(.012,.1,height)).toVar();
+        // Crowns glow white, the flat bases seen from below fall into blue-grey shade.
+        const lit = clamp(density.sub(crown).mul(9).add(.6), 0, 1);
+        const under = clamp(density.sub(base).mul(9).add(.15), 0, 1).mul(lit.oneMinus().mul(.5).add(.5));
+        const core = smoothstep(.04, .32, density).mul(height.mul(.6).add(.25));
+        const bright = mix(vec3(1.02,1.04,1.06), vec3(1.42,1.39,1.32), lit);
+        const cloudColor = mix(bright, vec3(.5,.58,.72), clamp(under.mul(.75).add(core.mul(.45)), 0, .85)).toVar();
+        cloudColor.addAssign(vec3(1,.78,.5).mul(pow(sunDot,10)).mul(.3));
+        // Distant clouds melt into the horizon haze.
+        const fade = smoothstep(.012,.22,height);
+        color.assign(mix(color, mix(v('uHorizon').mul(1.1), cloudColor, fade), cloud.mul(.96)));
+      });
+    }).ElseIf(f('uCinematic').greaterThan(.5), () => {
       color.assign(mix(vec3(.35,.58,.94), vec3(.018,.09,.34), pow(max(height,0),.45)));
       color.addAssign(vec3(1,.56,.22).mul(pow(sunDot,8)).mul(.26));
       color.addAssign(vec3(1,.69,.35).mul(pow(sunDot,96)).mul(1.35));

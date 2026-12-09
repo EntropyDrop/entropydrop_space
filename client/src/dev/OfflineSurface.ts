@@ -4,10 +4,10 @@ import { TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/Ma
 import { offlineSurfacePlan, type OfflineSurfaceMode } from './OfflineSurfacePlan.ts';
 
 /** Real volumetric snapshots, real streaming/LOD/disk-cache path, no server calls. */
-export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bounded') {
+export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bounded', boundedZones?: [number, number][]) {
   const matched = world.terrainGen.version === TERRAIN_GENERATOR_MATCHED;
   if (mode === 'repeat' && world.terrainGen.version >= 11 && world.terrainGen.version <= 13) mode = 'bounded';
-  const plan = offlineSurfacePlan(mode, matched);
+  const plan = offlineSurfacePlan(mode, matched, boundedZones);
   const status = { generated: 0, total: plan.total, installed: 0, complete: false,
     mode, downloads: 0, passes: 0, fineZones: 0, error: '', progress: '' };
   const installed = new Set<string>();

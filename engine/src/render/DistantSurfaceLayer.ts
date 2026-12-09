@@ -545,7 +545,10 @@ export class DistantSurfaceLayer {
     this.lodViewKey = 'active';
     this.lodPosition.copy(camera.position);
     this.pixelScale = scale;
-    if (this.zones.size > 0) this.requestRebuild();
+    // Skip legacy heightfield rebuilds when every installed zone is volumetric.
+    for (const zone of this.zones.values()) {
+      if (!zone.volumetric) { this.requestRebuild(); break; }
+    }
   }
 
   getZoneDemand(zoneX: number, zoneZ: number): { sampleSize: number; priority: number } {

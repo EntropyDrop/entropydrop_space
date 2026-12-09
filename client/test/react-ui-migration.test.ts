@@ -154,6 +154,13 @@ test('help button in HUD toggles controls help popup', () => {
   assert.match(hudSource, /id="help-btn"[\s\S]{0,200}toggleHelpModal\(true\)/);
   assert.match(pauseSource, /activeModal === 'help'/);
   assert.match(pauseSource, /id="close-help-btn"/);
+  const pauseScreenSource = pauseSource.slice(pauseSource.indexOf('export function PauseScreen()'));
+  assert.match(pauseScreenSource, /<ul className="controls-guide" aria-label="Controls">/);
+  assert.doesNotMatch(pauseScreenSource, /<details|hero-controls|quick-controls/);
+  assert.ok(
+    pauseScreenSource.indexOf('className="controls-guide"') < pauseScreenSource.indexOf('className="hero-actions"'),
+    'controls guide should appear above the Play/Tutorial action buttons',
+  );
 });
 
 test('React mounts synchronously before Game construction', () => {

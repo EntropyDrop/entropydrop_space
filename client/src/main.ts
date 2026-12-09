@@ -41,7 +41,7 @@ import { onlinePanelSettingsTab } from './bootstrap/SpaceSiteLinks.ts';
 import { captureTutorialLevel, tutorialDestination, type TutorialLevel } from './bootstrap/TutorialLevel.ts';
 import { rememberSpacePlayerName } from './bootstrap/SpacePlayerName.ts';
 import { configureTutorialTerrain } from './bootstrap/TutorialTerrain.ts';
-import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
+import { TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import { preloadRapierPhysics } from '@entropydrop/space-engine/rapier/loadRapierPhysics.ts';
 
 logConsoleSecurityWarning();
@@ -449,8 +449,8 @@ class Game {
     const { seed, version } = this.world.terrainGen;
     await preloadInitialDistantTerrain({
       framesAfter,
-      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE
-        ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone))
+      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE || version === TERRAIN_GENERATOR_ATOMS || version === TERRAIN_GENERATOR_ATOMIC
+        ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone), version)
         : undefined,
       remote: this.surfaceSnapshotRemote,
       world: this.world,

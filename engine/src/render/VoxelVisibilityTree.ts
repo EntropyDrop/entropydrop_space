@@ -2,6 +2,7 @@ import type * as THREE from 'three';
 import { VOXEL_VISIBILITY_STRIDE as STRIDE } from './VoxelFaceVisibility.ts';
 
 const up = (length: number) => length * (1 + 1e-12) + 1e-12;
+const planeLengths = new Float64Array(6);
 
 type Node = { x: number; y: number; z: number; radius: number; ax: number; ay: number; az: number;
   axisDeviation: number; coneDeviation: number; normalLength: number; deviation: number;
@@ -69,7 +70,8 @@ export class VoxelVisibilityTree {
     this.positionTests = this.count = this.back = this.outside = 0;
     if (!this.nodes.length) return this.result;
     // Support unnormalised and zero planes used by custom cameras and tests.
-    const lengths = frustum.planes.map(p => Math.max(1, p.normal.length()));
+    const lengths = planeLengths;
+    for (let i = 0; i < 6; i++) lengths[i] = Math.max(1, frustum.planes[i].normal.length());
     const accept = (start: number, end: number) => {
       this.result.fill(0, start, end);
       for (let block = start; block < end; block++) if (!covered || covered[block + 1] === covered[block]) {

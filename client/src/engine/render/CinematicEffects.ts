@@ -5,6 +5,7 @@ import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
 import { applyVoxelMetalSSR } from './VoxelMetalSSR.ts';
+import type { WorldLook } from './WorldLook.ts';
 
 const ATMOSPHERE_BLOOM_STRENGTH = .06;
 const fullscreen = (node: any, name: string) => {
@@ -31,6 +32,10 @@ export class CinematicEffects {
   readonly sunDirection = uniform(new THREE.Vector3(0,1,0));
   readonly sunUv = uniform(new THREE.Vector2());
   readonly sunVisibility = uniform(0);
+  readonly hazeColor = uniform(new THREE.Vector3(.24,.40,.62));
+  readonly hazeDensity = uniform(.00012);
+  readonly hazeStrength = uniform(.32);
+  readonly saturation = uniform(1.12);
   readonly atmosphere: THREE.NodeMaterial;
   readonly secondary: THREE.NodeMaterial;
   readonly output: THREE.NodeMaterial;
@@ -80,8 +85,10 @@ export class CinematicEffects {
         const normal = cross(dx,dy).add(vec3(0,0,.0000001)).normalize();
         const pixels = clamp(float(1.3).mul(this.resolution.y).div(center.z.negate().mul(vec4(this.inverseProjection.element(int(1))).y).mul(2)),2,72);
         const occlusion = float(0).toVar();
-        Loop(16, ({i}) => {
-          const angle = float(i).mul(2.399963), ring = sqrt(float(i).add(.5).div(16));
+        const jitter = fract(fract(dot(floor(uv().mul(this.secondaryResolution)), vec2(.06711056, .00583715))).mul(52.9829189));
+        const angleOffset = jitter.mul(6.2831853);
+        Loop(12, ({i}) => {
+          const angle = float(i).mul(2.399963).add(angleOffset), ring = sqrt(float(i).add(.5).div(12));
           const sampleUv = uv().add(vec2(cos(angle),sin(angle)).mul(ring).mul(pixels).mul(texel));
           If(inBounds(sampleUv).and(depthAt(sampleUv).lessThan(.999999)), () => {
             const p = positionAt(sampleUv), delta = p.sub(center), distance = delta.length();
@@ -91,15 +98,16 @@ export class CinematicEffects {
             });
           });
         });
-        result.assign(clamp(occlusion.mul(2/16).oneMinus(),.6,1));
+        result.assign(clamp(occlusion.mul(2/12).oneMinus(),.6,1));
       });
       return result;
     })();
     const shafts = Fn(() => {
       const illumination = float(0).toVar();
       If(this.sunVisibility.greaterThan(0), () => {
-        const step = this.sunUv.sub(uv()).mul(.94/24), p = uv().toVar(), decay = float(1).toVar();
-        Loop(24, () => {
+        const jitter = fract(fract(dot(floor(uv().mul(this.secondaryResolution)), vec2(.06711056, .00583715))).mul(52.9829189));
+        const step = this.sunUv.sub(uv()).mul(.94/12), p = uv().add(step.mul(jitter)).toVar(), decay = float(1).toVar();
+        Loop(12, () => {
           p.addAssign(step);
           If(inBounds(p), () => {
             const sky = depthAt(p).greaterThanEqual(.999999).select(1,0);
@@ -107,10 +115,10 @@ export class CinematicEffects {
             const transmission = smoothstep(.3,1.4,dot(colorAt(p).rgb,vec3(.2126,.7152,.0722)));
             illumination.addAssign(sky.mul(proximity).mul(proximity).mul(decay).mul(transmission));
           });
-          decay.mulAssign(.965);
+          decay.mulAssign(.931225);
         });
       });
-      return illumination.mul(.014).mul(this.sunVisibility);
+      return illumination.mul(.028).mul(this.sunVisibility);
     })();
     this.secondary = fullscreen(Fn(() => {
       const p = positionAt(uv());
@@ -144,12 +152,12 @@ export class CinematicEffects {
         color.mulAssign(mix(effects.x,1,coverage));
         const distance = p.length(), elevation = dot(ray,this.surfaceUp);
         const mist = exp(max(elevation.mul(distance).add(12),0).mul(-.012));
-        const haze = exp(distance.mul(mist.mul(.0005).add(.00012)).negate()).oneMinus().mul(.32);
-        const hazeColor = mix(vec3(.24,.40,.62),vec3(.78,.58,.38),pow(max(dot(ray,this.sunDirection),0),8));
+        const haze = exp(distance.mul(mist.mul(.0005).add(this.hazeDensity)).negate()).oneMinus().mul(this.hazeStrength);
+        const hazeColor = mix(this.hazeColor,vec3(.78,.58,.38),pow(max(dot(ray,this.sunDirection),0),8));
         color.assign(mix(color,hazeColor,haze.mul(coverage.oneMinus())));
       });
       const luminance = dot(color,vec3(.2126,.7152,.0722)).toVar();
-      color.assign(mix(vec3(luminance),color,1.12));
+      color.assign(mix(vec3(luminance),color,this.saturation));
       color.mulAssign(mix(vec3(.91,.97,1.06),vec3(1.035,1.015,.96),smoothstep(.05,.9,luminance)));
       If(p.z.negate().greaterThan(.8), () => { color.addAssign(vec3(1,.72,.38).mul(effects.y).mul(coverage.oneMinus())); });
       return vec4(max(color,vec3(0)),1);
@@ -158,7 +166,7 @@ export class CinematicEffects {
     const highlights = atmosphere.rgb.mul(smoothstep(1.5,1.51,dot(atmosphere.rgb,vec3(.2126,.7152,.0722))));
     const bloomSource = highlights.mul(emissiveCoverage(scene).oneMinus())
       .add(emissiveBloomColor(scene).mul(EMISSIVE_BLOOM_STRENGTH / ATMOSPHERE_BLOOM_STRENGTH));
-    this.bloom = new BoundedBloom(vec4(bloomSource,1),ATMOSPHERE_BLOOM_STRENGTH);
+    this.bloom = new BoundedBloom(vec4(bloomSource,1),ATMOSPHERE_BLOOM_STRENGTH,1280);
     this.output = fullscreen(Fn(() => {
       const color = renderOutput(vec4(atmosphere.rgb.add(this.bloom.rgb),1),THREE.AgXToneMapping,THREE.SRGBColorSpace).rgb.toVar();
       color.assign(clamp(color.sub(.5).mul(1.08).add(.5),0,1));
@@ -168,6 +176,13 @@ export class CinematicEffects {
       return vec4(clamp(color,0,1),1);
     })(), 'Space.Ultra.Output');
     this.antialias = fxaa(texture(this.displayTarget.texture));
+  }
+
+  setAtmosphere(look: Readonly<WorldLook>) {
+    this.hazeColor.value.set(...look.hazeColor);
+    this.hazeDensity.value = look.hazeDensity;
+    this.hazeStrength.value = look.hazeStrength;
+    this.saturation.value = 1.12 * look.saturation;
   }
 
   setSize(width: number, height: number) {

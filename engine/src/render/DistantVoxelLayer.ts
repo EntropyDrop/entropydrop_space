@@ -138,7 +138,7 @@ const SOURCE_PART_BYTES = 256 * 1024;
 type RenderZone = { snapshot: SurfaceZoneSnapshot; token: number; readyMask: number; batches: Map<number, SurfaceBatch> };
 type SourceUpload = { zone: RenderZone; level: number; offset: number; started: boolean };
 type DrawState = { tight: THREE.Sphere; flatBounds: readonly number[]; looseFlatBounds: readonly number[];
-  maskVersion: number; transitioning: boolean; inView: boolean; handoffMode: { value: number }; projection: WorldProjection };
+  tileIndex: number; maskVersion: number; transitioning: boolean; inView: boolean; handoffMode: { value: number }; projection: WorldProjection };
 export type VoxelLodOptions = { synchronous?: boolean; workerFactory?: () => VoxelLodPort };
 
 /** Resident geometry is independent of camera rotation. Browser selection,
@@ -164,6 +164,10 @@ export class DistantVoxelLayer {
   private nextBatchUpdate = 0;
   private allBatchesUseArena = false;
   private cullDirty = true;
+  private readonly lastSpeedCamera = new THREE.Vector3(NaN, NaN, NaN);
+  private lastSpeedTime = 0;
+  private smoothedSpeed = 0;
+  private fastMotionFrames = 0;
   private readonly view: VoxelLodView = { camera: [0, 0, 0], focal: 720, area: 16,
     distance: 32768, faceBudget: MAX_VOXEL_LOD_FACES, hasView: false, projection: getWorldProjection() };
   private readonly uploads = new Map<string, SourceUpload>();
@@ -289,6 +293,10 @@ export class DistantVoxelLayer {
       }, this.arenaPageFaces, this.unifiedBakedArena);
       this.arena.setTorusBackfaceCullingEnabled(this.torusBackfaceCulling);
       this.arena.setFlatBlockCullingEnabled(this.flatBlockCulling);
+      // Balanced motion guard + idle tightening: smooth progressive slicing on
+      // fast turns/flight without inflating visible faces on stationary views.
+      this.arena.setViewReuse(40, 0.18, 0.50);
+      this.arena.setTightIdleCullingEnabled(true);
       this.group.userData.voxelArenaStats = this.arena.stats; this.arena.sync();
     }
     this.group.needsUpdate = true;
@@ -540,17 +548,18 @@ export class DistantVoxelLayer {
       if (!batch) {
         const origin = new THREE.Vector3(zone.snapshot.zoneX * 512, 0, zone.snapshot.zoneZ * 512), mode = { value: 1 };
         const x = origin.x + (tile.tile >> 2) * 128, z = origin.z + (tile.tile & 3) * 128;
+        const tileIndex = (((zone.snapshot.zoneX * 4 + (tile.tile >> 2)) % 128 + 128) % 128) * 16
+          + ((zone.snapshot.zoneZ * 4 + (tile.tile & 3)) % 16 + 16) % 16;
         // The full tile covers BOTH generations during a geometry transition.
         const loose = computeBentBoundsSphere({ minX: x, maxX: x + 128, minY: 0, maxY: 256, minZ: z, maxZ: z + 128 });
         batch = new SurfaceBatch(this.group, `voxel:${tile.key}:${tile.tile}`, loose,
           (_side, coverage) => {
             const mesh = this.make(coverage, origin, mode);
-            mesh.userData.voxelTile = (((zone.snapshot.zoneX * 4 + (tile.tile >> 2)) % 128 + 128) % 128) * 16
-              + ((zone.snapshot.zoneZ * 4 + (tile.tile & 3)) % 16 + 16) % 16;
+            mesh.userData.voxelTile = tileIndex;
             return mesh;
           }, 200);
         this.drawStates.set(batch, { tight: bounds, flatBounds: tile.flatBounds,
-          looseFlatBounds: [x, x + 128, z, z + 128], maskVersion: -1,
+          looseFlatBounds: [x, x + 128, z, z + 128], tileIndex, maskVersion: -1,
           transitioning: false, inView: true, handoffMode: mode, projection: tile.projection ?? 'torus' });
         zone.batches.set(tile.tile, batch);
       }
@@ -569,7 +578,7 @@ export class DistantVoxelLayer {
         source.geometry.userData = metadata;
         batch.submit(source, 0, tile.count, source, 0, 0, this.view.hasView);
         source.geometry.dispose(); source.material.dispose();
-      } else if (!batch.submitPrepared(attributes, tile.count, this.view.hasView, performance.now(),
+      } else if (!batch.submitPrepared(attributes, tile.count, this.view.hasView && this.fastMotionFrames < 3, performance.now(),
         metadata)) { lease?.release(); return false; }
       const state = this.drawStates.get(batch)!;
       state.tight.copy(bounds); state.flatBounds = tile.flatBounds; state.maskVersion = -1;
@@ -600,7 +609,11 @@ export class DistantVoxelLayer {
     // Ownership is resident state, independent of camera direction. Classify
     // hidden tiles too so the entry gate can finish their arena migration;
     // turning must not retire attributes or create new storage pages/shaders.
-    const maskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
+    const globalMaskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
+    const tileVersions = this.mask.userData.voxelTileVersionEpoch === globalMaskVersion
+      ? this.mask.userData.voxelTileVersions as Uint32Array | undefined
+      : undefined;
+    const maskVersion = tileVersions ? tileVersions[state.tileIndex] : globalMaskVersion;
     if (state.maskVersion !== maskVersion || transitionChanged) {
       // The owned DataTexture always retains the CPU mask allocated at construction.
       state.handoffMode.value = voxelHandoffMode(this.mask.image.data!,
@@ -702,15 +715,35 @@ export class DistantVoxelLayer {
     const cullChanged = this.cullDirty || !this.cullCamera.equals(camera) || distance !== this.view.distance
       || frustum.planes.some((plane, i) => !plane.equals(this.cullFrustum.planes[i]));
     if (cullChanged) { this.cullCamera.copy(camera); this.cullFrustum.copy(frustum); this.cullDirty = false; }
+    const now = performance.now();
+    if (Number.isFinite(this.lastSpeedCamera.x)) {
+      const dt = (now - this.lastSpeedTime) * 0.001;
+      if (dt >= 0.002 && dt <= 0.25) {
+        const speed = this.lastSpeedCamera.distanceTo(camera) / dt;
+        // Ignore single-frame teleports so instant relocations still refine immediately.
+        if (speed <= 500) {
+          this.smoothedSpeed = this.smoothedSpeed * 0.8 + speed * 0.2;
+          this.fastMotionFrames = this.smoothedSpeed > 18 ? Math.min(10, this.fastMotionFrames + 1) : 0;
+        } else {
+          this.smoothedSpeed = 0;
+          this.fastMotionFrames = 0;
+        }
+      } else if (dt > 0.25) {
+        this.smoothedSpeed = 0;
+        this.fastMotionFrames = 0;
+      }
+    }
+    this.lastSpeedCamera.copy(camera);
+    this.lastSpeedTime = now;
+    const lodStep = this.fastMotionFrames >= 3 ? Math.min(64, Math.max(16, this.smoothedSpeed * 0.85)) : 8;
     const changed = !this.view.hasView || Math.hypot(camera.x - this.view.camera[0], camera.y - this.view.camera[1],
-      camera.z - this.view.camera[2]) >= 8 || Math.abs(focal / this.view.focal - 1) > .05
+      camera.z - this.view.camera[2]) >= lodStep || Math.abs(focal / this.view.focal - 1) > .05
       || area !== this.view.area || distance !== this.view.distance || faceBudget !== this.view.faceBudget;
     if (changed) {
       Object.assign(this.view, { camera: camera.toArray(), focal, area, distance, faceBudget, hasView: true });
       this.dirty = true;
     }
     if (this.planner && this.dirty) this.buildSynchronously();
-    const now = performance.now();
     const visibilityChanged = this.arena?.setView(camera, frustum, this.mask, this.drawCullingEnabled);
     const maskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
     const maskChanged = this.maskVersion !== maskVersion;
@@ -723,15 +756,26 @@ export class DistantVoxelLayer {
     const arenaWork = visibilityChanged || maintenanceWork || (cullChanged && (!this.idleMaintenanceEnabled || !this.allBatchesUseArena));
     if (arenaWork) this.arena?.restoreSources();
     if (visitBatches) {
-      this.nextBatchUpdate = Infinity; this.allBatchesUseArena = true;
+      const tileVersions = this.mask.userData.voxelTileVersionEpoch === maskVersion
+        ? this.mask.userData.voxelTileVersions as Uint32Array | undefined
+        : undefined;
+      const maskOnly = Boolean(tileVersions) && maskChanged && this.allBatchesUseArena
+        && !maintenanceDue && !this.arenaDirty && !this.membershipDirty && !this.packet;
+      if (!maskOnly) { this.nextBatchUpdate = Infinity; this.allBatchesUseArena = true; }
       for (const zone of this.zones.values()) for (const batch of zone.batches.values()) {
+        const state = this.drawStates.get(batch)!;
+        if (maskOnly) {
+          if (state.maskVersion !== tileVersions![state.tileIndex]) this.cullBatch(batch, false, frustum);
+          continue;
+        }
         const transitioning = batch.transitioning;
         batch.advance(now);
         this.nextBatchUpdate = Math.min(this.nextBatchUpdate, batch.nextUpdateTime);
-        const blockVisibility = this.drawStates.get(batch)!.projection === projection
+        const blockVisibility = state.projection === projection
           && !!this.arena && !batch.transitioning && !!batch.top.geometry.userData.voxelVisibility;
         this.allBatchesUseArena &&= blockVisibility || (!batch.top.geometry.instanceCount && !batch.transitioning);
-        if ((!blockVisibility && cullChanged) || maskChanged || transitioning || this.arenaDirty) this.cullBatch(batch, cullChanged, frustum);
+        const batchMaskChanged = maskChanged && (!tileVersions || state.maskVersion !== tileVersions[state.tileIndex]);
+        if ((!blockVisibility && cullChanged) || batchMaskChanged || transitioning || this.arenaDirty) this.cullBatch(batch, cullChanged, frustum);
       }
     }
     try { this.processPending(); }

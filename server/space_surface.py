@@ -19,6 +19,7 @@ from space import models
 from space.voxel_grid import MICRO_DIVISIONS
 from space.database import SessionLocal
 from space.terrain_wasm import get_terrain_kernels
+from space.worlds import ATOMIC_TERRAIN_GENERATOR_VERSION, ATOMS_TERRAIN_GENERATOR_VERSION, SKYWEAVE_TERRAIN_GENERATOR_VERSION
 from space.surface_jobs import SurfaceWorld, claim_zone, release_zone, now as lease_now
 
 
@@ -37,7 +38,8 @@ SURFACE_COLOR = 0x718F61
 MIDDLE_COLOR = 0x806B5C
 DEEP_COLOR = 0x66707D
 SURFACE_JOB_IDLE_SECONDS = 30
-RUNTIME_TERRAIN_GENERATORS = {2, 3, 4, 5, 6, 7, 8}
+RUNTIME_TERRAIN_GENERATORS = {2, 3, 4, 5, 6, 7, 8, SKYWEAVE_TERRAIN_GENERATOR_VERSION, ATOMS_TERRAIN_GENERATOR_VERSION,
+                              ATOMIC_TERRAIN_GENERATOR_VERSION}
 
 logger = logging.getLogger(__name__)
 _generation_thread_lock = threading.Lock()

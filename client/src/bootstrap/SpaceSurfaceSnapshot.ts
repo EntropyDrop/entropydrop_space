@@ -1,28 +1,38 @@
-import type { SurfaceZoneSnapshot, DistantChunkSnapshot, VoxelSurfaceMip } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
-import { isEmissiveVoxelMaterial, isMetalVoxelMaterial } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
+import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
+import {
+  SURFACE_ZONE_SCHEMA_VERSION,
+  SURFACE_ZONE_SAMPLES_PER_CHUNK_AXIS,
+  SURFACE_ZONE_SIZE_CHUNKS,
+  SURFACE_ZONE_HEADER_BYTES,
+  SURFACE_ZONE_RECORD_BYTES,
+  LEGACY_SURFACE_ZONE_RECORD_BYTES,
+  MAX_SURFACE_ZONE_BYTES,
+  SURFACE_LOD_SIZES,
+  parseSurfaceZoneSnapshot,
+} from './SurfaceSnapshotCodec.ts';
+import { verifyAndParseSurfaceZoneOffThread } from './SurfaceSnapshotWorkerClient.ts';
 export type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
+export {
+  SURFACE_ZONE_SCHEMA_VERSION,
+  SURFACE_ZONE_SAMPLES_PER_CHUNK_AXIS,
+  SURFACE_ZONE_SIZE_CHUNKS,
+  SURFACE_ZONE_HEADER_BYTES,
+  SURFACE_ZONE_RECORD_BYTES,
+  LEGACY_SURFACE_ZONE_RECORD_BYTES,
+  MAX_SURFACE_ZONE_BYTES,
+  parseSurfaceZoneSnapshot,
+};
 
 import {
   readJsonResponse,
   readResponseBytes,
   resolveSafeHttpUrl,
-  sha256Hex,
 } from './NetworkSafety.ts';
 
-export const SURFACE_ZONE_SCHEMA_VERSION = 7;
-export const SURFACE_ZONE_SAMPLES_PER_CHUNK_AXIS = 16;
-export const SURFACE_ZONE_SIZE_CHUNKS = 32;
-export const SURFACE_ZONE_HEADER_BYTES = 32;
-export const SURFACE_ZONE_RECORD_BYTES = 8;
-export const LEGACY_SURFACE_ZONE_RECORD_BYTES = 5;
-// Seven volumetric mips in dense terrain-lab districts exceed 32 MiB. This
-// matches the server's per-zone bound; residency/download budgets still apply.
-export const MAX_SURFACE_ZONE_BYTES = 64 * 1024 * 1024;
 const MAX_SURFACE_ZONES = 128;
 const SURFACE_DOWNLOAD_CONCURRENCY = 6;
-const SURFACE_LOD_SIZES = [2, 4, 8, 16, 32, 64];
 const SURFACE_REFINEMENT_BUDGET_BYTES = 4 * 1024 * 1024;
 const SURFACE_MANIFEST_TIMEOUT_MS = 8_000;
 const SURFACE_ZONE_TIMEOUT_MS = 30_000;
@@ -122,7 +132,7 @@ function parseManifest(value: unknown): SurfaceZoneManifest {
       }
       const levels = new Set<number>();
       for (const level of zone.lods) {
-        if (!SURFACE_LOD_SIZES.includes(level?.sample_size)
+        if (!(SURFACE_LOD_SIZES as readonly number[]).includes(level?.sample_size)
           || levels.has(level.sample_size)
           || typeof level.digest !== 'string' || !/^[0-9a-f]{64}$/.test(level.digest)
           || !boundedInteger(level.byte_length, SURFACE_ZONE_HEADER_BYTES + (512 / level.sample_size) ** 2 * LEGACY_SURFACE_ZONE_RECORD_BYTES, MAX_SURFACE_ZONE_BYTES)
@@ -134,140 +144,6 @@ function parseManifest(value: unknown): SurfaceZoneManifest {
     }
   }
   return manifest;
-}
-
-export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot {
-  if (bytes.byteLength < SURFACE_ZONE_HEADER_BYTES) {
-    throw new Error('Space surface-zone snapshot is truncated.');
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-  const schemaVersion = view.getUint8(4);
-  const sampleSize = schemaVersion >= 4 ? view.getUint8(5) : undefined;
-  const samplesPerChunkAxis = sampleSize ? 16 / sampleSize : view.getUint8(5);
-  const zoneSizeChunks = view.getUint8(6);
-  const recordBytes = view.getUint8(7);
-  const zoneX = view.getUint16(8, true);
-  const zoneZ = view.getUint16(10, true);
-  const seed = view.getInt32(12, true);
-  const terrainGeneratorVersion = view.getUint32(16, true);
-  const sourceTerrainRevision = Number(view.getBigUint64(20, true));
-  const recordCount = view.getUint32(28, true);
-  const expectedRecords = zoneSizeChunks * zoneSizeChunks * samplesPerChunkAxis ** 2;
-  const expectedBytes = SURFACE_ZONE_HEADER_BYTES + recordCount * recordBytes;
-  if (
-    magic !== 'EDSZ'
-    || ![3, 4, 5, 6, 7].includes(schemaVersion)
-    || (schemaVersion >= 4 ? ![...(schemaVersion >= 6 ? [1] : []), ...SURFACE_LOD_SIZES].includes(sampleSize!)
-      : samplesPerChunkAxis !== 8)
-    || zoneSizeChunks !== SURFACE_ZONE_SIZE_CHUNKS
-    || recordBytes !== (schemaVersion >= 5 ? SURFACE_ZONE_RECORD_BYTES : LEGACY_SURFACE_ZONE_RECORD_BYTES)
-    || !Number.isSafeInteger(sourceTerrainRevision)
-    || recordCount !== expectedRecords
-    || (schemaVersion >= 5 ? bytes.byteLength < expectedBytes + 4 : bytes.byteLength !== expectedBytes)
-    || bytes.byteLength > MAX_SURFACE_ZONE_BYTES
-  ) {
-    throw new Error('Invalid Space surface-zone snapshot.');
-  }
-
-  const heightsMicro = new Uint16Array(recordCount);
-  const colors = new Uint8Array(recordCount * 3);
-  const minHeightsMicro = schemaVersion >= 5 ? new Uint16Array(recordCount) : undefined;
-  const colorErrors = schemaVersion >= 5 ? new Uint8Array(recordCount) : undefined;
-  let offset = SURFACE_ZONE_HEADER_BYTES;
-  for (let index = 0; index < recordCount; index++) {
-    heightsMicro[index] = view.getUint16(offset, true);
-    if (heightsMicro[index] > 2048) throw new Error('Invalid surface height.');
-    const colorOffset = offset + (schemaVersion >= 5 ? 4 : 2);
-    colors.set(bytes.subarray(colorOffset, colorOffset + 3), index * 3);
-    if (minHeightsMicro && colorErrors) {
-      minHeightsMicro[index] = view.getUint16(offset + 2, true);
-      colorErrors[index] = bytes[offset + 7];
-      if (minHeightsMicro[index] > heightsMicro[index]) throw new Error('Invalid surface error bound.');
-    }
-    offset += recordBytes;
-  }
-  let detailChunks: DistantChunkSnapshot[] | undefined;
-  let voxelMips: VoxelSurfaceMip[] | undefined;
-  if (schemaVersion >= 5) {
-    detailChunks = [];
-    const count = view.getUint32(offset, true);
-    offset += 4;
-    if (count > 1024) throw new Error('Invalid surface chunk count.');
-    const seen = new Set<number>();
-    for (let i = 0; i < count; i++) {
-      if (offset + 14 > bytes.length) throw new Error('Truncated surface chunk.');
-      const cx = bytes[offset], cz = bytes[offset + 1];
-      const revision = Number(view.getBigUint64(offset + 2, true));
-      const boxesCount = view.getUint32(offset + 10, true);
-      offset += 14;
-      if (cx >= 32 || cz >= 32 || seen.has(cx * 32 + cz)
-        || !Number.isSafeInteger(revision) || offset + boxesCount * 15 > bytes.length) {
-        throw new Error('Invalid surface chunk.');
-      }
-      seen.add(cx * 32 + cz);
-      const boxes = new Uint16Array(boxesCount * 6), boxColors = new Uint8Array(boxesCount * 3);
-      for (let b = 0; b < boxesCount; b++) {
-        for (let c = 0; c < 6; c++) boxes[b * 6 + c] = view.getUint16(offset + c * 2, true);
-        const [x, y, z, w, h, d] = boxes.subarray(b * 6, b * 6 + 6);
-        if (!w || !h || !d || x + w > 128 || z + d > 128 || y + h > 2048) {
-          throw new Error('Invalid surface solid bounds.');
-        }
-        boxColors.set(bytes.subarray(offset + 12, offset + 15), b * 3);
-        offset += 15;
-      }
-      detailChunks.push({ chunkX: zoneX * 32 + cx, chunkZ: zoneZ * 32 + cz,
-        revision, boxes, colors: boxColors });
-    }
-    if (schemaVersion === 7) {
-      if (offset + 8 > bytes.length || String.fromCharCode(...bytes.subarray(offset, offset + 4)) !== 'VXL7') {
-        throw new Error('Missing volumetric surface data.');
-      }
-      const sizes = [1, ...SURFACE_LOD_SIZES].filter(size => size >= sampleSize!);
-      if (bytes[offset + 4] !== sizes.length) throw new Error('Invalid voxel mip count.');
-      offset += 8;
-      voxelMips = [];
-      for (const cellSize of sizes) {
-        if (offset + 8 > bytes.length || bytes[offset] !== cellSize) throw new Error('Invalid voxel mip level.');
-        const count = view.getUint32(offset + 4, true);
-        offset += 8;
-        const end = offset + count * 16;
-        if (end > bytes.length) throw new Error('Truncated voxel faces.');
-        for (let at = offset; at < end; at += 16) {
-          const coords = [0, 2, 4].map(delta => view.getUint16(at + delta, true));
-          const w = view.getUint16(at + 6, true), h = view.getUint16(at + 8, true);
-          const dir = bytes[at + 10], dim = dir >> 1, u = (dim + 1) % 3, v = (dim + 2) % 3;
-          const bounds = [4096, 2048, 4096], unit = cellSize * 8;
-          const faceMaterial = bytes[at + 11];
-          if (faceMaterial !== 0 && !isEmissiveVoxelMaterial(faceMaterial) && !isMetalVoxelMaterial(faceMaterial)) {
-            throw new Error('Invalid voxel face emission.');
-          }
-          if (dir > 5 || !w || !h || w % unit || h % unit
-            || coords.some((n, axis) => n > bounds[axis] || n % unit)
-            || coords[u] + w > bounds[u] || coords[v] + h > bounds[v]
-            || ((dir & 1) ? coords[dim] < unit : coords[dim] + unit > bounds[dim])) {
-            throw new Error('Invalid voxel face bounds.');
-          }
-        }
-        voxelMips.push({ cellSize, faces: bytes.slice(offset, end) });
-        offset = end;
-      }
-    }
-    if (offset !== bytes.length) throw new Error('Unexpected surface snapshot trailer.');
-  }
-  return {
-    ...(sampleSize === undefined ? {} : { sampleSize }),
-    zoneX,
-    zoneZ,
-    seed,
-    terrainGeneratorVersion,
-    sourceTerrainRevision,
-    zoneSizeChunks,
-    samplesPerChunkAxis,
-    heightsMicro,
-    colors,
-    minHeightsMicro, colorErrors, detailChunks, voxelMips,
-  };
 }
 
 export interface SpaceSurfaceSnapshotRemote {
@@ -446,25 +322,52 @@ export function createSpaceSurfaceSnapshotRemote(
         reportProgress();
         return cached.zone;
       }
-      let bytes = refreshFromNetwork ? undefined
+      const assertZoneIdentity = (candidate: SurfaceZoneSnapshot) => {
+        if (
+          candidate.zoneX !== entry.zone_x
+          || candidate.zoneZ !== entry.zone_z
+          || candidate.seed !== expectedSeed
+          || candidate.terrainGeneratorVersion !== expectedGeneratorVersion
+          || candidate.sourceTerrainRevision !== entry.source_terrain_revision
+          || (candidate.sampleSize ?? 2) !== level.sample_size
+        ) {
+          throw new Error('Space surface-zone snapshot identity mismatch.');
+        }
+      };
+      let zone: SurfaceZoneSnapshot | undefined;
+      let rawForCache: Uint8Array | undefined;
+      let downloaded = false;
+      const cachedBytes = refreshFromNetwork ? undefined
         : await trackWork('reading', () => waitForSurfaceWork(byteCache.get(level.digest).catch(() => undefined), signal));
-      if (bytes && !await trackWork('verifying', async () =>
-        bytes!.byteLength === level.byte_length && await sha256Hex(bytes!) === level.digest)) {
-        await waitForSurfaceWork(byteCache.remove(level.digest).catch(() => {}), signal);
-        bytes = undefined;
+      if (cachedBytes) {
+        const cachedByteLength = cachedBytes.byteLength;
+        try {
+          const parsed = await trackWork('verifying', () => waitForSurfaceWork(
+            verifyAndParseSurfaceZoneOffThread(cachedBytes, level.digest, level.byte_length, false),
+            signal,
+          ));
+          if (parsed.checksumMismatch || !parsed.zone) {
+            await waitForSurfaceWork(byteCache.remove(level.digest).catch(() => {}), signal);
+          } else {
+            details.cacheHits++;
+            details.cacheBytes += cachedByteLength;
+            details.processedBytes += cachedByteLength;
+            reportProgress();
+            assertZoneIdentity(parsed.zone);
+            zone = parsed.zone;
+          }
+        } catch (error) {
+          if (!cacheOnly) throw error;
+          await waitForSurfaceWork(byteCache.remove(level.digest).catch(() => {}), signal);
+          return undefined;
+        }
       }
       // A stale manifest may only identify local data. Never download its
       // old URLs while the authoritative version check is still pending.
-      if (!bytes && cacheOnly) return undefined;
-      const downloaded = !bytes;
-      if (bytes) {
-        details.cacheHits++;
-        details.cacheBytes += bytes.byteLength;
-        details.processedBytes += bytes.byteLength;
-        reportProgress();
-      }
-      if (!bytes) {
-        bytes = await trackWork('downloading', async () => {
+      if (!zone && cacheOnly) return undefined;
+      if (!zone) {
+        downloaded = true;
+        const downloadedBytes = await trackWork('downloading', async () => {
           const deadline = AbortSignal.timeout(SURFACE_ZONE_TIMEOUT_MS);
           const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
           let zoneResponse: Response | undefined;
@@ -500,37 +403,25 @@ export function createSpaceSurfaceSnapshotRemote(
             reportProgress();
           });
         }).catch(error => { throw new SurfaceSnapshotUnavailableError(error); });
-        if (!await trackWork('verifying', async () =>
-          bytes!.byteLength === level.byte_length && await sha256Hex(bytes!) === level.digest)) {
+        const parsed = await trackWork('verifying', () => waitForSurfaceWork(
+          verifyAndParseSurfaceZoneOffThread(downloadedBytes, level.digest, level.byte_length, true),
+          signal,
+        ));
+        if (parsed.checksumMismatch || !parsed.zone) {
           throw new Error('Space surface-zone snapshot checksum mismatch.');
         }
         details.downloadedFiles++;
         reportProgress();
-      }
-      let zone: SurfaceZoneSnapshot;
-      try {
-        zone = parseSurfaceZoneSnapshot(bytes);
-        if (
-          zone.zoneX !== entry.zone_x
-          || zone.zoneZ !== entry.zone_z
-          || zone.seed !== expectedSeed
-          || zone.terrainGeneratorVersion !== expectedGeneratorVersion
-          || zone.sourceTerrainRevision !== entry.source_terrain_revision
-          || (zone.sampleSize ?? 2) !== level.sample_size
-        ) {
-          throw new Error('Space surface-zone snapshot identity mismatch.');
-        }
-      } catch (error) {
-        if (!cacheOnly) throw error;
-        await waitForSurfaceWork(byteCache.remove(level.digest).catch(() => {}), signal);
-        return undefined;
+        assertZoneIdentity(parsed.zone);
+        zone = parsed.zone;
+        rawForCache = parsed.rawBytes;
       }
       // Do not keep a duplicate decoded fine lattice in JS memory. The GPU
       // working set can shrink independently without losing downloaded data.
       // Publish authenticated terrain immediately. Cache compression and disk
       // latency consume a separate, bounded budget and never gate entry.
       signal?.throwIfAborted();
-      if (downloaded) void cacheWrites.enqueue(level.digest, bytes);
+      if (downloaded && rawForCache) void cacheWrites.enqueue(level.digest, rawForCache);
       if (level.sample_size === 64) overviews.set(key, { digest: level.digest, zone });
       return zone;
     };

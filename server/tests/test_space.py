@@ -1398,6 +1398,9 @@ LAB_WORLDS = [
     ('astral-foundry', 'ASTRAL_FOUNDRY', 'Astral Foundry', 6),
     ('brutalist-dusk', 'BRUTALIST_DUSK', 'Brutalist Dusk', 7),
     ('mixed', 'MIXED', 'Mixed', 8),
+    ('skyweave', 'SKYWEAVE', 'Skyweave', 14),
+    ('atoms', 'ATOMS', 'Atoms', 15),
+    ('atomic', 'ATOMIC', 'Atomic', 16),
 ]
 
 

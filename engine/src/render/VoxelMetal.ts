@@ -273,10 +273,16 @@ export function applyVoxelMetalNodes(
     0,
     1,
   );
-  const metalRoughness = float(0.03).add(pow(max(polish.oneMinus(), 0.0001), 1.45).mul(0.69));
+  const metalRoughness = Fn(() => {
+    const r = float(defaultRoughness).toVar();
+    If(isMetal, () => {
+      r.assign(float(0.03).add(pow(max(polish.oneMinus(), 0.0001), 1.45).mul(0.69)));
+    });
+    return r;
+  })();
   const metalMetalness = float(0.82).add(polish.mul(0.16));
 
-  material.roughnessNode = isMetal.select(metalRoughness, float(defaultRoughness));
+  material.roughnessNode = metalRoughness;
   material.metalnessNode = isMetal.select(metalMetalness, float(defaultMetalness));
   material.emissiveNode = voxelMetalIblRadiance(
     baseColorNode,

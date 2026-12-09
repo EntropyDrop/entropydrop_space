@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { clamp, dot, max, texture, uniform, vec3, vec4 } from 'three/tsl';
+import { clamp, dot, max, mix, texture, uniform, vec3, vec4 } from 'three/tsl';
 import BloomNode from 'three/addons/tsl/display/BloomNode.js';
 import { VOXEL_EMISSIVE_INTENSITY } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
@@ -44,16 +44,20 @@ export class EmissiveBloom {
   readonly projection = uniform(new THREE.Matrix4());
   readonly inverseProjection = uniform(new THREE.Matrix4());
   readonly ssrEnabled = uniform(1);
+  /** Per-world grade before tone mapping; 1 leaves colours unchanged. */
+  readonly saturation = uniform(1);
   private readonly bloom: BoundedBloom;
   private readonly pipeline: THREE.RenderPipeline;
   private readonly size = new THREE.Vector2();
   private readonly renderer: SpaceRenderer;
+  private readonly maxDimension: number;
 
-  constructor(renderer: SpaceRenderer) {
+  constructor(renderer: SpaceRenderer, samples = renderer.samples ?? 0, maxDimension = 2560) {
     this.renderer = renderer;
+    this.maxDimension = maxDimension;
     this.sceneTarget = new THREE.RenderTarget(1, 1, {
       type: THREE.HalfFloatType,
-      samples: renderer.samples,
+      samples,
       depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
     });
     this.sceneTarget.texture.name = 'Space.EmissiveBloom.SceneHDR';
@@ -70,14 +74,19 @@ export class EmissiveBloom {
       enabled: this.ssrEnabled,
     });
     this.bloom = new BoundedBloom(vec4(emissiveBloomColor(sceneColor), 1), EMISSIVE_BLOOM_STRENGTH, 1280);
-    this.pipeline = new THREE.RenderPipeline(renderer, vec4(reflected.add(this.bloom.rgb), 1));
+    const graded = reflected.add(this.bloom.rgb);
+    const luminance = dot(graded, vec3(.2126, .7152, .0722));
+    this.pipeline = new THREE.RenderPipeline(renderer, vec4(max(mix(vec3(luminance), graded, this.saturation), vec3(0)), 1));
   }
 
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, ssrEnabled = true) {
     const renderer = this.renderer;
     renderer.getDrawingBufferSize(this.size);
-    const width = Math.max(1, Math.round(this.size.x));
-    const height = Math.max(1, Math.round(this.size.y));
+    const rawWidth = Math.max(1, Math.round(this.size.x));
+    const rawHeight = Math.max(1, Math.round(this.size.y));
+    const scale = Math.min(1, this.maxDimension / Math.max(rawWidth, rawHeight));
+    const width = Math.max(1, Math.round(rawWidth * scale));
+    const height = Math.max(1, Math.round(rawHeight * scale));
     this.sceneTarget.setSize(width, height);
     this.resolution.value.set(width, height);
     this.projection.value.copy(camera.projectionMatrix);

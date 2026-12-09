@@ -1,4 +1,15 @@
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
+import {
+  encodeSurfaceCacheRecord,
+  decodeSurfaceCacheRecord,
+  MAX_SURFACE_ZONE_BYTES,
+  type SurfaceCacheRecord,
+} from './SurfaceSnapshotCodec.ts';
+import {
+  encodeSurfaceCacheRecordOffThread,
+  decodeSurfaceCacheRecordOffThread,
+} from './SurfaceSnapshotWorkerClient.ts';
+export { encodeSurfaceCacheRecord, decodeSurfaceCacheRecord, type SurfaceCacheRecord };
 
 /** Optional, content-addressed cache. Previously authenticated manifests can
  * restore terrain while revalidating; bytes are always checked by digest. */
@@ -20,60 +31,7 @@ const MAX_CACHED_MANIFESTS = 16;
 const TOTAL = 'bytes';
 const MiB = 1024 * 1024;
 // Match the snapshot decoder's per-zone limit, including after decompression.
-const MAX_ENTRY_BYTES = 64 * MiB;
-
-export interface SurfaceCacheRecord {
-  digest: string;
-  bytes: Uint8Array;
-  codec?: 'gzip';
-  encodingVersion?: 1;
-  rawSize?: number;
-}
-
-/** Native streams compress asynchronously without running a JS deflater in a frame. */
-export async function encodeSurfaceCacheRecord(digest: string, bytes: Uint8Array): Promise<SurfaceCacheRecord> {
-  const raw: SurfaceCacheRecord = { digest, bytes, encodingVersion: 1 };
-  if (bytes.byteLength < 1024 || typeof CompressionStream !== 'function'
-    || typeof DecompressionStream !== 'function') return raw;
-  try {
-    const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream('gzip'));
-    const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
-    if (compressed.byteLength < bytes.byteLength) {
-      return { digest, bytes: compressed, codec: 'gzip', rawSize: bytes.byteLength, encodingVersion: 1 };
-    }
-  } catch { /* Compression is optional, just like the disk cache. */ }
-  return raw;
-}
-
-export async function decodeSurfaceCacheRecord(row: SurfaceCacheRecord): Promise<Uint8Array | undefined> {
-  if (!(row?.bytes instanceof Uint8Array) || row.bytes.byteLength > MAX_ENTRY_BYTES) return undefined;
-  // Existing v1 rows remain usable; the authenticated manifest still checks their hash.
-  if (row.codec === undefined) return row.bytes;
-  if (row.codec !== 'gzip' || typeof DecompressionStream !== 'function'
-    || !Number.isSafeInteger(row.rawSize) || row.rawSize! < 1 || row.rawSize! > MAX_ENTRY_BYTES) return undefined;
-  const reader = new Blob([row.bytes as Uint8Array<ArrayBuffer>]).stream()
-    .pipeThrough(new DecompressionStream('gzip')).getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      length += value.byteLength;
-      if (length > row.rawSize!) {
-        await reader.cancel().catch(() => {});
-        return undefined;
-      }
-      chunks.push(value);
-    }
-    if (length !== row.rawSize) return undefined;
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return bytes;
-  } catch { return undefined; }
-  finally { reader.releaseLock(); }
-}
+const MAX_ENTRY_BYTES = MAX_SURFACE_ZONE_BYTES;
 
 export function surfaceDiskBudget(quota?: number): number {
   // Share quota with edits, inventory and other site storage. Never request
@@ -183,7 +141,7 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
     try { quota = (await navigator.storage?.estimate())?.quota; } catch { /* optional */ }
     const budget = surfaceDiskBudget(quota);
     if (budget === 0) return;
-    const row = await encodeSurfaceCacheRecord(digest, bytes);
+    const row = await encodeSurfaceCacheRecordOffThread(digest, bytes);
     const storedSize = row.bytes.byteLength;
     if (storedSize > budget) return;
     await transact<void>([STORE, META, ACCOUNTING], 'readwrite', transaction => {
@@ -291,7 +249,7 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
         request.onsuccess = () => result(request.result);
       });
       if (!row) return undefined;
-      const bytes = await decodeSurfaceCacheRecord(row).catch(() => undefined);
+      const bytes = await decodeSurfaceCacheRecordOffThread(row).catch(() => undefined);
       if (!bytes) { await cache.remove(digest); return undefined; }
       touch(digest);
       // Mark even incompressible rows as migrated, avoiding recompression on
