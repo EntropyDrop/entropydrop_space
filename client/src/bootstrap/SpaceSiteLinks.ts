@@ -1,6 +1,49 @@
 /** Offline distribution links always leave the embedded game for the online Space. */
 export type OnlineSpacePanel = 'market' | 'agent-build' | 'api-keys' | 'character' | 'worlds' | 'hosting';
 
+export const OFFLINE_WORLD_CHOICES = [
+  { slug: 'aether-archipelago', name: 'Aether Archipelago' },
+  { slug: 'nature', name: 'Nature' },
+  { slug: 'copper-metropolis', name: 'Copper Metropolis' },
+] as const;
+
+export type OfflineWorldSlug = typeof OFFLINE_WORLD_CHOICES[number]['slug'];
+
+export function resolveOfflineWorldSlug(requested?: string | null): OfflineWorldSlug {
+  return OFFLINE_WORLD_CHOICES.some(world => world.slug === requested)
+    ? requested as OfflineWorldSlug
+    : 'aether-archipelago';
+}
+
+export function offlineWorldHref(slug: OfflineWorldSlug, currentHref?: string): string {
+  const base = currentHref
+    ?? (typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://entropydrop.com/space/offline/');
+  try {
+    const url = new URL(base);
+    url.searchParams.set('world', slug);
+    url.searchParams.delete('tutorial');
+    url.searchParams.delete('token');
+    url.searchParams.delete('panel');
+    url.searchParams.delete('sso_attempted');
+    url.hash = '';
+    return url.href;
+  } catch {
+    return `?world=${encodeURIComponent(slug)}`;
+  }
+}
+
+export function isSiteHostedOfflineLocation(loc?: Pick<Location, 'hostname' | 'pathname'>): boolean {
+  const target = loc ?? (typeof window !== 'undefined' ? window.location : undefined);
+  const hostname = target?.hostname || '';
+  const pathname = target?.pathname || '';
+  if (!pathname.startsWith('/space/offline')) return false;
+  return hostname === 'entropydrop.com'
+    || hostname.endsWith('.entropydrop.com')
+    || hostname === 'localhost'
+    || hostname === '127.0.0.1'
+    || hostname === '[::1]';
+}
+
 export function onlineSpaceUrl(panel?: OnlineSpacePanel): string {
   const url = new URL('https://space.entropydrop.com/');
   if (panel) url.searchParams.set('panel', panel);

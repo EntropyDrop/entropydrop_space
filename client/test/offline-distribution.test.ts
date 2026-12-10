@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createOfflineSession, enterOfflineSpace } from '../src/bootstrap/OfflineSpace.ts';
-import { onlineSpaceUrl } from '../src/bootstrap/SpaceSiteLinks.ts';
+import {
+  createLocalDistantTerrainRemote,
+  type LocalDistantWorkerLike,
+} from '../src/bootstrap/LocalDistantTerrain.ts';
+import type { SurfaceByteCache } from '../src/bootstrap/SurfaceDiskCache.ts';
+import {
+  isSiteHostedOfflineLocation,
+  offlineWorldHref,
+  onlineSpaceUrl,
+} from '../src/bootstrap/SpaceSiteLinks.ts';
+import { OFFLINE_STORAGE_KEY_PREFIX } from '../src/bootstrap/SpaceStorageNamespace.ts';
 import { WorldEditPersistence } from '@entropydrop/space-engine/voxel/WorldEditPersistence.ts';
 
 function storageFixture() {
@@ -23,7 +33,8 @@ test('offline distribution includes three deterministic worlds without credentia
     assert.equal(session.api_origin, '');
     assert.equal(session.websocket_url, '');
     assert.equal(session.terrain_edit_remote, null);
-    assert.equal(session.surface_snapshot_remote, null);
+    assert.equal(session.world.surface_snapshot_url, '');
+    assert.equal(typeof session.surface_snapshot_remote?.loadAll, 'function');
     assert.equal(session.latency_monitor, null);
     assert.equal(session.player.is_admin, false);
     assert.equal(session.skin_object_url, session.player.skin_url);
@@ -106,4 +117,174 @@ test('offline feature links point to the online Space and select the intended pa
     assert.equal(url.origin, 'https://space.entropydrop.com');
     assert.equal(url.searchParams.get('panel'), panel);
   }
+});
+
+test('enterOfflineSpace isolates fallback writes from online keys and main-site auth tokens', async t => {
+  const original = new Map<string, PropertyDescriptor | undefined>();
+  const setGlobal = (key: string, value: unknown) => {
+    original.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  };
+  t.after(() => {
+    for (const [key, descriptor] of original) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+  const backing = new Map<string, string>([
+    ['token', 'site-auth-token'],
+    ['space.backpack.v10.pb', 'online-backpack'],
+  ]);
+  const sharedLocalStorage = {
+    get length() { return backing.size; },
+    key: (index: number) => [...backing.keys()][index] ?? null,
+    getItem: (key: string) => backing.get(key) ?? null,
+    setItem: (key: string, value: string) => { backing.set(key, String(value)); },
+    removeItem: (key: string) => { backing.delete(key); },
+  };
+  setGlobal('document', { getElementById: () => null });
+  setGlobal('window', { location: { search: '?world=copper-metropolis' } });
+  setGlobal('localStorage', sharedLocalStorage);
+  setGlobal('indexedDB', undefined);
+
+  await enterOfflineSpace(async (session, storage) => {
+    assert.equal(session.world.slug, 'copper-metropolis');
+    assert.ok(storage);
+    assert.equal(storage.getItem('space.backpack.v10.pb'), null);
+    storage.setItem('space.backpack.v10.pb', 'offline-backpack');
+    await session.player_position_remote.save({ x_cm: 1000, y_cm: 2000, z_cm: 3000, yaw_q15: 0 });
+  });
+
+  assert.equal(backing.get('token'), 'site-auth-token');
+  assert.equal(backing.get('space.backpack.v10.pb'), 'online-backpack');
+  assert.equal(backing.get(`${OFFLINE_STORAGE_KEY_PREFIX}space.backpack.v10.pb`), 'offline-backpack');
+  assert.ok(backing.has(`${OFFLINE_STORAGE_KEY_PREFIX}space.offline.position.offline-copper-metropolis-v2`));
+});
+
+test('site-hosted offline links preserve world selection and detect site hosting cleanly', () => {
+  assert.equal(isSiteHostedOfflineLocation({ hostname: 'entropydrop.com', pathname: '/space/offline/' }), true);
+  assert.equal(isSiteHostedOfflineLocation({ hostname: 'localhost', pathname: '/space/offline/' }), true);
+  assert.equal(isSiteHostedOfflineLocation({ hostname: 'v6p9d9t4.ssl.hwcdn.net', pathname: '/html/123/index.html' }), false);
+  assert.equal(
+    offlineWorldHref('copper-metropolis', 'https://entropydrop.com/space/offline/?world=nature&token=secret#frag'),
+    'https://entropydrop.com/space/offline/?world=copper-metropolis',
+  );
+});
+
+test('local distant terrain bakes closest zones first without network calls, restores from disk cache, and clears cleanly', async () => {
+  const blobs = new Map<string, Uint8Array>();
+  const manifests = new Map<string, string>();
+  const cache: SurfaceByteCache = {
+    async get(digest) { return blobs.get(digest)?.slice(); },
+    async put(digest, bytes) { blobs.set(digest, bytes.slice()); },
+    async remove(digest) { blobs.delete(digest); },
+    async getManifest(key) { return manifests.get(key); },
+    async putManifest(key, manifest) { manifests.set(key, manifest); },
+    async clearWorldSnapshots(key, digests) {
+      manifests.delete(key);
+      for (const digest of digests) blobs.delete(digest);
+    },
+  };
+
+  function makeEdsz(zoneX: number, zoneZ: number, seed: number, version: number, sampleSize: number) {
+    const axis = 512 / sampleSize;
+    const recordCount = axis * axis;
+    const recordsLen = recordCount * 8;
+    const sizes = [2, 4, 8, 16, 32, 64].filter(size => size >= sampleSize);
+    const vxlLen = 8 + sizes.length * 8;
+    const bytes = new Uint8Array(32 + recordsLen + 4 + vxlLen);
+    const view = new DataView(bytes.buffer);
+    bytes.set([69, 68, 83, 90, 7, sampleSize, 32, 8]);
+    view.setUint16(8, zoneX, true);
+    view.setUint16(10, zoneZ, true);
+    view.setInt32(12, seed, true);
+    view.setUint32(16, version, true);
+    view.setBigUint64(20, 0n, true);
+    view.setUint32(28, recordCount, true);
+    let offset = 32 + recordsLen + 4;
+    bytes.set([0x56, 0x58, 0x4c, 0x37, sizes.length, 0, 0, 0], offset);
+    offset += 8;
+    for (const cellSize of sizes) {
+      bytes[offset] = cellSize;
+      view.setUint32(offset + 4, 0, true);
+      offset += 8;
+    }
+    const digest = `${zoneX.toString(16).padStart(2, '0')}${zoneZ.toString(16).padStart(2, '0')}${sampleSize.toString(16).padStart(2, '0')}`.padEnd(64, 'a');
+    return { sampleSize, digest, byteLength: bytes.byteLength, bytes };
+  }
+
+  const bakedOrder: Array<[number, number]> = [];
+  let pendingRespond: (() => void) | null = null;
+  let terminated = 0;
+  let clock = 1_000;
+  const createWorker = (): LocalDistantWorkerLike => {
+    const fakeWorker: LocalDistantWorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage(req) {
+        bakedOrder.push([req.zoneX, req.zoneZ]);
+        pendingRespond = () => {
+          const levels = [2, 4, 8, 16, 32, 64].map(size => makeEdsz(req.zoneX, req.zoneZ, req.seed, req.version, size));
+          fakeWorker.onmessage?.({ data: { requestId: req.requestId, zoneX: req.zoneX, zoneZ: req.zoneZ, levels } } as MessageEvent);
+        };
+      },
+      terminate() { terminated++; },
+    };
+    return fakeWorker;
+  };
+
+  const remote = createLocalDistantTerrainRemote(42, 3, {
+    byteCache: cache,
+    createWorker,
+    yieldMs: 0,
+    now: () => clock,
+  });
+
+  // Initial overviewOnly entry does not block when cache is cold, and starts baking closest zone (16, 2).
+  const initialInstalled: any[] = [];
+  const first = await remote.loadAll(zone => initialInstalled.push(zone), undefined, {
+    overviewOnly: true,
+    getZoneDemand: (x, z) => ({ sampleSize: 64, priority: Math.hypot(x - 16, z - 2) }),
+  });
+  assert.equal(first.loaded, 0);
+  assert.deepEqual(bakedOrder, [[16, 2]]);
+
+  // Complete first zone bake -> next poll installs it at 2m detail within budget.
+  pendingRespond!();
+  const secondInstalled: any[] = [];
+  await remote.loadAll(zone => secondInstalled.push(zone), undefined, {
+    getDataBudgetBytes: () => 32 * 1024 * 1024,
+    getZoneDemand: (x, z) => ({ sampleSize: x === 16 && z === 2 ? 2 : 64, priority: Math.hypot(x - 16, z - 2) }),
+  });
+  assert.equal(secondInstalled.length, 1);
+  assert.equal(secondInstalled[0].zoneX, 16);
+  assert.equal(secondInstalled[0].zoneZ, 2);
+  assert.equal(secondInstalled[0].sampleSize, 2);
+
+  // If distant terrain polling pauses (e.g., disabled in Settings), worker stops cleanly instead of burning CPU.
+  clock += 10_000;
+  pendingRespond!();
+  assert.ok(terminated >= 1);
+
+  // Let async coarse-to-fine cache writes and manifest commit settle.
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // A fresh session immediately restores the previously cached zone from IndexedDB on entry.
+  const restoredRemote = createLocalDistantTerrainRemote(42, 3, {
+    byteCache: cache,
+    createWorker,
+    yieldMs: 0,
+    now: () => clock,
+  });
+  const restored: any[] = [];
+  await restoredRemote.loadAll(zone => restored.push(zone), undefined, {
+    overviewOnly: true,
+    getZoneDemand: (x, z) => ({ sampleSize: 64, priority: Math.hypot(x - 16, z - 2) }),
+  });
+  assert.ok(restored.some(zone => zone.zoneX === 16 && zone.zoneZ === 2 && zone.sampleSize === 64));
+
+  // Clearing local cache removes persisted blobs and manifest for this world.
+  await restoredRemote.clearCache?.();
+  assert.equal(manifests.size, 0);
+  assert.equal(blobs.size, 0);
 });

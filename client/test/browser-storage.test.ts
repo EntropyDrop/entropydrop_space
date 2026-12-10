@@ -4,6 +4,10 @@ import {
   BufferedIndexedDbStorage,
   createSpacePersistentStorage,
   isLargeSpaceStorageKey,
+  isOfflineFallbackStorageKey,
+  OFFLINE_DATABASE_NAME,
+  OFFLINE_STORAGE_KEY_PREFIX,
+  ONLINE_DATABASE_NAME,
   type AsyncKeyValueBackend,
 } from '../src/engine/storage/BrowserStorage.ts';
 
@@ -129,4 +133,79 @@ test('storage creation falls back to localStorage when IndexedDB is unavailable'
   const legacy = new EnumerableMemoryStorage();
   const storage = await createSpacePersistentStorage({ indexedDb: null, legacyStorage: legacy });
   assert.equal(storage, legacy);
+});
+
+test('offline storage opens a dedicated IndexedDB database and never migrates online or site keys', async () => {
+  const opened: string[] = [];
+  const fakeFactory = {
+    open(name: string) {
+      opened.push(name);
+      const req: any = {
+        result: null,
+        error: new Error('unavailable'),
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => req.onerror?.());
+      return req;
+    },
+  } as unknown as IDBFactory;
+
+  const legacy = new EnumerableMemoryStorage();
+  legacy.setItem('token', 'main-site-token');
+  legacy.setItem('space.backpack.v10.pb', 'online-backpack');
+  legacy.setItem('space.world-edits.v3.online-world', 'online-terrain');
+  legacy.setItem('entropydrop_space_entities.online-world', 'online-entities');
+
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  let fallback: Awaited<ReturnType<typeof createSpacePersistentStorage>>;
+  try {
+    fallback = await createSpacePersistentStorage({
+      indexedDb: fakeFactory,
+      legacyStorage: legacy,
+      namespace: 'offline',
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.deepEqual(opened, [OFFLINE_DATABASE_NAME]);
+  assert.notEqual(OFFLINE_DATABASE_NAME, ONLINE_DATABASE_NAME);
+  assert.ok(fallback);
+
+  // Offline fallback reads/writes stay strictly behind the offline prefix.
+  assert.equal(fallback.getItem('space.backpack.v10.pb'), null);
+  fallback.setItem('space.backpack.v10.pb', 'offline-backpack');
+  fallback.setItem('space.world-edits.v3.offline-nature-v1', 'offline-terrain');
+  fallback.setItem('entropydrop_space_entities.offline-nature-v1', 'offline-entities');
+  fallback.setItem('space.offline.position.offline-nature-v1', '{"x_cm":1}');
+
+  assert.equal(legacy.getItem('token'), 'main-site-token');
+  assert.equal(legacy.getItem('space.backpack.v10.pb'), 'online-backpack');
+  assert.equal(legacy.getItem('space.world-edits.v3.online-world'), 'online-terrain');
+  assert.equal(legacy.getItem('entropydrop_space_entities.online-world'), 'online-entities');
+  assert.equal(legacy.getItem(`${OFFLINE_STORAGE_KEY_PREFIX}space.backpack.v10.pb`), 'offline-backpack');
+  assert.equal(isOfflineFallbackStorageKey(`${OFFLINE_STORAGE_KEY_PREFIX}space.backpack.v10.pb`), true);
+  assert.equal(isOfflineFallbackStorageKey('space.backpack.v10.pb'), false);
+  assert.equal(isOfflineFallbackStorageKey(`${OFFLINE_STORAGE_KEY_PREFIX}token`), false);
+
+  // When IndexedDB recovers, offline hydration migrates only offline-prefixed keys.
+  const offlineBackend = new MemoryBackend();
+  const hydrated = await BufferedIndexedDbStorage.hydrate(offlineBackend, legacy, { namespace: 'offline' });
+  assert.equal(hydrated.getItem('space.backpack.v10.pb'), 'offline-backpack');
+  assert.equal(hydrated.getItem('space.world-edits.v3.offline-nature-v1'), 'offline-terrain');
+  assert.equal(hydrated.getItem('entropydrop_space_entities.offline-nature-v1'), 'offline-entities');
+  assert.equal(hydrated.getItem('space.offline.position.offline-nature-v1'), '{"x_cm":1}');
+  assert.equal(hydrated.getItem('space.world-edits.v3.online-world'), null);
+  assert.equal(hydrated.getItem('token'), null);
+
+  // Online keys and main-site token remain completely untouched in localStorage.
+  assert.equal(legacy.getItem('token'), 'main-site-token');
+  assert.equal(legacy.getItem('space.backpack.v10.pb'), 'online-backpack');
+  assert.equal(legacy.getItem('space.world-edits.v3.online-world'), 'online-terrain');
+  assert.equal(legacy.getItem('entropydrop_space_entities.online-world'), 'online-entities');
+  assert.equal(legacy.getItem(`${OFFLINE_STORAGE_KEY_PREFIX}space.backpack.v10.pb`), null);
 });

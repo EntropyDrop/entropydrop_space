@@ -44,7 +44,7 @@ import { getAltKeyLabel } from '../../../bootstrap/SpaceBootstrap.ts';
 import { selectorMenuPosition } from '../utils/selectorMenuPosition.ts';
 import { SiDiscord } from 'react-icons/si';
 import { formatByteRate } from '../../../bootstrap/NetworkTraffic.ts';
-import { mainSiteUrl, onlineSpaceUrl } from '../../../bootstrap/SpaceSiteLinks.ts';
+import { isSiteHostedOfflineLocation, mainSiteUrl, onlineSpaceUrl } from '../../../bootstrap/SpaceSiteLinks.ts';
 import { SPACE_OFFLINE_BUILD, SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from '../../../bootstrap/SpaceFeatures.ts';
 
 import { LuShovel } from "react-icons/lu";
@@ -1122,11 +1122,11 @@ export function Hud() {
                   id="home-btn"
                   type="button"
                   className="icon-btn"
-                  title={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD ? 'Open Space Online' : 'Home'}
-                  aria-label={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD ? 'Open Space Online' : 'Home'}
+                  title={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD && !isSiteHostedOfflineLocation() ? 'Open Space Online' : 'Home'}
+                  aria-label={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD && !isSiteHostedOfflineLocation() ? 'Open Space Online' : 'Home'}
                   onClick={() => {
                     if (SPACE_TUTORIAL) void spaceUiStore.navigateTutorial(false);
-                    else if (SPACE_OFFLINE_BUILD) window.open(onlineSpaceUrl(), '_blank', 'noopener,noreferrer');
+                    else if (SPACE_OFFLINE_BUILD && !isSiteHostedOfflineLocation()) window.open(onlineSpaceUrl(), '_blank', 'noopener,noreferrer');
                     else window.location.href = mainSiteUrl('/space/intro');
                   }}
                 >

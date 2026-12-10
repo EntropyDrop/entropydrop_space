@@ -53,7 +53,7 @@ export default defineConfig(({ mode }) => {
           if (id.includes('/node_modules/@bufbuild/protobuf/')) return 'protobuf';
           if (id.includes('/node_modules/@msgpack/msgpack/')) return 'realtime-codec';
           if (id.includes('/node_modules/acorn/')) return 'script-runtime';
-          if (/\/bootstrap\/(NetworkSafety|NetworkTraffic|UploadProgress|SpaceAuthSession|SpaceSiteLinks)\.ts$/.test(id)) return 'network-core';
+          if (/\/bootstrap\/(NetworkSafety|NetworkTraffic|UploadProgress|SpaceAuthSession|SpaceSiteLinks|SpaceFeatures|SpaceStorageNamespace)\.ts$/.test(id)) return 'network-core';
           if (id.endsWith('/engine/contraption/AgentConfig.ts')) return 'agent-config';
           if (id.endsWith('/engine/contraption/AgentChat.ts')
             || id.endsWith('/engine/contraption/BehaviorAgent.ts')) return 'agent';

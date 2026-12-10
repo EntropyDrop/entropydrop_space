@@ -10,6 +10,7 @@ import {
   LIGHTING_QUALITY_SETTING_KEY,
   type LightingQuality,
 } from './LightingQuality.ts';
+import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 
 export const GRAPHICS_BENCHMARK_STORAGE_KEY = 'space_graphics_benchmark_v1';
 export const GRAPHICS_BENCHMARK_VERSION = 1;
@@ -274,7 +275,7 @@ export function readStoredBenchmarkRecord(
 ): StoredGraphicsBenchmarkRecord | null {
   if (!storage) return null;
   try {
-    const raw = storage.getItem(GRAPHICS_BENCHMARK_STORAGE_KEY);
+    const raw = storage.getItem(spacePreferenceKey(GRAPHICS_BENCHMARK_STORAGE_KEY));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return isValidBenchmarkRecord(parsed) ? parsed : null;
@@ -289,7 +290,7 @@ export function saveStoredBenchmarkRecord(
 ): boolean {
   if (!storage || !isValidBenchmarkRecord(record)) return false;
   try {
-    storage.setItem(GRAPHICS_BENCHMARK_STORAGE_KEY, JSON.stringify(record));
+    storage.setItem(spacePreferenceKey(GRAPHICS_BENCHMARK_STORAGE_KEY), JSON.stringify(record));
     return true;
   } catch {
     return false;
@@ -301,7 +302,9 @@ export function hasAllGraphicsPreferencesSaved(
 ): boolean {
   if (!storage) return false;
   try {
-    return Object.values(GRAPHICS_SETTING_STORAGE_KEYS).every(key => storage.getItem(key) !== null);
+    return Object.values(GRAPHICS_SETTING_STORAGE_KEYS).every(
+      key => storage.getItem(spacePreferenceKey(key)) !== null,
+    );
   } catch {
     return false;
   }

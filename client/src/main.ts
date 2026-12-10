@@ -782,14 +782,22 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       }));
     return;
   }
-  if (SPACE_OFFLINE_BUILD) {
+  if (import.meta.env.VITE_SPACE_OFFLINE === '1' && SPACE_OFFLINE_BUILD) {
     await import('./bootstrap/OfflineSpace.ts').then(({ enterOfflineSpace }) =>
       enterOfflineSpace(async (session, storage, reportProgress) => {
         const game = new Game(session, storage, await loadGamePhysics());
         await game.sceneRenderer.ready;
         await game.ensureFirstEntryGraphicsCalibration(reportProgress);
-        await game.preloadInitialTerrain(reportProgress);
-        reportProgress(98, 'Preparing character animations…');
+        const nearTerrain = game.preloadInitialTerrain(reportProgress);
+        const distantTerrain = game.preloadInitialDistantTerrain(reportProgress, nearTerrain);
+        void distantTerrain.catch(() => {});
+        await nearTerrain;
+        await distantTerrain;
+        if (!session.surface_snapshot_remote || !game.world.distantSurface.isEnabled()) {
+          reportProgress(97, 'Preparing terrain shaders…');
+          await game.sceneRenderer.prepareInitialTerrainPipelines();
+        }
+        reportProgress(99, 'Preparing character animations…');
         await game.sceneRenderer.preparePlayerPipelines();
         game.start();
       }));

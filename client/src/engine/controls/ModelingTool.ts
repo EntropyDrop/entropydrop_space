@@ -34,6 +34,7 @@ const DRAG_THRESHOLD = 4;
 const IDENTITY = new THREE.Quaternion();
 const localTerrainValue = ({ x: _x, y: _y, z: _z, ...value }: TerrainDecoration): DecorationDefinition => value;
 const anchorCenter = (anchor: TerrainAnchor) => new THREE.Vector3(anchor.x + 0.5, anchor.y + 0.5, anchor.z + 0.5);
+import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 export const MODELING_DIMENSIONS_STORAGE_KEY = 'space_modeling_dimensions';
 
 /** Editor-only state. Persisted decorations remain owned by their components. */
@@ -62,7 +63,7 @@ export class ModelingTool {
   constructor(controller: PlayerController) {
     this.controller = controller;
     try {
-      const stored = localStorage.getItem(MODELING_DIMENSIONS_STORAGE_KEY);
+      const stored = localStorage.getItem(spacePreferenceKey(MODELING_DIMENSIONS_STORAGE_KEY));
       if (stored !== null) {
         const scale = JSON.parse(stored);
         if (!Array.isArray(scale)) return;
@@ -73,7 +74,7 @@ export class ModelingTool {
 
   private rememberSize(value: DecorationDefinition) {
     this.creationSize = [...(value.scale || [1, 1, 1])];
-    try { localStorage.setItem(MODELING_DIMENSIONS_STORAGE_KEY, JSON.stringify(this.creationSize)); } catch { }
+    try { localStorage.setItem(spacePreferenceKey(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(this.creationSize)); } catch { }
   }
 
   getSelection() {

@@ -1,7 +1,13 @@
-import { mainSiteUrl, onlinePanelSettingsTab } from '../../../bootstrap/SpaceSiteLinks.ts';
+import {
+  mainSiteUrl,
+  OFFLINE_WORLD_CHOICES,
+  offlineWorldHref,
+  onlinePanelSettingsTab,
+  resolveOfflineWorldSlug,
+} from '../../../bootstrap/SpaceSiteLinks.ts';
 import React from 'react';
 import { SpaceAgentInstructions } from './SpaceAgentInstructions.tsx';
-import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_TUTORIAL } from '../../../bootstrap/SpaceFeatures.ts';
+import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_OFFLINE_BUILD, SPACE_TUTORIAL } from '../../../bootstrap/SpaceFeatures.ts';
 import { OnlineSpaceNotice } from './OnlineSpaceNotice.tsx';
 import { CharacterSkinPreview } from './CharacterSkinPreview.tsx';
 import { LIGHTING_PRESETS, LIGHTING_QUALITY_LEVELS } from '../../../engine/render/LightingQuality.ts';
@@ -259,7 +265,8 @@ export function GlobalSettingsModal() {
     'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'graphicsBenchmarkRecord', 'graphicsBenchmarkRunning', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
   );
   const [tab, setTab] = React.useState<'character' | 'graphics' | 'sound' | 'api'>(() =>
-    onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel')) || 'character');
+    onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel'))
+    || (SPACE_OFFLINE_BUILD && !SPACE_TUTORIAL ? 'graphics' : 'character'));
   const openDialog = React.useCallback((dialog: HTMLDialogElement | null) => {
     if (!dialog) return;
     dialog.showModal();
@@ -363,6 +370,38 @@ export function GlobalSettingsModal() {
             ) : null}
           </> : null}
           {tab === 'graphics' ? <>
+            {SPACE_OFFLINE_BUILD && !SPACE_TUTORIAL ? (() => {
+              const activeOfflineWorld = resolveOfflineWorldSlug(
+                typeof window !== 'undefined' ? new URLSearchParams(window.location?.search || '').get('world') : null,
+              );
+              return (
+                <div className="settings-section">
+                  <div className="settings-section-title">OFFLINE WORLDS</div>
+                  <div className="settings-row">
+                    <div className="settings-label-group">
+                      <span className="settings-label">Switch Local World</span>
+                      <span className="settings-desc">No login required. Terrain edits, entities, and backpack data stay local to this browser and completely isolated from Space Online.</span>
+                    </div>
+                    <div className="settings-segmented-control" id="setting-offline-world-group">
+                      {OFFLINE_WORLD_CHOICES.map(choice => (
+                        <button
+                          key={choice.slug}
+                          type="button"
+                          className={`segment-btn ${activeOfflineWorld === choice.slug ? 'active' : ''}`}
+                          aria-pressed={activeOfflineWorld === choice.slug}
+                          onClick={() => {
+                            if (activeOfflineWorld === choice.slug) return;
+                            window.location.href = offlineWorldHref(choice.slug);
+                          }}
+                        >
+                          {choice.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              );
+            })() : null}
             {SPACE_LOCAL_SESSION && <OnlineSpaceNotice feature="worlds" compact />}
             <div className="settings-section">
               <div className="settings-section-title">CAMERA &amp; VIEW</div>

@@ -1,8 +1,21 @@
 import type { SpaceStorage } from '@entropydrop/space-engine/storage/SpaceStorage.ts';
+import {
+  defaultSpaceStorageNamespace,
+  OFFLINE_DATABASE_NAME,
+  OFFLINE_STORAGE_KEY_PREFIX,
+  ONLINE_DATABASE_NAME,
+  spaceDatabaseName,
+  type SpaceStorageNamespace,
+} from '../../bootstrap/SpaceStorageNamespace.ts';
 import { INVENTORY_STORAGE_KEYS } from '../inventory/InventoryStorageKeys.ts';
 export type { SpaceStorage } from '@entropydrop/space-engine/storage/SpaceStorage.ts';
+export {
+  OFFLINE_DATABASE_NAME,
+  OFFLINE_STORAGE_KEY_PREFIX,
+  ONLINE_DATABASE_NAME,
+  type SpaceStorageNamespace,
+};
 
-const DATABASE_NAME = 'entropydrop-space';
 const DATABASE_VERSION = 1;
 const OBJECT_STORE_NAME = 'persistent-values';
 
@@ -23,6 +36,49 @@ export function isLargeSpaceStorageKey(key: string) {
   return INVENTORY_STORAGE_KEYS.some(candidate => candidate === key)
     || key.startsWith('space.world-edits.v3.')
     || key.startsWith('entropydrop_space_entities.');
+}
+
+export function isOfflineFallbackStorageKey(key: string) {
+  if (!key.startsWith(OFFLINE_STORAGE_KEY_PREFIX)) return false;
+  const innerKey = key.slice(OFFLINE_STORAGE_KEY_PREFIX.length);
+  return isLargeSpaceStorageKey(innerKey) || innerKey.startsWith('space.offline.position.');
+}
+
+export function createPrefixedSpaceStorage(storage: SpaceStorage, prefix: string): SpaceStorage {
+  return {
+    getItem: key => storage.getItem(`${prefix}${key}`),
+    setItem: (key, value) => storage.setItem(`${prefix}${key}`, value),
+    removeItem: key => storage.removeItem(`${prefix}${key}`),
+    ...(typeof storage.getBytes === 'function'
+      ? { getBytes: (key: string) => storage.getBytes!(`${prefix}${key}`) }
+      : {}),
+    ...(typeof storage.setBytes === 'function'
+      ? { setBytes: (key: string, value: Uint8Array) => storage.setBytes!(`${prefix}${key}`, value) }
+      : {}),
+  };
+}
+
+export function createMemorySpaceStorage(): SpaceStorage {
+  const values = new Map<string, SpaceStoredValue>();
+  return {
+    getItem: key => {
+      const value = values.get(String(key));
+      return typeof value === 'string' ? value : null;
+    },
+    setItem: (key, value) => {
+      values.set(String(key), String(value));
+    },
+    getBytes: key => {
+      const value = values.get(String(key));
+      return value instanceof Uint8Array ? value.slice() : null;
+    },
+    setBytes: (key, value) => {
+      values.set(String(key), value.slice());
+    },
+    removeItem: key => {
+      values.delete(String(key));
+    },
+  };
 }
 
 function enumerableKeys(storage: EnumerableSpaceStorage | null) {
@@ -54,24 +110,34 @@ export class BufferedIndexedDbStorage implements SpaceStorage {
 
   static async hydrate(
     backend: AsyncKeyValueBackend,
-    legacyStorage: EnumerableSpaceStorage | null = null
+    legacyStorage: EnumerableSpaceStorage | null = null,
+    options: { namespace?: SpaceStorageNamespace } = {},
   ) {
+    const namespace = options.namespace ?? 'online';
     const values = new Map(await backend.entries());
 
-    // Migrate only high-volume game data. Authentication and tiny synchronous
-    // UI preferences intentionally stay in localStorage.
-    for (const key of enumerableKeys(legacyStorage).filter(isLargeSpaceStorageKey)) {
-      const legacyValue = legacyStorage?.getItem(key);
+    // Migrate only high-volume game data belonging to this namespace.
+    // Online mode migrates unprefixed legacy keys; offline mode migrates only
+    // offline-prefixed fallback keys so online data and site auth tokens are
+    // never read or modified.
+    const keysToMigrate = enumerableKeys(legacyStorage).filter(
+      namespace === 'offline' ? isOfflineFallbackStorageKey : isLargeSpaceStorageKey,
+    );
+    for (const legacyKey of keysToMigrate) {
+      const targetKey = namespace === 'offline'
+        ? legacyKey.slice(OFFLINE_STORAGE_KEY_PREFIX.length)
+        : legacyKey;
+      const legacyValue = legacyStorage?.getItem(legacyKey);
       if (legacyValue != null) {
         // Commit before deleting the legacy copy: an interrupted migration is
         // therefore retryable and never loses the only durable value. A legacy
         // value also wins over an existing IndexedDB value because it may have
         // been written by a previous session that had to use the fallback.
-        await backend.set(key, legacyValue);
-        values.set(key, legacyValue);
+        await backend.set(targetKey, legacyValue);
+        values.set(targetKey, legacyValue);
       }
       try {
-        legacyStorage?.removeItem(key);
+        legacyStorage?.removeItem(legacyKey);
       } catch {
         // A read-only legacy store is harmless; IndexedDB is already durable.
       }
@@ -138,9 +204,9 @@ class IndexedDbKeyValueBackend implements AsyncKeyValueBackend {
     this.database = database;
   }
 
-  static open(factory: IDBFactory) {
+  static open(factory: IDBFactory, databaseName: string = ONLINE_DATABASE_NAME) {
     return new Promise<IndexedDbKeyValueBackend>((resolve, reject) => {
-      const request = factory.open(DATABASE_NAME, DATABASE_VERSION);
+      const request = factory.open(databaseName, DATABASE_VERSION);
       request.onupgradeneeded = () => {
         const database = request.result;
         if (!database.objectStoreNames.contains(OBJECT_STORE_NAME)) {
@@ -212,20 +278,25 @@ function resolveLocalStorage(): EnumerableSpaceStorage | null {
 export interface CreateSpaceStorageOptions {
   indexedDb?: IDBFactory | null;
   legacyStorage?: EnumerableSpaceStorage | null;
+  namespace?: SpaceStorageNamespace;
 }
 
 export async function createSpacePersistentStorage(options: CreateSpaceStorageOptions = {}) {
+  const namespace = options.namespace ?? defaultSpaceStorageNamespace();
   const legacyStorage = options.legacyStorage === undefined
     ? resolveLocalStorage()
     : options.legacyStorage;
+  const fallbackStorage = namespace === 'offline' && legacyStorage
+    ? createPrefixedSpaceStorage(legacyStorage, OFFLINE_STORAGE_KEY_PREFIX)
+    : legacyStorage;
   const factory = options.indexedDb === undefined ? globalThis.indexedDB : options.indexedDb;
-  if (!factory) return legacyStorage;
+  if (!factory) return fallbackStorage;
 
   try {
-    const backend = await IndexedDbKeyValueBackend.open(factory);
-    return await BufferedIndexedDbStorage.hydrate(backend, legacyStorage);
+    const backend = await IndexedDbKeyValueBackend.open(factory, spaceDatabaseName(namespace));
+    return await BufferedIndexedDbStorage.hydrate(backend, legacyStorage, { namespace });
   } catch (error) {
     console.warn('Space is using localStorage because IndexedDB is unavailable.', error);
-    return legacyStorage;
+    return fallbackStorage;
   }
 }

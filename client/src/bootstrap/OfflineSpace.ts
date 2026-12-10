@@ -4,8 +4,13 @@ import {
   type ReadySpaceSession,
   type SpaceEntryProgressReporter,
 } from './SpaceBootstrap.ts';
-import { createSpacePersistentStorage, type SpaceStorage } from '../engine/storage/BrowserStorage.ts';
+import {
+  createMemorySpaceStorage,
+  createSpacePersistentStorage,
+  type SpaceStorage,
+} from '../engine/storage/BrowserStorage.ts';
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+import { createLocalDistantTerrainRemote } from './LocalDistantTerrain.ts';
 import { onlineSpaceUrl } from './SpaceSiteLinks.ts';
 
 const WORLDS = {
@@ -29,6 +34,9 @@ export function createOfflineSession(storage: SpaceStorage | null, requestedWorl
   const world = WORLDS[slug];
   const id = `offline-${slug}-v${world.version}`;
   const positionKey = `space.offline.position.${id}`;
+  const surfaceSnapshotRemote = typeof Worker === 'function'
+    ? createLocalDistantTerrainRemote(world.seed, world.version)
+    : null;
   let position: PlayerPositionPayload = { x_cm: world.x, y_cm: world.y, z_cm: world.z, yaw_q15: 16384 };
   try {
     const saved = JSON.parse(storage?.getItem(positionKey) || 'null');
@@ -48,7 +56,7 @@ export function createOfflineSession(storage: SpaceStorage | null, requestedWorl
       start_yaw_q15: position.yaw_q15, resumed: true,
     },
     skin_object_url: DEFAULT_PLAYER_SKIN_URL, entry_warning: null,
-    terrain_edit_remote: null, surface_snapshot_remote: null, latency_monitor: null,
+    terrain_edit_remote: null, surface_snapshot_remote: surfaceSnapshotRemote, latency_monitor: null,
     player_position_remote: {
       async save(value) {
         if (validPosition(value)) storage?.setItem(positionKey, JSON.stringify(value));
@@ -80,7 +88,8 @@ export async function enterOfflineSpace(startGame: (
   };
   try {
     report(5, 'Preparing your offline world…');
-    const storage = await createSpacePersistentStorage();
+    const storage = await createSpacePersistentStorage({ namespace: 'offline' })
+      ?? createMemorySpaceStorage();
     const session = createOfflineSession(storage, new URLSearchParams(window.location.search).get('world'));
     report(92, `Entering ${session.world.name}…`);
     await startGame(session, storage, report);

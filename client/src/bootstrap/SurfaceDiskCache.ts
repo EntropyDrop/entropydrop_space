@@ -1,3 +1,4 @@
+import { surfaceCacheDatabaseName } from './SpaceStorageNamespace.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
 import {
   encodeSurfaceCacheRecord,
@@ -61,7 +62,7 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
   const open = () => database ??= new Promise(resolve => {
     if (typeof indexedDB === 'undefined') { resolve(null); return; }
     try {
-      const request = indexedDB.open('space-surface-cache-v1', 3);
+      const request = indexedDB.open(surfaceCacheDatabaseName(), 3);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'digest' });

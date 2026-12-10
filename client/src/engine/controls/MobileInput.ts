@@ -1,4 +1,5 @@
 import { RESERVED_ENTITY_INPUT_CODES } from './ControlBindings.ts';
+import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 
 export type TouchControlsPreference = 'auto' | 'on' | 'off';
 
@@ -35,7 +36,7 @@ export function normalizeTouchControlsPreference(value: unknown): TouchControlsP
 export function readStoredTouchControlsPreference(): TouchControlsPreference {
   try {
     if (typeof localStorage === 'undefined') return 'auto';
-    return normalizeTouchControlsPreference(localStorage.getItem(TOUCH_CONTROLS_STORAGE_KEY));
+    return normalizeTouchControlsPreference(localStorage.getItem(spacePreferenceKey(TOUCH_CONTROLS_STORAGE_KEY)));
   } catch {
     return 'auto';
   }
@@ -45,7 +46,7 @@ export function saveTouchControlsPreference(preference: TouchControlsPreference)
   const normalized = normalizeTouchControlsPreference(preference);
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(TOUCH_CONTROLS_STORAGE_KEY, normalized);
+      localStorage.setItem(spacePreferenceKey(TOUCH_CONTROLS_STORAGE_KEY), normalized);
     }
   } catch {
     // Blocked or unavailable browser storage keeps the in-memory setting.

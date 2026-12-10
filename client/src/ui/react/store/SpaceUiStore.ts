@@ -106,8 +106,17 @@ function sameDistantTerrainProgress(a: DistantTerrainProgress, b: DistantTerrain
   return a.completedFiles === b.completedFiles && a.totalFiles === b.totalFiles && a.building === b.building;
 }
 import { SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from '../../../bootstrap/SpaceFeatures.ts';
+import { spacePreferenceKey } from '../../../bootstrap/SpaceStorageNamespace.ts';
 import { RESOLUTION_SCALE_PRESETS } from '../../../engine/render/AdaptiveResolution.ts';
 import { DEFAULT_MUSIC_ENABLED } from '../../../engine/audio/SoundManager.ts';
+
+function readPreference(key: string): string | null {
+  return localStorage.getItem(spacePreferenceKey(key));
+}
+
+function writePreference(key: string, value: string): void {
+  localStorage.setItem(spacePreferenceKey(key), value);
+}
 
 export type SpaceModal = 'inventory' | 'code' | 'settings' | 'agent-build' | 'monitoring' | 'help' | null;
 export type ResolutionScaleSetting = `${typeof RESOLUTION_SCALE_PRESETS[number]}`;
@@ -761,7 +770,7 @@ export class SpaceUiStore {
   setController(controller: UiPlayerController | null): void {
     let paletteColors = this.snapshot.paletteColors;
     try {
-      const saved = localStorage.getItem('space_palette_colors');
+      const saved = readPreference('space_palette_colors');
       const parsed = saved ? JSON.parse(saved) : null;
       if (Array.isArray(parsed) && parsed.length >= 9) {
         let migrated = false;
@@ -775,7 +784,7 @@ export class SpaceUiStore {
           return entry;
         });
         if (migrated) {
-          try { localStorage.setItem('space_palette_colors', JSON.stringify(paletteColors)); } catch { }
+          try { writePreference('space_palette_colors', JSON.stringify(paletteColors)); } catch { }
         }
       }
     } catch { }
@@ -806,12 +815,12 @@ export class SpaceUiStore {
     this.syncInventoryState();
 
     try {
-      const savedFov = localStorage.getItem('space_setting_fov');
-      const savedPerspective = localStorage.getItem('space_setting_perspective') as PlayerPerspective | null;
-      const savedDistance = localStorage.getItem('space_setting_cam_dist');
-      const savedMusicEnabled = localStorage.getItem(MUSIC_ENABLED_SETTING_KEY);
-      const savedEffectsEnabled = localStorage.getItem(EFFECTS_ENABLED_SETTING_KEY);
-      const savedMuted = localStorage.getItem(LEGACY_MUTED_SETTING_KEY);
+      const savedFov = readPreference('space_setting_fov');
+      const savedPerspective = readPreference('space_setting_perspective') as PlayerPerspective | null;
+      const savedDistance = readPreference('space_setting_cam_dist');
+      const savedMusicEnabled = readPreference(MUSIC_ENABLED_SETTING_KEY);
+      const savedEffectsEnabled = readPreference(EFFECTS_ENABLED_SETTING_KEY);
+      const savedMuted = readPreference(LEGACY_MUTED_SETTING_KEY);
       if (savedFov) this.setFov(Number(savedFov), false);
       if (savedPerspective) this.setPerspective(savedPerspective, false);
       if (savedDistance) this.setCameraDistance(Number(savedDistance), false);
@@ -829,8 +838,8 @@ export class SpaceUiStore {
       // Preserve an explicit old preference once, then let the two new keys
       // evolve independently. An absent legacy key receives the new defaults.
       if (legacyEnabled !== null) {
-        if (savedMusicEnabled === null) localStorage.setItem(MUSIC_ENABLED_SETTING_KEY, String(musicEnabled));
-        if (savedEffectsEnabled === null) localStorage.setItem(EFFECTS_ENABLED_SETTING_KEY, String(effectsEnabled));
+        if (savedMusicEnabled === null) writePreference(MUSIC_ENABLED_SETTING_KEY, String(musicEnabled));
+        if (savedEffectsEnabled === null) writePreference(EFFECTS_ENABLED_SETTING_KEY, String(effectsEnabled));
       }
     } catch { }
   }
@@ -885,13 +894,13 @@ export class SpaceUiStore {
     let distantSurfaceEnabled = !SPACE_TUTORIAL;
     try {
       distantSurfaceEnabled = !SPACE_TUTORIAL
-        && storedBoolean(localStorage.getItem(DISTANT_SURFACE_ENABLED_SETTING_KEY), true);
+        && storedBoolean(readPreference(DISTANT_SURFACE_ENABLED_SETTING_KEY), true);
     } catch { }
     let distantSurfaceSettings = normalizeDistantSurfaceSettings(
       world?.getDistantSurfaceSettings?.() || DEFAULT_DISTANT_SURFACE_SETTINGS,
     );
     try {
-      const saved = localStorage.getItem('space_setting_distant_surface');
+      const saved = readPreference('space_setting_distant_surface');
       if (!SPACE_TUTORIAL && saved) {
         const parsed = JSON.parse(saved);
         distantSurfaceSettings = world?.setDistantSurfaceSettings?.(parsed)
@@ -905,7 +914,7 @@ export class SpaceUiStore {
     });
     this.setDistantSurfaceEnabled(distantSurfaceEnabled, false);
     try {
-      const saved = localStorage.getItem('space_setting_render_dist');
+      const saved = readPreference('space_setting_render_dist');
       if (!SPACE_TUTORIAL && saved) this.setRenderDistance(Number(saved), false);
     } catch { }
   }
@@ -931,10 +940,10 @@ export class SpaceUiStore {
     let lightingQuality = DEFAULT_LIGHTING_QUALITY;
     let worldProjection: WorldProjection = 'torus';
     try {
-      setting = normalizeResolutionScaleSetting(localStorage.getItem('space_setting_resolution_scale'));
-      worldProjection = localStorage.getItem(WORLD_PROJECTION_SETTING_KEY) === 'flat' ? 'flat' : 'torus';
-      shadowsEnabled = localStorage.getItem('space_setting_shadows') === 'true';
-      lightingQuality = normalizeLightingQuality(localStorage.getItem(LIGHTING_QUALITY_SETTING_KEY));
+      setting = normalizeResolutionScaleSetting(readPreference('space_setting_resolution_scale'));
+      worldProjection = readPreference(WORLD_PROJECTION_SETTING_KEY) === 'flat' ? 'flat' : 'torus';
+      shadowsEnabled = readPreference('space_setting_shadows') === 'true';
+      lightingQuality = normalizeLightingQuality(readPreference(LIGHTING_QUALITY_SETTING_KEY));
     } catch { }
     this.setWorldProjection(worldProjection, false);
     this.setDistantSurfaceEnabled(this.snapshot.distantSurfaceEnabled, false);
@@ -955,7 +964,7 @@ export class SpaceUiStore {
   setMinimap(minimap: UiMinimap | null): void {
     let minimapEnabled = false;
     try {
-      minimapEnabled = localStorage.getItem('space_setting_minimap') === 'true';
+      minimapEnabled = readPreference('space_setting_minimap') === 'true';
     } catch { }
     minimapEnabled = minimap?.setEnabled?.(minimapEnabled) ?? minimapEnabled;
     this.patch({ minimap, minimapEnabled });
@@ -965,7 +974,7 @@ export class SpaceUiStore {
     this.particleSystem = particleSystem;
     let enabled = true;
     try {
-      enabled = localStorage.getItem('space_setting_particles') !== 'false';
+      enabled = readPreference('space_setting_particles') !== 'false';
     } catch { }
     enabled = particleSystem?.setEnabled?.(enabled) ?? enabled;
     this.patch({ particlesEnabled: enabled });
@@ -1578,7 +1587,7 @@ export class SpaceUiStore {
   }
 
   private persistPalette(paletteColors: PaletteEntry[]): void {
-    try { localStorage.setItem('space_palette_colors', JSON.stringify(paletteColors)); } catch { }
+    try { writePreference('space_palette_colors', JSON.stringify(paletteColors)); } catch { }
     const activeColorSetId = this.snapshot.activeColorSetId;
     if (!activeColorSetId || !this.snapshot.controller?.inventories?.colorset?.items) return;
     const found = this.snapshot.controller.inventories.colorset.items
@@ -2385,7 +2394,7 @@ export class SpaceUiStore {
     this.applySoundSetting('setMusicEnabled', value);
     this.patch({ musicEnabled: value });
     if (persist) {
-      try { localStorage.setItem(MUSIC_ENABLED_SETTING_KEY, String(value)); } catch { }
+      try { writePreference(MUSIC_ENABLED_SETTING_KEY, String(value)); } catch { }
       this.showToast(value ? 'Background Music On' : 'Background Music Off');
     }
   }
@@ -2399,7 +2408,7 @@ export class SpaceUiStore {
     this.applySoundSetting('setEffectsEnabled', value);
     this.patch({ effectsEnabled: value });
     if (persist) {
-      try { localStorage.setItem(EFFECTS_ENABLED_SETTING_KEY, String(value)); } catch { }
+      try { writePreference(EFFECTS_ENABLED_SETTING_KEY, String(value)); } catch { }
       this.showToast(value ? 'Sound Effects On' : 'Sound Effects Off');
     }
   }
@@ -2412,13 +2421,13 @@ export class SpaceUiStore {
     const value = Math.max(50, Math.min(110, Number(fov) || 75));
     this.snapshot.controller?.setFov?.(value);
     this.patch({ fov: value });
-    if (persist) try { localStorage.setItem('space_setting_fov', String(value)); } catch { }
+    if (persist) try { writePreference('space_setting_fov', String(value)); } catch { }
   }
 
   setPerspective(perspective: PlayerPerspective, persist = true): void {
     this.snapshot.controller?.setPerspective?.(perspective, persist);
     this.patch({ perspective });
-    if (persist) try { localStorage.setItem('space_setting_perspective', perspective); } catch { }
+    if (persist) try { writePreference('space_setting_perspective', perspective); } catch { }
   }
 
   setCameraDistance(distance: number, persist = true): void {
@@ -2426,7 +2435,7 @@ export class SpaceUiStore {
     const value = Math.max(min, Math.min(max, Number(distance) || fallback));
     this.snapshot.controller?.setThirdPersonDistance?.(value);
     this.patch({ cameraDistance: value });
-    if (persist) try { localStorage.setItem('space_setting_cam_dist', String(value)); } catch { }
+    if (persist) try { writePreference('space_setting_cam_dist', String(value)); } catch { }
   }
 
   saveScreenshot(): void {
@@ -2447,20 +2456,20 @@ export class SpaceUiStore {
     const value = Math.max(4, Math.min(16, Math.round(Number(distance)) || 8));
     this.snapshot.world?.setRenderDistance?.(value);
     this.patch({ renderDistance: value });
-    if (persist) try { localStorage.setItem('space_setting_render_dist', String(value)); } catch { }
+    if (persist) try { writePreference('space_setting_render_dist', String(value)); } catch { }
   }
 
   setMinimapEnabled(enabled: boolean, persist = true): void {
     const value = this.snapshot.minimap?.setEnabled?.(Boolean(enabled)) ?? Boolean(enabled);
     this.patch({ minimapEnabled: value });
-    if (persist) try { localStorage.setItem('space_setting_minimap', String(value)); } catch { }
+    if (persist) try { writePreference('space_setting_minimap', String(value)); } catch { }
   }
 
   setParticlesEnabled(enabled: boolean, persist = true): void {
     const value = this.particleSystem?.setEnabled?.(Boolean(enabled)) ?? Boolean(enabled);
     this.patch({ particlesEnabled: value });
     if (persist) {
-      try { localStorage.setItem('space_setting_particles', String(value)); } catch { }
+      try { writePreference('space_setting_particles', String(value)); } catch { }
       this.showToast(value ? 'Particle effects enabled' : 'Particle effects disabled');
     }
   }
@@ -2470,7 +2479,7 @@ export class SpaceUiStore {
     const value = this.snapshot.world?.setDistantSurfaceEnabled?.(requested) ?? requested;
     this.patch({ distantSurfaceEnabled: value });
     if (persist && !SPACE_TUTORIAL) {
-      try { localStorage.setItem(DISTANT_SURFACE_ENABLED_SETTING_KEY, String(value)); } catch { }
+      try { writePreference(DISTANT_SURFACE_ENABLED_SETTING_KEY, String(value)); } catch { }
     }
   }
 
@@ -2496,7 +2505,7 @@ export class SpaceUiStore {
   setWorldProjection(mode: WorldProjection, persist = true): void {
     const value = setWorldProjection(mode);
     this.patch({ worldProjection: value });
-    if (persist) try { localStorage.setItem(WORLD_PROJECTION_SETTING_KEY, value); } catch { }
+    if (persist) try { writePreference(WORLD_PROJECTION_SETTING_KEY, value); } catch { }
   }
 
   setDistantSurfaceSetting(
@@ -2510,7 +2519,7 @@ export class SpaceUiStore {
       || normalizeDistantSurfaceSettings(candidate);
     this.patch({ distantSurfaceSettings: value });
     if (persist) {
-      try { localStorage.setItem('space_setting_distant_surface', JSON.stringify(value)); } catch { }
+      try { writePreference('space_setting_distant_surface', JSON.stringify(value)); } catch { }
     }
   }
 
@@ -2521,7 +2530,7 @@ export class SpaceUiStore {
       DEFAULT_DISTANT_SURFACE_SETTINGS,
     ) || normalizeDistantSurfaceSettings(DEFAULT_DISTANT_SURFACE_SETTINGS);
     this.patch({ distantSurfaceSettings: value });
-    try { localStorage.setItem('space_setting_distant_surface', JSON.stringify(value)); } catch { }
+    try { writePreference('space_setting_distant_surface', JSON.stringify(value)); } catch { }
     this.showToast('Distant terrain LOD restored to recommended defaults');
   }
 
@@ -2536,7 +2545,7 @@ export class SpaceUiStore {
         resolutionPixelRatio: this.snapshot.resolutionPixelRatio
       });
     if (persist) {
-      try { localStorage.setItem('space_setting_resolution_scale', mode); } catch { }
+      try { writePreference('space_setting_resolution_scale', mode); } catch { }
     }
   }
 
@@ -2545,7 +2554,7 @@ export class SpaceUiStore {
       ?? Boolean(enabled);
     this.patch({ shadowsEnabled: value });
     if (persist) {
-      try { localStorage.setItem('space_setting_shadows', String(value)); } catch { }
+      try { writePreference('space_setting_shadows', String(value)); } catch { }
       this.showToast(value ? 'Shadows enabled' : 'Shadows disabled');
     }
   }
@@ -2555,7 +2564,7 @@ export class SpaceUiStore {
     const value = normalizeLightingQuality(this.snapshot.sceneRenderer?.setLightingQuality?.(normalized) ?? normalized);
     this.patch({ lightingQuality: value });
     if (persist) {
-      try { localStorage.setItem(LIGHTING_QUALITY_SETTING_KEY, value); } catch { }
+      try { writePreference(LIGHTING_QUALITY_SETTING_KEY, value); } catch { }
       this.showToast(`Lighting quality: ${LIGHTING_PRESETS[value].label}`);
     }
   }
@@ -2581,7 +2590,7 @@ export class SpaceUiStore {
     const shouldApply = (key: string): boolean => {
       if (overwriteExisting || !targetStorage) return true;
       try {
-        return targetStorage.getItem(key) === null;
+        return targetStorage.getItem(spacePreferenceKey(key)) === null;
       } catch {
         return true;
       }
@@ -2589,7 +2598,7 @@ export class SpaceUiStore {
     const writeKey = (key: string, value: string): void => {
       if (!persist || !targetStorage) return;
       try {
-        targetStorage.setItem(key, value);
+        targetStorage.setItem(spacePreferenceKey(key), value);
       } catch { }
     };
 

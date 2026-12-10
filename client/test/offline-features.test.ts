@@ -10,7 +10,9 @@ import ts from 'typescript';
 const featureUrl = new URL('../src/bootstrap/SpaceFeatures.ts', import.meta.url).href;
 const hook = registerHooks({ load(url, context, nextLoad) {
   if (url !== featureUrl && !url.endsWith('.tsx')) return nextLoad(url, context);
-  const source = readFileSync(new URL(url), 'utf8').replaceAll('import.meta.env?.VITE_SPACE_OFFLINE', "'1'");
+  const source = readFileSync(new URL(url), 'utf8')
+    .replaceAll('import.meta.env?.VITE_SPACE_OFFLINE', "'1'")
+    .replaceAll('import.meta.env.DEV', 'false');
   return { format: 'module', shortCircuit: true, source: ts.transpileModule(source, {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText };
@@ -18,9 +20,26 @@ const hook = registerHooks({ load(url, context, nextLoad) {
 after(() => hook.deregister());
 
 const { SPACE_OFFLINE_BUILD, SPACE_HOSTING_UI_ENABLED } = await import('../src/bootstrap/SpaceFeatures.ts');
+const {
+  OFFLINE_DATABASE_NAME,
+  OFFLINE_PREFERENCE_KEY_PREFIX,
+  OFFLINE_SURFACE_CACHE_DATABASE_NAME,
+  spaceDatabaseName,
+  spacePreferenceKey,
+  surfaceCacheDatabaseName,
+} = await import('../src/bootstrap/SpaceStorageNamespace.ts');
+const {
+  GRAPHICS_BENCHMARK_STORAGE_KEY,
+  GRAPHICS_SETTING_STORAGE_KEYS,
+  needsFirstEntryGraphicsBenchmark,
+  readStoredBenchmarkRecord,
+} = await import('../src/engine/render/PerformanceBenchmark.ts');
+const { DEFAULT_LIGHTING_QUALITY } = await import('../src/engine/render/LightingQuality.ts');
+const { DEFAULT_MUSIC_ENABLED } = await import('../src/engine/audio/SoundManager.ts');
+const { DEFAULT_DISTANT_SURFACE_SETTINGS } = await import('@entropydrop/space-engine/render/DistantSurfaceLayer.ts');
 const { SpaceUiStore, spaceUiStore } = await import('../src/ui/react/store/SpaceUiStore.ts');
 const { ONLINE_SPACE_FEATURES, onlineSpaceUrl, onlinePanelSettingsTab } = await import('../src/bootstrap/SpaceSiteLinks.ts');
-const { SpaceApiKeysSettings } = await import('../src/ui/react/components/SimpleModals.tsx');
+const { GlobalSettingsModal, SpaceApiKeysSettings } = await import('../src/ui/react/components/SimpleModals.tsx');
 const { AgentBuildModal } = await import('../src/ui/react/components/AgentBuildModal.tsx');
 const { InventoryModal } = await import('../src/ui/react/components/InventoryModal.tsx');
 const { CodeEditorModal, ApiDocsModal } = await import('../src/ui/react/components/EditorModal.tsx');
@@ -134,4 +153,130 @@ test('every offline online-only feature opens the production Space in the intend
   assert.equal(onlinePanelSettingsTab('character'), 'character');
   assert.equal(onlinePanelSettingsTab('worlds'), 'graphics');
   assert.equal(onlinePanelSettingsTab('unknown'), null);
+});
+
+test('offline build isolates IndexedDB names, preference keys, and renders the 3-world offline switcher', t => {
+  assert.equal(spaceDatabaseName(), OFFLINE_DATABASE_NAME);
+  assert.equal(surfaceCacheDatabaseName(), OFFLINE_SURFACE_CACHE_DATABASE_NAME);
+  assert.equal(spacePreferenceKey('space_palette_colors'), `${OFFLINE_PREFERENCE_KEY_PREFIX}space_palette_colors`);
+
+  const stored = new Map<string, string>([
+    ['space_setting_fov', '99'],
+    ['space_palette_colors', '[]'],
+  ]);
+  const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => { stored.set(key, String(value)); },
+      removeItem: (key: string) => { stored.delete(key); },
+    },
+  });
+  t.after(() => {
+    if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+
+  const store = new SpaceUiStore();
+  store.setFov(88, true);
+  assert.equal(stored.get('space_setting_fov'), '99');
+  assert.equal(stored.get(`${OFFLINE_PREFERENCE_KEY_PREFIX}space_setting_fov`), '88');
+
+  const settingsMarkup = render(GlobalSettingsModal, { activeModal: 'settings' });
+  assert.match(settingsMarkup, /OFFLINE WORLDS/);
+  assert.match(settingsMarkup, /Aether Archipelago/);
+  assert.match(settingsMarkup, /Nature/);
+  assert.match(settingsMarkup, /Copper Metropolis/);
+});
+
+test('offline mode uses identical default settings and first-entry performance calibration logic as online mode', async t => {
+  const stored = new Map<string, string>([
+    // Pre-seed online benchmark & settings to verify offline runs its own calibration cleanly.
+    [GRAPHICS_BENCHMARK_STORAGE_KEY, JSON.stringify({
+      version: 1, completedAt: 1, deviceClass: 'desktop', tier: 'low', score: 10,
+      gpuPassMs: 50, cpuTaskMs: 50, gpuMeasured: true,
+    })],
+    [GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality, 'low'],
+    [GRAPHICS_SETTING_STORAGE_KEYS.renderDistance, '4'],
+  ]);
+  const storage = {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => { stored.set(key, String(value)); },
+    removeItem: (key: string) => { stored.delete(key); },
+  };
+  const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+  t.after(() => {
+    if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+
+  const store = new SpaceUiStore();
+  const initial = store.getSnapshot();
+  assert.equal(initial.fov, 75);
+  assert.equal(initial.perspective, 'first_person');
+  assert.equal(initial.cameraDistance, 4);
+  assert.equal(initial.renderDistance, 12);
+  assert.equal(initial.minimapEnabled, false);
+  assert.equal(initial.particlesEnabled, true);
+  assert.equal(initial.distantSurfaceEnabled, true);
+  assert.deepEqual(initial.distantSurfaceSettings, DEFAULT_DISTANT_SURFACE_SETTINGS);
+  assert.equal(initial.worldProjection, 'torus');
+  assert.equal(initial.resolutionScaleMode, '1');
+  assert.equal(initial.shadowsEnabled, false);
+  assert.equal(initial.lightingQuality, DEFAULT_LIGHTING_QUALITY);
+  assert.equal(initial.musicEnabled, DEFAULT_MUSIC_ENABLED);
+  assert.equal(initial.effectsEnabled, true);
+  assert.equal(initial.graphicsBenchmarkRecord, null);
+  assert.equal(needsFirstEntryGraphicsBenchmark(), true);
+
+  // Run first-entry auto-calibration (no GPU device -> deterministic CPU+environment fallback).
+  let tick = 0;
+  const calibrated = await store.runGraphicsPerformanceBenchmark({
+    force: false,
+    overwriteExisting: false,
+    notify: false,
+    benchmarkOptions: {
+      gpuContext: null,
+      environment: {
+        deviceClass: 'desktop',
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        devicePixelRatio: 1,
+        hardwareConcurrency: 8,
+        deviceMemoryGiB: 16,
+        maxTextureSize: 8192,
+        maxBufferSize: 256 * 1024 * 1024,
+        isFallbackAdapter: false,
+      },
+      isVisible: () => true,
+      now: () => { tick += 0.2; return tick; },
+      yieldToMain: async () => {},
+    },
+  });
+
+  assert.ok(calibrated, 'first offline entry must execute performance calibration');
+  assert.equal(needsFirstEntryGraphicsBenchmark(), false);
+  assert.deepEqual(readStoredBenchmarkRecord(), calibrated.record);
+  assert.equal(store.getSnapshot().lightingQuality, calibrated.preset.lightingQuality);
+  assert.equal(store.getSnapshot().shadowsEnabled, calibrated.preset.shadowsEnabled);
+  assert.equal(store.getSnapshot().renderDistance, calibrated.preset.renderDistance);
+  assert.equal(store.getSnapshot().particlesEnabled, calibrated.preset.particlesEnabled);
+  assert.equal(store.getSnapshot().distantSurfaceEnabled, calibrated.preset.distantSurfaceEnabled);
+
+  // Every calibrated setting & benchmark record is persisted behind the offline prefix,
+  // leaving pre-existing online settings completely untouched.
+  assert.equal(stored.get(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality), 'low');
+  assert.equal(stored.get(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance), '4');
+  assert.equal(
+    stored.get(`${OFFLINE_PREFERENCE_KEY_PREFIX}${GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality}`),
+    calibrated.preset.lightingQuality,
+  );
+  assert.ok(stored.has(`${OFFLINE_PREFERENCE_KEY_PREFIX}${GRAPHICS_BENCHMARK_STORAGE_KEY}`));
+
+  // Second entry skips re-running the benchmark and restores the saved offline record.
+  const secondStore = new SpaceUiStore();
+  assert.deepEqual(secondStore.getSnapshot().graphicsBenchmarkRecord, calibrated.record);
+  assert.equal(await secondStore.runGraphicsPerformanceBenchmark({ force: false }), null);
 });
