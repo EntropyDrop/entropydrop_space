@@ -1,0 +1,567 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { uiStub } from './fixtures.ts';
+import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
+import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
+import {
+  DEFAULT_DISTANT_SURFACE_SETTINGS,
+  normalizeDistantSurfaceSettings,
+  type DistantSurfaceSettings,
+} from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
+import {
+  GRAPHICS_BENCHMARK_STORAGE_KEY,
+  GRAPHICS_BENCHMARK_VERSION,
+  GRAPHICS_SETTING_STORAGE_KEYS,
+  classifyPerformanceTier,
+  computeBenchmarkMetrics,
+  computeEffectiveTargetPixels,
+  measureCpuPerformance,
+  measureWebGpuPerformance,
+  needsFirstEntryGraphicsBenchmark,
+  readStoredBenchmarkRecord,
+  runGraphicsPerformanceBenchmark,
+  saveStoredBenchmarkRecord,
+  selectGraphicsPreset,
+  type BenchmarkEnvironment,
+  type BenchmarkStorageLike,
+  type StoredGraphicsBenchmarkRecord,
+} from '../src/engine/render/PerformanceBenchmark.ts';
+
+function memoryStorage(initial: Record<string, string> = {}): BenchmarkStorageLike & { map: Map<string, string> } {
+  const map = new Map<string, string>(Object.entries(initial));
+  return {
+    map,
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => { map.set(key, String(value)); },
+  };
+}
+
+function makeEnv(overrides: Partial<BenchmarkEnvironment> = {}): BenchmarkEnvironment {
+  return {
+    deviceClass: 'desktop',
+    viewportWidth: 1920,
+    viewportHeight: 1080,
+    devicePixelRatio: 1,
+    hardwareConcurrency: 8,
+    deviceMemoryGiB: 16,
+    maxTextureSize: 8192,
+    maxBufferSize: 256 * 1024 * 1024,
+    isFallbackAdapter: false,
+    ...overrides,
+  };
+}
+
+function createMockGpuDevice(options: {
+  passMs: number;
+  setupValidationError?: boolean;
+  setupOomError?: boolean;
+  submitValidationError?: boolean;
+  pipelineReject?: boolean;
+  clock?: { value: number };
+}) {
+  const clock = options.clock ?? { value: 0 };
+  const destroyed: string[] = [];
+  const scopes: string[] = [];
+  const batchPassCounts: number[] = [];
+  let pendingScopeErrors: Array<{ filter: string; error: Error | null }> = [];
+  let submitCount = 0;
+
+  const device = {
+    limits: {
+      minUniformBufferOffsetAlignment: 256,
+      maxBufferSize: 256 * 1024 * 1024,
+      maxTextureDimension2D: 8192,
+    },
+    pushErrorScope(filter: string) {
+      scopes.push(filter);
+      if (filter === 'out-of-memory' && options.setupOomError && submitCount === 0) {
+        pendingScopeErrors.push({ filter, error: new Error('Simulated OOM') });
+      } else if (filter === 'validation' && options.setupValidationError && submitCount === 0) {
+        pendingScopeErrors.push({ filter, error: new Error('Simulated setup validation error') });
+      } else if (filter === 'validation' && options.submitValidationError && submitCount > 0) {
+        pendingScopeErrors.push({ filter, error: new Error('Simulated submit validation error') });
+      } else {
+        pendingScopeErrors.push({ filter, error: null });
+      }
+    },
+    async popErrorScope() {
+      scopes.pop();
+      const entry = pendingScopeErrors.pop();
+      return entry?.error ?? null;
+    },
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    async createRenderPipelineAsync() {
+      if (options.pipelineReject) throw new Error('Pipeline creation failed');
+      return {};
+    },
+    createTexture: (desc: { label?: string }) => ({
+      createView: () => ({}),
+      destroy: () => destroyed.push(desc.label ?? 'texture'),
+    }),
+    createBuffer: (desc: { label?: string }) => {
+      let mapped = false;
+      return {
+        async mapAsync() { mapped = true; },
+        unmap() { mapped = false; },
+        get mapped() { return mapped; },
+        destroy: () => destroyed.push(desc.label ?? 'buffer'),
+      };
+    },
+    createBindGroup: () => ({}),
+    createCommandEncoder() {
+      let passes = 0;
+      let copied = false;
+      return {
+        beginRenderPass() {
+          passes++;
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            draw() {},
+            end() {},
+          };
+        },
+        copyTextureToBuffer() {
+          copied = true;
+        },
+        finish() {
+          return { passes, copied };
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      submit(buffers: Array<{ passes: number; copied: boolean }>) {
+        submitCount++;
+        const totalPasses = buffers.reduce((sum, item) => sum + item.passes, 0);
+        batchPassCounts.push(totalPasses);
+        for (const item of buffers) {
+          assert.equal(item.copied, true, 'each batch must copy a pixel to force GPU sync');
+        }
+        clock.value += totalPasses * options.passMs;
+      },
+      async onSubmittedWorkDone() {},
+    },
+  };
+
+  return { device, destroyed, scopes, batchPassCounts, clock };
+}
+
+test('first-entry gate runs once on fresh storage and skips on second entry', () => {
+  const storage = memoryStorage();
+  assert.equal(needsFirstEntryGraphicsBenchmark(storage), true);
+  assert.equal(readStoredBenchmarkRecord(storage), null);
+
+  const record: StoredGraphicsBenchmarkRecord = {
+    version: GRAPHICS_BENCHMARK_VERSION,
+    completedAt: Date.now(),
+    deviceClass: 'desktop',
+    tier: 'high',
+    score: 76,
+    gpuPassMs: 2.1,
+    cpuTaskMs: 8.5,
+    gpuMeasured: true,
+  };
+  assert.equal(saveStoredBenchmarkRecord(record, storage), true);
+  assert.equal(needsFirstEntryGraphicsBenchmark(storage), false);
+  assert.deepEqual(readStoredBenchmarkRecord(storage), record);
+
+  // Invalid or stale version records trigger a fresh benchmark.
+  storage.setItem(GRAPHICS_BENCHMARK_STORAGE_KEY, JSON.stringify({ ...record, version: 999 }));
+  assert.equal(needsFirstEntryGraphicsBenchmark(storage), true);
+  storage.setItem(GRAPHICS_BENCHMARK_STORAGE_KEY, '{not-json');
+  assert.equal(needsFirstEntryGraphicsBenchmark(storage), true);
+
+  // If every graphics preference was already saved manually, skip first-entry calibration.
+  const allSaved = memoryStorage({
+    [GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality]: 'high',
+    [GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled]: 'true',
+    [GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale]: '1',
+    [GRAPHICS_SETTING_STORAGE_KEYS.renderDistance]: '10',
+    [GRAPHICS_SETTING_STORAGE_KEYS.particlesEnabled]: 'true',
+    [GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled]: 'true',
+    [GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings]: '{}',
+  });
+  assert.equal(needsFirstEntryGraphicsBenchmark(allSaved), false);
+});
+
+test('desktop presets scale cleanly across low, medium, high, and ultra tiers', () => {
+  const env = makeEnv({ deviceClass: 'desktop', viewportWidth: 1920, viewportHeight: 1080, devicePixelRatio: 1 });
+
+  const ultra = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 0.6, gpuMeasured: true, cpuTaskMs: 5, durationMs: 120, environment: env }),
+    env,
+  );
+  assert.equal(ultra.tier, 'ultra');
+  assert.equal(ultra.lightingQuality, 'ultra');
+  assert.equal(ultra.shadowsEnabled, true);
+  assert.equal(ultra.resolutionScale, '1');
+  assert.equal(ultra.renderDistance, 12);
+  assert.equal(ultra.particlesEnabled, true);
+  assert.equal(ultra.distantSurfaceSettings.subdivisionSizePx2, 48);
+  assert.equal(ultra.distantSurfaceSettings.geometryBudgetMiB, 256);
+
+  const high = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 2.2, gpuMeasured: true, cpuTaskMs: 9, durationMs: 140, environment: env }),
+    env,
+  );
+  assert.equal(high.tier, 'high');
+  assert.equal(high.lightingQuality, 'high');
+  assert.equal(high.shadowsEnabled, true);
+  assert.equal(high.resolutionScale, '1');
+  assert.equal(high.renderDistance, 10);
+
+  const medium = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 6.5, gpuMeasured: true, cpuTaskMs: 18, durationMs: 160, environment: env }),
+    env,
+  );
+  assert.equal(medium.tier, 'medium');
+  assert.equal(medium.lightingQuality, 'medium');
+  assert.equal(medium.shadowsEnabled, false);
+  assert.equal(medium.resolutionScale, '1');
+  assert.equal(medium.renderDistance, 8);
+
+  const low = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 22, gpuMeasured: true, cpuTaskMs: 42, durationMs: 210, environment: env }),
+    env,
+  );
+  assert.equal(low.tier, 'low');
+  assert.equal(low.lightingQuality, 'low');
+  assert.equal(low.shadowsEnabled, false);
+  assert.equal(low.resolutionScale, '0.5');
+  assert.equal(low.renderDistance, 6);
+  assert.equal(low.particlesEnabled, false);
+  assert.equal(low.distantSurfaceSettings.subdivisionSizePx2, 128);
+});
+
+test('mobile presets respect orientation invariance, HiDPI scaling, and memory safety caps', () => {
+  const landscape = makeEnv({
+    deviceClass: 'mobile',
+    viewportWidth: 852,
+    viewportHeight: 393,
+    devicePixelRatio: 3,
+    deviceMemoryGiB: 8,
+  });
+  const portrait = makeEnv({
+    ...landscape,
+    viewportWidth: 393,
+    viewportHeight: 852,
+  });
+  assert.equal(computeEffectiveTargetPixels(landscape), computeEffectiveTargetPixels(portrait));
+
+  const mobileUltra = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 0.7, gpuMeasured: true, cpuTaskMs: 5, durationMs: 110, environment: landscape }),
+    landscape,
+  );
+  assert.equal(mobileUltra.tier, 'ultra');
+  assert.equal(mobileUltra.deviceClass, 'mobile');
+  assert.equal(mobileUltra.lightingQuality, 'high', 'mobile ultra stays cool without desktop-only CinematicEffects');
+  assert.equal(mobileUltra.shadowsEnabled, true);
+  assert.equal(mobileUltra.distantSurfaceSettings.dataBudgetMiB, 256);
+  assert.equal(mobileUltra.distantSurfaceSettings.geometryBudgetMiB, 128);
+
+  const mobileHigh = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 2.5, gpuMeasured: true, cpuTaskMs: 9, durationMs: 130, environment: landscape }),
+    landscape,
+  );
+  assert.equal(mobileHigh.tier, 'high');
+  assert.equal(mobileHigh.lightingQuality, 'medium');
+  assert.equal(mobileHigh.shadowsEnabled, true);
+  assert.equal(mobileHigh.resolutionScale, '0.5', 'HiDPI phones render at 1x CSS pixels by default');
+  assert.equal(mobileHigh.renderDistance, 7);
+
+  const mobileMedium = selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs: 8.5, gpuMeasured: true, cpuTaskMs: 20, durationMs: 150, environment: landscape }),
+    landscape,
+  );
+  assert.equal(mobileMedium.tier, 'medium');
+  assert.equal(mobileMedium.shadowsEnabled, false);
+  assert.equal(mobileMedium.resolutionScale, '0.5');
+  assert.equal(mobileMedium.renderDistance, 6);
+  assert.equal(mobileMedium.distantSurfaceSettings.dataBudgetMiB, 128);
+
+  // 4 GiB Android phone is capped at medium even with fast GPU timing.
+  const tightRamMobile = makeEnv({ ...landscape, deviceMemoryGiB: 4 });
+  assert.equal(
+    classifyPerformanceTier({ score: 92, gpuMeasured: true }, tightRamMobile),
+    'medium',
+  );
+
+  // 2 GiB device or fallback software adapter always lands on low.
+  const tinyRamMobile = makeEnv({ ...landscape, deviceMemoryGiB: 2 });
+  const lowMobile = selectGraphicsPreset({ score: 16, targetPixels: computeEffectiveTargetPixels(tinyRamMobile), gpuMeasured: true }, tinyRamMobile);
+  assert.equal(lowMobile.tier, 'low');
+  assert.equal(lowMobile.lightingQuality, 'low');
+  assert.equal(lowMobile.resolutionScale, '0.25');
+  assert.equal(lowMobile.renderDistance, 4);
+  assert.equal(lowMobile.particlesEnabled, false);
+  assert.equal(lowMobile.distantSurfaceSettings.dataBudgetMiB, 64);
+
+  const fallbackDesktop = makeEnv({ isFallbackAdapter: true });
+  assert.equal(classifyPerformanceTier({ score: 99, gpuMeasured: true }, fallbackDesktop), 'low');
+});
+
+test('WebGPU micro-benchmark adapts batch size, cleans up resources, and handles error scopes safely', async () => {
+  const fast = createMockGpuDevice({ passMs: 1.5 });
+  const fastResult = await measureWebGpuPerformance(fast.device, {
+    isVisible: () => true,
+    now: () => fast.clock.value,
+    yieldToMain: async () => {},
+  });
+  assert.equal(fastResult.measured, true);
+  assert.ok(Math.abs(fastResult.gpuPassMs - 1.5) < 0.01);
+  assert.equal(fast.scopes.length, 0, 'all WebGPU error scopes must be popped');
+  assert.ok(fast.batchPassCounts.some(count => count > 1), 'fast GPUs should batch multiple passes');
+  assert.ok(fast.destroyed.includes('Space.PerfBench.Color'));
+  assert.ok(fast.destroyed.includes('Space.PerfBench.Depth'));
+  assert.ok(fast.destroyed.includes('Space.PerfBench.Uniforms'));
+  assert.ok(fast.destroyed.includes('Space.PerfBench.Readback'));
+
+  // Slow GPU uses single-pass batches so startup never stalls.
+  const slow = createMockGpuDevice({ passMs: 60 });
+  const slowResult = await measureWebGpuPerformance(slow.device, {
+    isVisible: () => true,
+    now: () => slow.clock.value,
+    yieldToMain: async () => {},
+  });
+  assert.equal(slowResult.measured, true);
+  assert.ok(Math.abs(slowResult.gpuPassMs - 60) < 0.01);
+  assert.ok(slow.batchPassCounts.every(count => count === 1));
+  assert.equal(slow.scopes.length, 0);
+
+  // Setup OOM / validation error / pipeline reject / submit validation error all fail safely.
+  for (const failure of [
+    { setupOomError: true },
+    { setupValidationError: true },
+    { pipelineReject: true },
+    { submitValidationError: true },
+  ]) {
+    const mock = createMockGpuDevice({ passMs: 2, ...failure });
+    const result = await measureWebGpuPerformance(mock.device, {
+      isVisible: () => true,
+      now: () => mock.clock.value,
+      yieldToMain: async () => {},
+    });
+    assert.equal(result.measured, false);
+    assert.equal(mock.scopes.length, 0, 'error scopes must drain on every failure path');
+  }
+
+  // Hidden tab skips GPU timing so throttled background scheduling cannot corrupt scores.
+  const hidden = createMockGpuDevice({ passMs: 2 });
+  const hiddenResult = await measureWebGpuPerformance(hidden.device, {
+    isVisible: () => false,
+    now: () => hidden.clock.value,
+    yieldToMain: async () => {},
+  });
+  assert.equal(hiddenResult.measured, false);
+  assert.equal(hidden.batchPassCounts.length, 0);
+});
+
+test('CPU micro-benchmark produces finite positive timing and pauses/resumes renderer cleanly', async () => {
+  const cpu = measureCpuPerformance();
+  assert.ok(Number.isFinite(cpu.cpuTaskMs) && cpu.cpuTaskMs > 0);
+  assert.ok(Number.isFinite(cpu.checksum));
+
+  const pauseEvents: boolean[] = [];
+  const mock = createMockGpuDevice({ passMs: 1.2 });
+  const result = await runGraphicsPerformanceBenchmark({
+    gpuContext: {
+      device: mock.device,
+      maxTextureSize: 8192,
+      setBenchmarkPaused: paused => pauseEvents.push(paused),
+    },
+    environment: makeEnv({ deviceClass: 'desktop' }),
+    isVisible: () => true,
+    now: () => {
+      mock.clock.value += 0.25;
+      return mock.clock.value;
+    },
+    yieldToMain: async () => {},
+  });
+  assert.deepEqual(pauseEvents, [true, false]);
+  assert.equal(result.metrics.gpuMeasured, true);
+  assert.equal(result.record.version, GRAPHICS_BENCHMARK_VERSION);
+  assert.ok(result.metrics.score >= 0 && result.metrics.score <= 100);
+});
+
+test('SpaceUiStore runs benchmark on first entry, skips on second entry, preserves existing user preferences, and supports forced re-run', async t => {
+  const storage = memoryStorage();
+  const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+  t.after(() => {
+    if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage);
+    else delete (globalThis as any).localStorage;
+  });
+
+  let appliedLighting = 'medium';
+  let appliedShadows = false;
+  let appliedScale = 1;
+  let appliedRenderDistance = 8;
+  let appliedParticles = true;
+  let appliedDistantEnabled = true;
+  let appliedDistantSettings: DistantSurfaceSettings = { ...DEFAULT_DISTANT_SURFACE_SETTINGS };
+  let benchmarkPauseCount = 0;
+
+  const mockGpu = createMockGpuDevice({ passMs: 0.7 });
+  const createStoreHost = () => {
+    const store = new SpaceUiStore();
+    const toasts: string[] = [];
+    t.mock.method(store, 'showToast', (msg: string) => { toasts.push(msg); });
+    store.setWorld(uiStub('world', {
+      renderDistance: appliedRenderDistance,
+      distantSurface: { isEnabled: () => appliedDistantEnabled },
+      setRenderDistance(distance: number) { appliedRenderDistance = distance; },
+      setDistantSurfaceEnabled(enabled: boolean) { return appliedDistantEnabled = enabled; },
+      getDistantSurfaceSettings: () => appliedDistantSettings,
+      setDistantSurfaceSettings(value: Partial<DistantSurfaceSettings>) {
+        return appliedDistantSettings = normalizeDistantSurfaceSettings(value);
+      },
+    }));
+    store.setSceneRenderer(uiStub('sceneRenderer', {
+      setLightingQuality(quality) { appliedLighting = quality; return quality; },
+      getLightingQuality: () => appliedLighting as any,
+      setShadowsEnabled(enabled) { appliedShadows = enabled; return enabled; },
+      getShadowsEnabled: () => appliedShadows,
+      setResolutionScale(scale) {
+        appliedScale = typeof scale === 'number' ? scale : 1;
+        return { mode: 'fixed', scale: appliedScale, fixedScale: appliedScale, targetFps: appliedLighting === 'ultra' ? 60 : 120, effectivePixelRatio: appliedScale };
+      },
+      getResolutionScaleState: () => ({
+        mode: 'fixed', scale: appliedScale, fixedScale: appliedScale, targetFps: appliedLighting === 'ultra' ? 60 : 120, effectivePixelRatio: appliedScale,
+      }),
+      getPerformanceBenchmarkContext: () => ({
+        device: mockGpu.device,
+        maxTextureSize: 8192,
+        setBenchmarkPaused: paused => { if (paused) benchmarkPauseCount++; },
+      }),
+    }));
+    store.setParticleSystem({
+      setEnabled(enabled: boolean) { return appliedParticles = enabled; },
+    });
+    return { store, toasts };
+  };
+
+  // First entry: fresh storage runs benchmark and applies desktop ultra preset silently.
+  const first = createStoreHost();
+  const firstResult = await first.store.runGraphicsPerformanceBenchmark({
+    storage,
+    benchmarkOptions: {
+      environment: makeEnv({ deviceClass: 'desktop', viewportWidth: 1920, viewportHeight: 1080, devicePixelRatio: 1 }),
+      isVisible: () => true,
+      now: () => { mockGpu.clock.value += 0.1; return mockGpu.clock.value; },
+      yieldToMain: async () => {},
+    },
+  });
+  assert.ok(firstResult, 'first entry must execute the performance benchmark');
+  assert.equal(firstResult.preset.tier, 'ultra');
+  assert.equal(appliedLighting, 'ultra');
+  assert.equal(appliedShadows, true);
+  assert.equal(appliedScale, 1);
+  assert.equal(appliedRenderDistance, 12);
+  assert.equal(appliedParticles, true);
+  assert.equal(appliedDistantSettings.subdivisionSizePx2, 48);
+  assert.equal(first.toasts.length, 0, 'first-entry auto calibration must not spam toasts');
+  assert.equal(storage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality), 'ultra');
+  assert.equal(storage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled), 'true');
+  assert.equal(storage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance), '12');
+  assert.ok(readStoredBenchmarkRecord(storage), 'benchmark record must be saved');
+  assert.equal(benchmarkPauseCount, 1);
+
+  // User later customizes lighting to low.
+  first.store.setLightingQuality('low');
+  assert.equal(storage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality), 'low');
+
+  // Second entry: skips benchmark completely and preserves user's saved settings.
+  const second = createStoreHost();
+  const secondResult = await second.store.runGraphicsPerformanceBenchmark({ storage });
+  assert.equal(secondResult, null, 'second entry must skip the performance benchmark');
+  assert.equal(benchmarkPauseCount, 1, 'second entry must not run the GPU benchmark');
+  assert.equal(second.store.getSnapshot().lightingQuality, 'low');
+  assert.equal(second.store.getSnapshot().graphicsBenchmarkRecord?.tier, 'ultra');
+
+  // Partial existing preference before first benchmark: preserves the explicit setting.
+  const partialStorage = memoryStorage({
+    [GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality]: 'medium',
+  });
+  const third = createStoreHost();
+  const slowGpu = createMockGpuDevice({ passMs: 30 });
+  const partialResult = await third.store.runGraphicsPerformanceBenchmark({
+    storage: partialStorage,
+    benchmarkOptions: {
+      gpuContext: { device: slowGpu.device, maxTextureSize: 8192 },
+      environment: makeEnv({ deviceClass: 'mobile', viewportWidth: 800, viewportHeight: 360, devicePixelRatio: 2 }),
+      isVisible: () => true,
+      now: () => { slowGpu.clock.value += 0.5; return slowGpu.clock.value; },
+      yieldToMain: async () => {},
+    },
+  });
+  assert.ok(partialResult);
+  assert.equal(partialResult.preset.tier, 'low');
+  assert.equal(partialStorage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality), 'medium', 'pre-existing user setting must not be overwritten on first-entry calibration');
+  assert.equal(partialStorage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale), '0.25');
+  assert.equal(partialStorage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance), '4');
+
+  // Manual re-run from Settings forces test, overwrites settings, and shows a single summary toast.
+  const forcedResult = await third.store.runGraphicsPerformanceBenchmark({
+    force: true,
+    overwriteExisting: true,
+    notify: true,
+    storage: partialStorage,
+    benchmarkOptions: {
+      gpuContext: { device: slowGpu.device, maxTextureSize: 8192 },
+      environment: makeEnv({ deviceClass: 'mobile', viewportWidth: 800, viewportHeight: 360, devicePixelRatio: 2 }),
+      isVisible: () => true,
+      now: () => { slowGpu.clock.value += 0.5; return slowGpu.clock.value; },
+      yieldToMain: async () => {},
+    },
+  });
+  assert.ok(forcedResult);
+  assert.equal(partialStorage.getItem(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality), 'low');
+  assert.equal(third.toasts.length, 1);
+  assert.match(third.toasts[0], /Performance test: Low/);
+});
+
+test('SceneRenderer pauses regular rendering while benchmark is active and exposes GPU context', () => {
+  const renderer = Object.create(SceneRenderer.prototype) as SceneRenderer;
+  const fakeDevice = { id: 'gpu-device' };
+  const fakeAdapter = { info: { isFallbackAdapter: false } };
+  renderer.renderer = { backend: { device: fakeDevice, adapter: fakeAdapter }, maxTextureSize: 8192 } as any;
+  let renderedFrames = 0;
+  (renderer as any).updateAdaptiveResolution = () => {};
+  (renderer as any).renderFrame = () => { renderedFrames++; };
+
+  const ctx = renderer.getPerformanceBenchmarkContext();
+  assert.equal(ctx.device, fakeDevice);
+  assert.equal(ctx.adapter, fakeAdapter);
+  assert.equal(ctx.maxTextureSize, 8192);
+
+  renderer.render();
+  assert.equal(renderedFrames, 1);
+
+  ctx.setBenchmarkPaused?.(true);
+  renderer.render();
+  assert.equal(renderedFrames, 1, 'live frames must pause while benchmark owns the GPU queue');
+
+  // Clean screenshots and terrain prep still work if explicitly requested.
+  renderer.render(true);
+  assert.equal(renderedFrames, 2);
+
+  ctx.setBenchmarkPaused?.(false);
+  renderer.render();
+  assert.equal(renderedFrames, 3);
+});
+
+test('game entry flows wire first-entry calibration while dev offline benchmarks remain deterministic', () => {
+  const mainSource = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const devOfflineSource = readFileSync(new URL('../src/dev/OfflineEntry.ts', import.meta.url), 'utf8');
+  const modalsSource = readFileSync(new URL('../src/ui/react/components/SimpleModals.tsx', import.meta.url), 'utf8');
+
+  const callMatches = mainSource.match(/await game\.ensureFirstEntryGraphicsCalibration\(reportProgress\);/g) ?? [];
+  assert.equal(callMatches.length, 3, 'Tutorial, Offline, and Online entry flows must run first-entry calibration');
+  assert.doesNotMatch(devOfflineSource, /ensureFirstEntryGraphicsCalibration|runGraphicsPerformanceBenchmark/);
+  assert.match(modalsSource, /id="setting-perf-benchmark-btn"/);
+  assert.match(modalsSource, /Auto-Detect Graphics/);
+});

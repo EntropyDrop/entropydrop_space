@@ -5,6 +5,7 @@ import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_TUTORIAL } from '.
 import { OnlineSpaceNotice } from './OnlineSpaceNotice.tsx';
 import { CharacterSkinPreview } from './CharacterSkinPreview.tsx';
 import { LIGHTING_PRESETS, LIGHTING_QUALITY_LEVELS } from '../../../engine/render/LightingQuality.ts';
+import { formatPerformanceTierLabel } from '../../../engine/render/PerformanceBenchmark.ts';
 import type { SpaceApiKeyRecord, SpaceApiUsage } from '../../../bootstrap/SpaceApiKeyClient.ts';
 import {
   DISTANT_SURFACE_SETTING_LIMITS,
@@ -255,7 +256,7 @@ function OnlineSpaceApiKeysSettings() {
 
 export function GlobalSettingsModal() {
   const state = useSpaceUiFields(
-    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
+    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'graphicsBenchmarkRecord', 'graphicsBenchmarkRunning', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
   );
   const [tab, setTab] = React.useState<'character' | 'graphics' | 'sound' | 'api'>(() =>
     onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel')) || 'character');
@@ -431,6 +432,30 @@ export function GlobalSettingsModal() {
             <div className="settings-section">
               <div className="settings-section-title">PERFORMANCE</div>
               <div className="settings-desc">Quality settings: left for better performance, right for more detail and effects.</div>
+              <div className="settings-row">
+                <div className="settings-label-group">
+                  <span className="settings-label">Auto-Detect Graphics</span>
+                  <span className="settings-desc" id="setting-perf-benchmark-desc" role="status">
+                    {state.graphicsBenchmarkRunning
+                      ? 'Running GPU and CPU performance test…'
+                      : state.graphicsBenchmarkRecord
+                        ? `Last test: ${formatPerformanceTierLabel(state.graphicsBenchmarkRecord.tier)} (${state.graphicsBenchmarkRecord.score}/100 · ${state.graphicsBenchmarkRecord.deviceClass === 'mobile' ? 'Mobile' : 'PC'}) · re-run to apply recommended defaults.`
+                        : 'Run a short GPU and CPU test to apply recommended rendering defaults for this device.'}
+                  </span>
+                </div>
+                <div className="settings-control-group">
+                  <button
+                    id="setting-perf-benchmark-btn"
+                    type="button"
+                    className="segment-btn"
+                    aria-describedby="setting-perf-benchmark-desc"
+                    disabled={state.graphicsBenchmarkRunning}
+                    onClick={() => void spaceUiStore.runGraphicsPerformanceBenchmark({ force: true, overwriteExisting: true, notify: true })}
+                  >
+                    {state.graphicsBenchmarkRunning ? 'Testing…' : 'Run Test'}
+                  </button>
+                </div>
+              </div>
               {import.meta.env.DEV && <div className="settings-row">
                 <div className="settings-label-group"><span className="settings-label">Frame Diagnostics</span><span className="settings-desc">Temporary render isolation switches, CPU/GPU timing and whole-frame draw counts. Does not edit the world or save preferences.</span></div>
                 <button className="segment-btn" onClick={async () => {

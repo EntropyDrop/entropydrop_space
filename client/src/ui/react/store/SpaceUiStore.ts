@@ -71,6 +71,19 @@ import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, LIGHTING_QUALITY_SETTING_KEY,
   normalizeLightingQuality, type LightingQuality,
 } from '../../../engine/render/LightingQuality.ts';
+import {
+  GRAPHICS_SETTING_STORAGE_KEYS,
+  formatPerformanceTierLabel,
+  needsFirstEntryGraphicsBenchmark,
+  readStoredBenchmarkRecord,
+  runGraphicsPerformanceBenchmark,
+  saveStoredBenchmarkRecord,
+  type BenchmarkStorageLike,
+  type GraphicsBenchmarkResult,
+  type GraphicsPreset,
+  type RunGraphicsBenchmarkOptions,
+  type StoredGraphicsBenchmarkRecord,
+} from '../../../engine/render/PerformanceBenchmark.ts';
 import { entityDisplayName, entityRunStatus } from '../utils/entityNameplate.ts';
 import type { SpaceHostingList, SpaceEntityHostingStatus } from '../../../bootstrap/SpaceEntityClient.ts';
 import { networkTraffic, type NetworkRates } from '../../../bootstrap/NetworkTraffic.ts';
@@ -333,6 +346,8 @@ export interface SpaceUiSnapshot {
   resolutionTargetFps: number;
   shadowsEnabled: boolean;
   lightingQuality: LightingQuality;
+  graphicsBenchmarkRecord: StoredGraphicsBenchmarkRecord | null;
+  graphicsBenchmarkRunning: boolean;
   skinWarning: string | null;
   currentSkin: { url: string; model: 'strong' | 'slim' } | null;
   apiWorldId: string | null;
@@ -548,6 +563,8 @@ export class SpaceUiStore {
     resolutionTargetFps: 120,
     shadowsEnabled: false,
     lightingQuality: DEFAULT_LIGHTING_QUALITY,
+    graphicsBenchmarkRecord: readStoredBenchmarkRecord(),
+    graphicsBenchmarkRunning: false,
     skinWarning: null,
     currentSkin: null,
     apiWorldId: null,
@@ -2344,6 +2361,7 @@ export class SpaceUiStore {
       minimapEnabled: minimap?.isEnabled?.() ?? this.snapshot.minimapEnabled,
       shadowsEnabled: sceneRenderer?.getShadowsEnabled?.() ?? this.snapshot.shadowsEnabled,
       lightingQuality: sceneRenderer?.getLightingQuality?.() ?? this.snapshot.lightingQuality,
+      graphicsBenchmarkRecord: readStoredBenchmarkRecord() ?? this.snapshot.graphicsBenchmarkRecord,
       worldProjection: getWorldProjection(),
       ...resolution,
       musicEnabled,
@@ -2539,6 +2557,138 @@ export class SpaceUiStore {
     if (persist) {
       try { localStorage.setItem(LIGHTING_QUALITY_SETTING_KEY, value); } catch { }
       this.showToast(`Lighting quality: ${LIGHTING_PRESETS[value].label}`);
+    }
+  }
+
+  applyGraphicsPreset(
+    preset: GraphicsPreset,
+    options: {
+      overwriteExisting?: boolean;
+      persist?: boolean;
+      storage?: BenchmarkStorageLike | null;
+    } = {},
+  ): void {
+    const overwriteExisting = options.overwriteExisting === true;
+    const persist = options.persist !== false;
+    let targetStorage: BenchmarkStorageLike | null = options.storage ?? null;
+    if (options.storage === undefined) {
+      try {
+        targetStorage = typeof localStorage === 'undefined' ? null : localStorage;
+      } catch {
+        targetStorage = null;
+      }
+    }
+    const shouldApply = (key: string): boolean => {
+      if (overwriteExisting || !targetStorage) return true;
+      try {
+        return targetStorage.getItem(key) === null;
+      } catch {
+        return true;
+      }
+    };
+    const writeKey = (key: string, value: string): void => {
+      if (!persist || !targetStorage) return;
+      try {
+        targetStorage.setItem(key, value);
+      } catch { }
+    };
+
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality)) {
+      this.setLightingQuality(preset.lightingQuality, false);
+      writeKey(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality, this.snapshot.lightingQuality);
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled)) {
+      this.setShadowsEnabled(preset.shadowsEnabled, false);
+      writeKey(GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled, String(this.snapshot.shadowsEnabled));
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale)) {
+      this.setResolutionScale(preset.resolutionScale, false);
+      const persistedScale = this.snapshot.resolutionScaleMode === 'auto'
+        ? preset.resolutionScale
+        : this.snapshot.resolutionScaleMode;
+      writeKey(GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale, persistedScale);
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.particlesEnabled)) {
+      this.setParticlesEnabled(preset.particlesEnabled, false);
+      writeKey(GRAPHICS_SETTING_STORAGE_KEYS.particlesEnabled, String(this.snapshot.particlesEnabled));
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance)) {
+      const clampedDistance = Math.max(4, Math.min(16, Math.round(Number(preset.renderDistance)) || 8));
+      if (!SPACE_TUTORIAL) {
+        this.setRenderDistance(clampedDistance, false);
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance, String(this.snapshot.renderDistance));
+      } else {
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance, String(clampedDistance));
+      }
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled)) {
+      const requested = Boolean(preset.distantSurfaceEnabled);
+      if (!SPACE_TUTORIAL) {
+        this.setDistantSurfaceEnabled(requested, false);
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled, String(this.snapshot.distantSurfaceEnabled));
+      } else {
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled, String(requested));
+      }
+    }
+    if (shouldApply(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings)) {
+      const normalized = normalizeDistantSurfaceSettings(preset.distantSurfaceSettings);
+      if (!SPACE_TUTORIAL) {
+        const applied = this.snapshot.world?.setDistantSurfaceSettings?.(normalized) || normalized;
+        this.patch({ distantSurfaceSettings: applied });
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings, JSON.stringify(applied));
+      } else {
+        writeKey(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings, JSON.stringify(normalized));
+      }
+    }
+  }
+
+  async runGraphicsPerformanceBenchmark(options: {
+    force?: boolean;
+    overwriteExisting?: boolean;
+    notify?: boolean;
+    storage?: BenchmarkStorageLike | null;
+    benchmarkOptions?: RunGraphicsBenchmarkOptions;
+    onProgress?: (stage: 'gpu' | 'cpu' | 'apply') => void;
+  } = {}): Promise<GraphicsBenchmarkResult | null> {
+    if (this.snapshot.graphicsBenchmarkRunning) return null;
+    const force = options.force === true;
+    const storageArg = options.storage;
+    if (!force && !needsFirstEntryGraphicsBenchmark(storageArg)) {
+      const stored = readStoredBenchmarkRecord(storageArg);
+      if (stored && stored !== this.snapshot.graphicsBenchmarkRecord) {
+        this.patch({ graphicsBenchmarkRecord: stored });
+      }
+      return null;
+    }
+
+    this.patch({ graphicsBenchmarkRunning: true });
+    try {
+      const gpuContext = options.benchmarkOptions?.gpuContext
+        ?? this.snapshot.sceneRenderer?.getPerformanceBenchmarkContext?.()
+        ?? null;
+      const result = await runGraphicsPerformanceBenchmark({
+        ...options.benchmarkOptions,
+        gpuContext,
+        onProgress: options.onProgress ?? options.benchmarkOptions?.onProgress,
+      });
+      this.applyGraphicsPreset(result.preset, {
+        overwriteExisting: options.overwriteExisting ?? force,
+        persist: true,
+        storage: storageArg,
+      });
+      saveStoredBenchmarkRecord(result.record, storageArg);
+      this.patch({ graphicsBenchmarkRecord: result.record });
+      if (options.notify) {
+        const tierLabel = formatPerformanceTierLabel(result.preset.tier);
+        const lightingLabel = LIGHTING_PRESETS[this.snapshot.lightingQuality].label;
+        this.showToast(
+          `Performance test: ${tierLabel} (${result.metrics.score}/100) · ${lightingLabel} lighting, ${this.snapshot.resolutionScaleMode}× scale`,
+          { durationMs: 4200 },
+        );
+      }
+      return result;
+    } finally {
+      this.patch({ graphicsBenchmarkRunning: false });
     }
   }
 

@@ -48,6 +48,7 @@ import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, normalizeLightingQuality,
   type LightingQuality,
 } from './LightingQuality.ts';
+import type { GpuBenchmarkContext } from './PerformanceBenchmark.ts';
 
 import { SelectionOutlineGeometry, createSelectionOutlineMaterial, createSelectionOutline, updateSelectionOutlineGeometry } from '@entropydrop/space-engine/render/SelectionOutline.ts';
 import { COMPONENT_OUTLINE_COLORS } from '@entropydrop/space-engine/render/ComponentOutlineColors.ts';
@@ -205,6 +206,7 @@ export class SceneRenderer {
   private readonly sceneMsaaSamples: number;
   private warmedPipelineKey = '';
   private pipelineWarmupInFlight = false;
+  private benchmarkPaused = false;
   private readonly lastShadowCamera = new THREE.Vector3(NaN, NaN, NaN);
   private lastShadowCameraTime = 0;
   private smoothedCameraSpeed = 0;
@@ -2568,7 +2570,20 @@ export class SceneRenderer {
     this.render(false, true);
   }
 
+  getPerformanceBenchmarkContext(): GpuBenchmarkContext {
+    const backend = (this.renderer as any)?.backend;
+    return {
+      device: backend?.device,
+      adapter: backend?.adapter,
+      maxTextureSize: this.renderer?.maxTextureSize,
+      setBenchmarkPaused: (paused: boolean) => {
+        this.benchmarkPaused = Boolean(paused);
+      },
+    };
+  }
+
   render(cleanScreenshot = false, preparingTerrain = false) {
+    if (!cleanScreenshot && !preparingTerrain && this.benchmarkPaused) return;
     if (!preparingTerrain) this.updateAdaptiveResolution();
     this.shadowDecisionPending = true;
     try {

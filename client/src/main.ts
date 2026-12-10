@@ -3,6 +3,7 @@ import { SpaceEntryError, type SpaceEntryAuth } from './bootstrap/SpaceEntryAuth
 import { DEFAULT_PLAYER_SKIN_URL } from './bootstrap/SpaceBootstrap.ts';
 import * as THREE from 'three';
 import { SceneRenderer } from './engine/render/SceneRenderer.ts';
+import { needsFirstEntryGraphicsBenchmark } from './engine/render/PerformanceBenchmark.ts';
 import { World } from '@entropydrop/space-engine/voxel/World.ts';
 import { worldEditStorageKey } from '@entropydrop/space-engine/voxel/WorldEditPersistence.ts';
 import type { PlayerPhysics } from '@entropydrop/space-engine/physics/PlayerPhysics.ts';
@@ -430,6 +431,22 @@ class Game {
     return spawnAdjusted;
   }
 
+  async ensureFirstEntryGraphicsCalibration(
+    reportProgress?: (value: number, message: string) => void,
+  ) {
+    if (!needsFirstEntryGraphicsBenchmark()) return;
+    reportProgress?.(92, 'Running quick graphics performance test…');
+    try {
+      await this.uiStore.runGraphicsPerformanceBenchmark({
+        force: false,
+        overwriteExisting: false,
+        notify: false,
+      });
+    } catch (error) {
+      console.warn('First-entry graphics performance test failed; keeping default settings.', error);
+    }
+  }
+
   async preloadInitialTerrain(
     reportProgress?: (value: number, message: string) => void,
   ) {
@@ -750,6 +767,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
         const game = new Game(session, backpackStorage, await loadGamePhysics(), false, { storage, level });
         if (import.meta.env.DEV) (window as any).game = game;
         await game.sceneRenderer.ready;
+        await game.ensureFirstEntryGraphicsCalibration(reportProgress);
         await game.preloadInitialTerrain(reportProgress);
         reportProgress(98, 'Preparing tutorial rendering…');
         await game.sceneRenderer.prepareInitialTerrainPipelines();
@@ -769,6 +787,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       enterOfflineSpace(async (session, storage, reportProgress) => {
         const game = new Game(session, storage, await loadGamePhysics());
         await game.sceneRenderer.ready;
+        await game.ensureFirstEntryGraphicsCalibration(reportProgress);
         await game.preloadInitialTerrain(reportProgress);
         reportProgress(98, 'Preparing character animations…');
         await game.sceneRenderer.preparePlayerPipelines();
@@ -794,6 +813,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       const [persistentStorage, createPhysics] = await Promise.all([createSpacePersistentStorage(), loadGamePhysics()]);
       const game = new Game(session, persistentStorage, createPhysics);
       await game.sceneRenderer.ready;
+      await game.ensureFirstEntryGraphicsCalibration(reportProgress);
       // Distant terrain manifests, cache reads and downloads overlap the near
       // AOI; its loading frames and shader preparation follow the near AOI.
       const nearTerrain = game.preloadInitialTerrain(reportProgress);

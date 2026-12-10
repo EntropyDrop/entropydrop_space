@@ -131,6 +131,7 @@ export type UiContraptionManager = Pick<ContraptionManager,
 export type UiSceneRenderer = Pick<SceneRenderer,
   'captureCleanScreenshotPng'
   | 'getLightingQuality'
+  | 'getPerformanceBenchmarkContext'
   | 'getResolutionScaleState'
   | 'getShadowsEnabled'
   | 'onEntityPreviewNodeSelect'
