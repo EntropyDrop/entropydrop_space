@@ -12,16 +12,22 @@ import { emissiveVoxelMaterialId, metalVoxelMaterialId } from '@entropydrop/spac
 import { checkSpaceDevice, SpaceEntryError } from '../src/bootstrap/SpaceEntryAuth.ts';
 import {
   canRequestLandscapeOrientationLock,
+  clampAdaptiveJoystickCenter,
   computeJoystickAxes,
   extractEntityInputCodes,
   formatInputCodeLabel,
   isPortraitViewport,
   isTouchCapableDevice,
+  normalizeSavedJoystickPosition,
+  readStoredJoystickPosition,
   requestLandscapeOrientationLock,
   requiresLandscapeOrientation,
+  resolveSavedJoystickCenter,
   resolveTouchControlsActive,
+  saveJoystickPosition,
   TOUCH_GIZMO_PICK_SCALE,
 } from '../src/engine/controls/MobileInput.ts';
+import { homePageUrl } from '../src/bootstrap/SpaceSiteLinks.ts';
 import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
 import { TransformGizmo } from '../src/engine/render/TransformGizmo.ts';
 import {
@@ -1016,4 +1022,216 @@ test('mobile mode disables Code Editor and Tutorial entry with clear PC recommen
 
   const pauseMarkup = renderToStaticMarkup(React.createElement(PauseScreen));
   assert.match(pauseMarkup, /id="tutorial-btn"[^>]*is-pc-only[^>]*>Tutorial \(PC\)</);
+});
+
+test('adaptive left-half joystick anchors at touchstart center, clamps near viewport edges, and yields to left-half 3D gizmos', t => {
+  const prevSnapshot = spaceUiStore.getSnapshot();
+  t.after(() => {
+    (spaceUiStore as any).patch({
+      touchMode: prevSnapshot.touchMode,
+      touchControlsPreference: prevSnapshot.touchControlsPreference,
+      hasStarted: prevSnapshot.hasStarted,
+      activeModal: prevSnapshot.activeModal,
+      mobileMenuOpen: prevSnapshot.mobileMenuOpen,
+      mobileToolDrawerOpen: prevSnapshot.mobileToolDrawerOpen,
+    });
+  });
+
+  // 1. Interior touches (including near the 50% midline) keep exact touchstart coordinates as joystick center.
+  const bounds = { viewportWidth: 844, viewportHeight: 390, joystickSize: 94, edgePadding: 8 };
+  assert.deepEqual(clampAdaptiveJoystickCenter(180, 210, bounds), { x: 180, y: 210 });
+  assert.deepEqual(clampAdaptiveJoystickCenter(410, 195, bounds), { x: 410, y: 195 });
+
+  // Outer-bezel touches clamp so the full ring stays visible inside the viewport.
+  assert.deepEqual(clampAdaptiveJoystickCenter(12, 10, bounds), { x: 55, y: 55 });
+  assert.deepEqual(clampAdaptiveJoystickCenter(200, 385, bounds), { x: 200, y: 335 });
+
+  // 2. TouchControls renders the adaptive left-half capture zone and disables it while menu/drawer overlays are open.
+  spaceUiStore.setTouchControlsState(true, 'on');
+  spaceUiStore.startGame(false);
+  (spaceUiStore as any).patch({ mobileMenuOpen: false, mobileToolDrawerOpen: false });
+  const activeMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.match(activeMarkup, /id="touch-joystick-zone"[^>]*class="touch-joystick-zone"[^>]*role="application"/);
+  assert.match(activeMarkup, /id="touch-joystick"[^>]*aria-hidden="true"/);
+
+  (spaceUiStore as any).patch({ mobileMenuOpen: true });
+  const menuOpenMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.match(menuOpenMarkup, /id="touch-joystick-zone"[^>]*is-disabled/);
+
+  (spaceUiStore as any).patch({ mobileMenuOpen: false, mobileToolDrawerOpen: true });
+  const drawerOpenMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.match(drawerOpenMarkup, /id="touch-joystick-zone"[^>]*is-disabled/);
+
+  // 3. CSS covers the left half at z-index 5 (above canvas 1, below nameplates 10 / HUD 46+) and floats the active joystick at touch coordinates.
+  const css = readClientStyleCss();
+  const layerMatch = css.match(/\.touch-controls-layer\s*\{([^}]*)\}/);
+  assert.ok(layerMatch, 'expected .touch-controls-layer rule');
+  assert.doesNotMatch(layerMatch[1], /z-index:/, 'touch-controls-layer must not create a stacking context trapping touch-joystick-zone above nameplates');
+  assert.doesNotMatch(layerMatch[1], /position:\s*fixed/, 'position: fixed without z-index creates a stacking context at level 0 behind #canvas-container (z-index: 1)');
+
+  const zoneMatch = css.match(/\.touch-joystick-zone\s*\{([^}]*)\}/);
+  assert.ok(zoneMatch, 'expected .touch-joystick-zone rule');
+  assert.match(zoneMatch[1], /position:\s*fixed/);
+  assert.match(zoneMatch[1], /left:\s*0/);
+  assert.match(zoneMatch[1], /width:\s*50%/);
+  assert.match(zoneMatch[1], /z-index:\s*5/);
+  assert.match(zoneMatch[1], /touch-action:\s*none/);
+  assert.match(zoneMatch[1], /-webkit-user-select:\s*none/);
+
+  const floatingMatch = css.match(/\.touch-joystick\.is-floating\s*\{([^}]*)\}/);
+  assert.ok(floatingMatch, 'expected .touch-joystick.is-floating rule');
+  assert.match(floatingMatch[1], /position:\s*fixed/);
+  assert.match(floatingMatch[1], /transform:\s*translate\(-50%,\s*-50%\)/);
+
+  // 4. Left-half touches yield to 3D gizmos via tryBeginTouchGizmoDrag and do not trigger right-half look tracking.
+  const ctrl: any = Object.create(PlayerController.prototype);
+  ctrl.lastTouchEventAt = 0;
+  ctrl.observedTouchPointer = true;
+  ctrl.touchGizmoPointerId = null;
+  ctrl.touchGizmoKind = null;
+  ctrl.worldPickingSuspended = false;
+  ctrl.activeTool = SpecialTool.MODELING;
+  ctrl.isLocked = true;
+  ctrl.sceneTouchPointers = new Map();
+  ctrl.sound = { init() {} };
+  ctrl.ui = {
+    hasAnyModalOpen: () => false,
+    isEntityContextMenuOpen: () => false,
+    getSnapshot: () => ({ selectorContextMenu: null }),
+  };
+
+  const joystickZoneTarget = {
+    id: 'touch-joystick-zone',
+    closest: (selector: string) => (selector.includes('#touch-joystick-zone') ? { id: 'touch-joystick-zone' } : null),
+  };
+
+  let prevented = false;
+  ctrl.modeling = { beginTouchGizmoDrag: () => true };
+  const gizmoEvent = {
+    pointerType: 'touch',
+    pointerId: 11,
+    clientX: 160,
+    clientY: 200,
+    target: joystickZoneTarget,
+    preventDefault() { prevented = true; },
+  } as any;
+  assert.equal(ctrl.tryBeginTouchGizmoDrag(gizmoEvent), true);
+  assert.equal(ctrl.touchGizmoPointerId, 11);
+  assert.equal(ctrl.touchGizmoKind, 'modeling');
+  assert.equal(prevented, true);
+
+  // When no gizmo handle is hit, tryBeginTouchGizmoDrag returns false so the adaptive joystick takes ownership,
+  // and handleSceneTouchPointerDown ignores #touch-joystick-zone so camera look stays on the right half.
+  ctrl.touchGizmoPointerId = null;
+  ctrl.touchGizmoKind = null;
+  ctrl.modeling = { beginTouchGizmoDrag: () => false };
+  const emptyLeftEvent = {
+    pointerType: 'touch',
+    pointerId: 12,
+    clientX: 160,
+    clientY: 200,
+    target: joystickZoneTarget,
+    preventDefault() {},
+  } as any;
+  assert.equal(ctrl.tryBeginTouchGizmoDrag(emptyLeftEvent), false);
+  ctrl.handleSceneTouchPointerDown(emptyLeftEvent);
+  assert.equal(ctrl.sceneTouchPointers.size, 0);
+});
+
+test('joystick remembers last position across sessions, fly mode adds descend next to SPACE, and top-left logo links home', t => {
+  const prevSnapshot = spaceUiStore.getSnapshot();
+  const prevLocalStorage = globalThis.localStorage;
+  const storeMap = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storeMap.get(key) ?? null,
+      setItem: (key: string, value: string) => { storeMap.set(key, String(value)); },
+      removeItem: (key: string) => { storeMap.delete(key); },
+    },
+  });
+  t.after(() => {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevLocalStorage,
+    });
+    (spaceUiStore as any).patch({
+      controller: prevSnapshot.controller,
+      touchMode: prevSnapshot.touchMode,
+      touchControlsPreference: prevSnapshot.touchControlsPreference,
+      hasStarted: prevSnapshot.hasStarted,
+      activeModal: prevSnapshot.activeModal,
+      mobileMenuOpen: prevSnapshot.mobileMenuOpen,
+    });
+  });
+
+  // 1. Saved joystick position clamps to the left half [0, 0.5] and persists/restores cleanly.
+  assert.equal(normalizeSavedJoystickPosition(null), null);
+  assert.deepEqual(normalizeSavedJoystickPosition({ rx: 0.9, ry: -0.2 }), { rx: 0.5, ry: 0 });
+  const saved = saveJoystickPosition({ rx: 0.25, ry: 0.6 });
+  assert.deepEqual(saved, { rx: 0.25, ry: 0.6 });
+  assert.deepEqual(readStoredJoystickPosition(), { rx: 0.25, ry: 0.6 });
+  const resolved = resolveSavedJoystickCenter(readStoredJoystickPosition(), {
+    viewportWidth: 844,
+    viewportHeight: 390,
+    joystickSize: 94,
+    edgePadding: 8,
+  });
+  assert.deepEqual(resolved, { x: 211, y: 234 });
+
+  // Clamping protects outer bezels on restore as well.
+  assert.deepEqual(
+    resolveSavedJoystickCenter({ rx: 0.01, ry: 0.99 }, {
+      viewportWidth: 844,
+      viewportHeight: 390,
+      joystickSize: 94,
+      edgePadding: 8,
+    }),
+    { x: 55, y: 335 },
+  );
+
+  // 2. Fly mode shows Descend button right beside SPACE in .touch-primary-pad.is-flying, hidden otherwise.
+  spaceUiStore.setTouchControlsState(true, 'on');
+  spaceUiStore.startGame(false);
+  (spaceUiStore as any).patch({
+    controller: { setWorldPickingSuspended() {}, physics: { isFlying: false }, isDriving: false } as any,
+    mobileMenuOpen: false,
+  });
+  const walkingMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.doesNotMatch(walkingMarkup, /id="touch-fly-descend-btn"/);
+  assert.doesNotMatch(walkingMarkup, /touch-primary-pad is-flying/);
+
+  (spaceUiStore as any).patch({
+    controller: { setWorldPickingSuspended() {}, physics: { isFlying: true }, isDriving: false } as any,
+  });
+  const flyingMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.match(flyingMarkup, /class="touch-primary-pad is-flying"/);
+  assert.match(flyingMarkup, /id="touch-fly-descend-btn"[^>]*aria-label="DOWN: Descend"/);
+  assert.match(flyingMarkup, /id="touch-jump-btn"[^>]*aria-label="SPACE: Up"/);
+
+  (spaceUiStore as any).patch({
+    controller: { setWorldPickingSuspended() {}, physics: { isFlying: true }, isDriving: true } as any,
+  });
+  const drivingMarkup = renderToStaticMarkup(React.createElement(TouchControls));
+  assert.doesNotMatch(drivingMarkup, /id="touch-fly-descend-btn"/);
+
+  // CSS defines uniform side-by-side descend & space grid areas and translucent remembered floating rest state.
+  const css = readClientStyleCss();
+  assert.match(css, /\.touch-primary-pad\.is-flying\s*\{[^}]*grid-template-areas:\s*"lmb rmb"\s*"descend space"/);
+  assert.match(css, /\.touch-action-descend\s*\{[^}]*grid-area:\s*descend/);
+  const floatingRule = css.match(/\.touch-joystick\.is-floating\s*\{([^}]*)\}/);
+  assert.ok(floatingRule, 'expected .touch-joystick.is-floating rule');
+  assert.doesNotMatch(floatingRule[1], /opacity:\s*1/, 'remembered resting joystick keeps calm resting opacity until .is-active');
+
+  // 3. Top-left logo links back to the homepage in both mobile and desktop HUD with a single unique ID.
+  assert.equal(homePageUrl(), '/');
+  (spaceUiStore as any).patch({ touchMode: true, mobileMenuOpen: true });
+  const mobileHud = renderToStaticMarkup(React.createElement(Hud));
+  assert.match(mobileHud, /<a[^>]*id="hud-home-logo"[^>]*href="\/"[^>]*aria-label="EntropyDrop — Back to Homepage"/);
+  assert.equal((mobileHud.match(/id="hud-home-logo"/g) || []).length, 1);
+
+  (spaceUiStore as any).patch({ touchMode: false, mobileMenuOpen: false });
+  const desktopHud = renderToStaticMarkup(React.createElement(Hud));
+  assert.match(desktopHud, /<a[^>]*id="hud-home-logo"[^>]*href="\/"[^>]*aria-label="EntropyDrop · Space — Back to Homepage"/);
+  assert.equal((desktopHud.match(/id="hud-home-logo"/g) || []).length, 1);
 });

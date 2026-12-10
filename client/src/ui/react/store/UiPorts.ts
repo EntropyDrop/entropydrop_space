@@ -88,6 +88,7 @@ export type UiPlayerController = Pick<PlayerController,
   | 'toggleBrushMicroMode'
   | 'toggleFlyMode'
   | 'toggleHammerMicroMode'
+  | 'tryBeginTouchGizmoDrag'
   | 'toggleDriveVehicle'
   | 'togglePerspective'
   | 'toggleSelectorMicroMode'

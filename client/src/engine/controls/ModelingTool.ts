@@ -413,7 +413,7 @@ export class ModelingTool {
 
   private isSceneEvent(event: MouseEvent | PointerEvent) {
     const target = event.target as HTMLElement | null;
-    return !target || target === document.body || !!target.closest?.('#canvas-container');
+    return !target || (typeof document !== 'undefined' && target === document.body) || !!target.closest?.('#canvas-container, #touch-joystick-zone');
   }
 
   private pointerRay(event?: PointerInput | null) {

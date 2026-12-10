@@ -1160,12 +1160,68 @@ export class PlayerController {
   private isTouchSceneTarget(target: EventTarget | null) {
     const element = target as HTMLElement | null;
     if (!element) return false;
-    if (element === document.body || element.id === 'canvas-container') return true;
+    if ((typeof document !== 'undefined' && element === document.body) || element.id === 'canvas-container') return true;
     return Boolean(element.closest?.('#canvas-container'));
   }
 
   private isSynthesizedMouseEvent() {
     return performance.now() - this.lastTouchEventAt < 650;
+  }
+
+  tryBeginTouchGizmoDrag(e: PointerEvent): boolean {
+    if (e.pointerType !== 'touch') return false;
+    this.lastTouchEventAt = performance.now();
+    if (!this.observedTouchPointer) {
+      this.observedTouchPointer = true;
+      this.syncTouchMode();
+    }
+    const modalBlocking = this.ui?.hasAnyModalOpen?.() && !this._textCreationSession?.isOpen;
+    if (modalBlocking || this.ui?.isEntityContextMenuOpen?.() || this.ui?.getSnapshot?.().selectorContextMenu) {
+      return false;
+    }
+    if (this.touchGizmoPointerId !== null) return false;
+
+    this.sound?.init();
+
+    if (this._textCreationSession?.isOpen && this._textCreationGizmo?.pointerDown(e)) {
+      this.touchGizmoPointerId = e.pointerId;
+      this.touchGizmoKind = 'text';
+      e.preventDefault();
+      return true;
+    }
+    if (this.hammerPlacementActive && this.hammerPlacement.pointerDown(e)) {
+      this.touchGizmoPointerId = e.pointerId;
+      this.touchGizmoKind = 'hammer';
+      e.preventDefault();
+      return true;
+    }
+    if (!this.worldPickingSuspended && this.activeTool === SpecialTool.MODELING && this.modeling.beginTouchGizmoDrag(e)) {
+      this.touchGizmoPointerId = e.pointerId;
+      this.touchGizmoKind = 'modeling';
+      e.preventDefault();
+      return true;
+    }
+    if (!this.worldPickingSuspended && this.activeTool === SpecialTool.SELECTOR) {
+      this.updateSelectionGizmoPointerHover(e);
+      if (this.hoveredGizmoHandle) {
+        this.startGizmoDrag(this.hoveredGizmoHandle, e);
+        this.touchGizmoPointerId = e.pointerId;
+        this.touchGizmoKind = 'selector';
+        e.preventDefault();
+        return true;
+      }
+    }
+    if (!this.worldPickingSuspended && this.activeTool === SpecialTool.WRENCH) {
+      this.updateWrenchGizmoPointerHover(e);
+      if (this.hoveredWrenchGizmoHandle) {
+        this.startWrenchGizmoDrag(this.hoveredWrenchGizmoHandle, e);
+        this.touchGizmoPointerId = e.pointerId;
+        this.touchGizmoKind = 'wrench';
+        e.preventDefault();
+        return true;
+      }
+    }
+    return false;
   }
 
   handleSceneTouchPointerDown(e: PointerEvent) {
@@ -1181,46 +1237,7 @@ export class PlayerController {
 
     this.sound?.init();
 
-    if (this.touchGizmoPointerId === null) {
-      if (this._textCreationSession?.isOpen && this._textCreationGizmo?.pointerDown(e)) {
-        this.touchGizmoPointerId = e.pointerId;
-        this.touchGizmoKind = 'text';
-        e.preventDefault();
-        return;
-      }
-      if (this.hammerPlacementActive && this.hammerPlacement.pointerDown(e)) {
-        this.touchGizmoPointerId = e.pointerId;
-        this.touchGizmoKind = 'hammer';
-        e.preventDefault();
-        return;
-      }
-      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.MODELING && this.modeling.beginTouchGizmoDrag(e)) {
-        this.touchGizmoPointerId = e.pointerId;
-        this.touchGizmoKind = 'modeling';
-        e.preventDefault();
-        return;
-      }
-      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.SELECTOR) {
-        this.updateSelectionGizmoPointerHover(e);
-        if (this.hoveredGizmoHandle) {
-          this.startGizmoDrag(this.hoveredGizmoHandle, e);
-          this.touchGizmoPointerId = e.pointerId;
-          this.touchGizmoKind = 'selector';
-          e.preventDefault();
-          return;
-        }
-      }
-      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.WRENCH) {
-        this.updateWrenchGizmoPointerHover(e);
-        if (this.hoveredWrenchGizmoHandle) {
-          this.startWrenchGizmoDrag(this.hoveredWrenchGizmoHandle, e);
-          this.touchGizmoPointerId = e.pointerId;
-          this.touchGizmoKind = 'wrench';
-          e.preventDefault();
-          return;
-        }
-      }
-    }
+    if (this.tryBeginTouchGizmoDrag(e)) return;
 
     if (!this.isLocked && !this._textCreationSession?.isOpen && !this.hammerPlacementActive && !this.modeling?.precisionOpen) {
       return;

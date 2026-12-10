@@ -44,7 +44,7 @@ import { getAltKeyLabel } from '../../../bootstrap/SpaceBootstrap.ts';
 import { selectorMenuPosition } from '../utils/selectorMenuPosition.ts';
 import { SiDiscord } from 'react-icons/si';
 import { formatByteRate } from '../../../bootstrap/NetworkTraffic.ts';
-import { isSiteHostedOfflineLocation, mainSiteUrl, onlineSpaceUrl } from '../../../bootstrap/SpaceSiteLinks.ts';
+import { homePageUrl, isSiteHostedOfflineLocation, mainSiteUrl, onlineSpaceUrl } from '../../../bootstrap/SpaceSiteLinks.ts';
 import { SPACE_OFFLINE_BUILD, SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIAL_AUTHORING } from '../../../bootstrap/SpaceFeatures.ts';
 
 import { LuShovel } from "react-icons/lu";
@@ -1021,6 +1021,29 @@ function HudMetrics() {
   </details>;
 }
 
+function EntropyDropLogoMark() {
+  return (
+    <svg
+      className="hud-home-logo-mark"
+      viewBox="0 0 24 24"
+      width="22"
+      height="22"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+    >
+      <rect width="24" height="24" fill="#34383e" />
+      <rect x="8" y="6" width="3" height="14" fill="#000000" />
+      <rect x="8" y="6" width="10" height="3" fill="#000000" />
+      <rect x="8" y="11" width="8" height="3" fill="#000000" />
+      <rect x="8" y="17" width="10" height="3" fill="#000000" />
+      <rect x="6" y="4" width="3" height="14" fill="#ffffff" />
+      <rect x="6" y="4" width="10" height="3" fill="#ffffff" />
+      <rect x="6" y="9" width="8" height="3" fill="#ffffff" />
+      <rect x="6" y="15" width="10" height="3" fill="#ffffff" />
+    </svg>
+  );
+}
+
 export function Hud() {
   const state = useSpaceUiFields(
     'hotbarSlots', 'selectedHotbarIndex', 'toast', 'tutorialSaving',
@@ -1028,9 +1051,33 @@ export function Hud() {
   );
   const activeTool = state.hotbarSlots[state.selectedHotbarIndex]?.value;
   const showToolPanel = !state.touchMode || state.mobileToolDrawerOpen;
-  const statusCard = (
+  const homeHref = homePageUrl();
+  const stopPointerDown = (event: React.PointerEvent) => {
+    event.stopPropagation();
+  };
+  const renderStatusCard = (interactiveBrand: boolean) => (
     <div className="hud-card">
-      <div className="hud-badge"><span className="hud-badge-dot" />EntropyDrop · Space <span className="hud-beta-badge">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_OFFLINE_BUILD ? 'OFFLINE' : 'BETA'}</span></div>
+      <div className="hud-badge">
+        {interactiveBrand ? (
+          <a
+            id="hud-home-logo"
+            className="hud-home-logo hud-home-logo-inline"
+            href={homeHref}
+            aria-label="EntropyDrop · Space — Back to Homepage"
+            title="Back to EntropyDrop Homepage"
+            onPointerDown={stopPointerDown}
+          >
+            <EntropyDropLogoMark />
+            <span className="hud-home-logo-text">EntropyDrop · Space</span>
+          </a>
+        ) : (
+          <>
+            <EntropyDropLogoMark />
+            <span>EntropyDrop · Space</span>
+          </>
+        )}
+        <span className="hud-beta-badge">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_OFFLINE_BUILD ? 'OFFLINE' : 'BETA'}</span>
+      </div>
       <HudMetrics />
       <NearbyEntities />
       {!SPACE_LOCAL_SESSION && <HostedEntities />}
@@ -1051,7 +1098,19 @@ export function Hud() {
       ) : null}
       <div id="hud-overlay">
         <div className="hud-top">
-          {!state.touchMode ? statusCard : <div className="hud-top-spacer" aria-hidden="true" />}
+          {!state.touchMode ? renderStatusCard(true) : (
+            <a
+              id="hud-home-logo"
+              className="hud-home-logo hud-home-logo-mobile"
+              href={homeHref}
+              aria-label="EntropyDrop — Back to Homepage"
+              title="Back to EntropyDrop Homepage"
+              onPointerDown={stopPointerDown}
+            >
+              <EntropyDropLogoMark />
+              <span className="hud-home-logo-text">EntropyDrop</span>
+            </a>
+          )}
           <div className={`hud-actions${SPACE_TUTORIAL ? ' tutorial-actions' : ''}${state.mobileMenuOpen ? ' is-mobile-menu-open' : ''}`}>
             {state.touchMode ? (
               <button
@@ -1170,7 +1229,7 @@ export function Hud() {
               {state.touchMode && state.mobileMenuOpen ? (
                 <div className="mobile-menu-status-section">
                   <div className="mobile-menu-section-title">World Status</div>
-                  {statusCard}
+                  {renderStatusCard(false)}
                 </div>
               ) : null}
             </div>

@@ -25,15 +25,33 @@ import { SpecialTool } from '../../../engine/controls/ControlBindings.ts';
 import type { SelectorShape } from '../../../engine/controls/SelectorShapes.ts';
 import {
   canRequestLandscapeOrientationLock,
+  clampAdaptiveJoystickCenter,
   computeJoystickAxes,
   formatInputCodeLabel,
+  readStoredJoystickPosition,
   requestLandscapeOrientationLock,
+  resolveSavedJoystickCenter,
+  saveJoystickPosition,
+  type SavedJoystickPosition,
 } from '../../../engine/controls/MobileInput.ts';
 import { InventoryThumbnailRenderer } from '../../../engine/render/InventoryThumbnailRenderer.ts';
 import { MOBILE_CODE_EDITOR_NOTICE, spaceUiStore } from '../store/SpaceUiStore.ts';
 import { useSpaceUiFields } from '../store/useSpaceUi.ts';
 
+const JOYSTICK_DEFAULT_SIZE = 112;
 const JOYSTICK_MAX_RADIUS = 44;
+const JOYSTICK_EDGE_PADDING = 8;
+
+const NEUTRAL_JOYSTICK_AXES = {
+  x: 0,
+  y: 0,
+  magnitude: 0,
+  forward: false,
+  backward: false,
+  left: false,
+  right: false,
+  sprint: false,
+};
 
 const SELECTOR_SHAPE_OPTIONS: ReadonlyArray<{
   id: SelectorShape;
@@ -54,35 +72,78 @@ function formatVoxelMaterialLabel(materialId: number): string {
   return 'Default';
 }
 
-function VirtualJoystick() {
+function VirtualJoystick({ disabled = false }: { disabled?: boolean }) {
   const { controller } = useSpaceUiFields('controller');
+  const joystickRef = useRef<HTMLDivElement | null>(null);
   const activePointerId = useRef<number | null>(null);
   const originRef = useRef({ x: 0, y: 0 });
+  const maxRadiusRef = useRef(JOYSTICK_MAX_RADIUS);
+  const cleanupFallbackRef = useRef<(() => void) | null>(null);
+  const savedPosRef = useRef<SavedJoystickPosition | null>(readStoredJoystickPosition());
+  const [center, setCenter] = useState<{ x: number; y: number } | null>(() => {
+    if (!savedPosRef.current || typeof window === 'undefined') return null;
+    return resolveSavedJoystickCenter(savedPosRef.current, {
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      joystickSize: JOYSTICK_DEFAULT_SIZE,
+      edgePadding: JOYSTICK_EDGE_PADDING,
+    });
+  });
   const [knob, setKnob] = useState({ x: 0, y: 0, active: false, sprint: false });
 
-  useEffect(() => () => {
-    controller?.setVirtualJoystick?.({
-      x: 0, y: 0, magnitude: 0,
-      forward: false, backward: false, left: false, right: false, sprint: false,
-    });
-  }, [controller]);
+  const clearFallbackListeners = () => {
+    cleanupFallbackRef.current?.();
+    cleanupFallbackRef.current = null;
+  };
 
   const release = () => {
+    clearFallbackListeners();
     activePointerId.current = null;
     setKnob({ x: 0, y: 0, active: false, sprint: false });
-    controller?.setVirtualJoystick?.({
-      x: 0, y: 0, magnitude: 0,
-      forward: false, backward: false, left: false, right: false, sprint: false,
-    });
+    controller?.setVirtualJoystick?.(NEUTRAL_JOYSTICK_AXES);
   };
+
+  useEffect(() => {
+    if (disabled && activePointerId.current !== null) release();
+  }, [disabled]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncSavedCenter = () => {
+      if (!savedPosRef.current || activePointerId.current !== null) return;
+      const joystickSize = joystickRef.current?.offsetWidth || JOYSTICK_DEFAULT_SIZE;
+      setCenter(resolveSavedJoystickCenter(savedPosRef.current, {
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        joystickSize,
+        edgePadding: JOYSTICK_EDGE_PADDING,
+      }));
+    };
+    syncSavedCenter();
+    window.addEventListener('resize', syncSavedCenter);
+    window.addEventListener('orientationchange', syncSavedCenter);
+    window.visualViewport?.addEventListener('resize', syncSavedCenter);
+    return () => {
+      window.removeEventListener('resize', syncSavedCenter);
+      window.removeEventListener('orientationchange', syncSavedCenter);
+      window.visualViewport?.removeEventListener('resize', syncSavedCenter);
+    };
+  }, []);
+
+  useEffect(() => () => {
+    clearFallbackListeners();
+    activePointerId.current = null;
+    controller?.setVirtualJoystick?.(NEUTRAL_JOYSTICK_AXES);
+  }, [controller]);
 
   const applyPoint = (clientX: number, clientY: number) => {
     const dx = clientX - originRef.current.x;
     const dy = clientY - originRef.current.y;
-    const axes = computeJoystickAxes(dx, dy, JOYSTICK_MAX_RADIUS);
+    const maxRadius = maxRadiusRef.current;
+    const axes = computeJoystickAxes(dx, dy, maxRadius);
     setKnob({
-      x: axes.x * JOYSTICK_MAX_RADIUS,
-      y: axes.y * JOYSTICK_MAX_RADIUS,
+      x: axes.x * maxRadius,
+      y: axes.y * maxRadius,
       active: true,
       sprint: axes.sprint,
     });
@@ -90,54 +151,108 @@ function VirtualJoystick() {
   };
 
   return (
-    <div
-      id="touch-joystick"
-      className={`touch-joystick${knob.active ? ' is-active' : ''}${knob.sprint ? ' is-sprinting' : ''}`}
-      role="application"
-      aria-label="Movement joystick"
-      onPointerDown={event => {
-        if (activePointerId.current !== null) return;
-        event.preventDefault();
-        event.stopPropagation();
-        activePointerId.current = event.pointerId;
-        try {
-          event.currentTarget.setPointerCapture?.(event.pointerId);
-        } catch {
-          // Synthetic or emulated pointers may reject capture.
-        }
-        const rect = event.currentTarget.getBoundingClientRect();
-        originRef.current = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-        applyPoint(event.clientX, event.clientY);
-      }}
-      onPointerMove={event => {
-        if (activePointerId.current !== event.pointerId) return;
-        event.preventDefault();
-        event.stopPropagation();
-        applyPoint(event.clientX, event.clientY);
-      }}
-      onPointerUp={event => {
-        if (activePointerId.current !== event.pointerId) return;
-        event.preventDefault();
-        event.stopPropagation();
-        release();
-      }}
-      onPointerCancel={event => {
-        if (activePointerId.current !== event.pointerId) return;
-        release();
-      }}
-      onLostPointerCapture={() => {
-        if (activePointerId.current !== null) release();
-      }}
-      onContextMenu={event => event.preventDefault()}
-    >
-      <div className="touch-joystick-ring" aria-hidden="true" />
+    <>
       <div
-        className="touch-joystick-knob"
-        aria-hidden="true"
-        style={{ transform: `translate3d(${knob.x}px, ${knob.y}px, 0)` }}
+        id="touch-joystick-zone"
+        className={`touch-joystick-zone${knob.active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`}
+        role="application"
+        aria-label="Movement joystick"
+        onPointerDown={event => {
+          if (disabled || activePointerId.current !== null) return;
+          if (event.pointerType === 'mouse' && event.button !== 0) return;
+          if (controller?.tryBeginTouchGizmoDrag?.(event.nativeEvent)) {
+            event.stopPropagation();
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          activePointerId.current = event.pointerId;
+          let captured = false;
+          try {
+            if (typeof event.currentTarget.setPointerCapture === 'function') {
+              event.currentTarget.setPointerCapture(event.pointerId);
+              captured = true;
+            }
+          } catch {
+            // Synthetic or emulated pointers may reject capture.
+          }
+          if (!captured && typeof window !== 'undefined') {
+            const onMove = (moveEvent: PointerEvent) => {
+              if (activePointerId.current !== moveEvent.pointerId) return;
+              moveEvent.preventDefault();
+              applyPoint(moveEvent.clientX, moveEvent.clientY);
+            };
+            const onEnd = (endEvent: PointerEvent) => {
+              if (activePointerId.current !== endEvent.pointerId) return;
+              release();
+            };
+            window.addEventListener('pointermove', onMove, { passive: false });
+            window.addEventListener('pointerup', onEnd);
+            window.addEventListener('pointercancel', onEnd);
+            cleanupFallbackRef.current = () => {
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onEnd);
+              window.removeEventListener('pointercancel', onEnd);
+            };
+          }
+          const joystickSize = joystickRef.current?.offsetWidth || JOYSTICK_DEFAULT_SIZE;
+          maxRadiusRef.current = Math.max(32, Math.round(joystickSize * 0.4));
+          originRef.current = { x: event.clientX, y: event.clientY };
+          const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 844;
+          const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 390;
+          const nextCenter = clampAdaptiveJoystickCenter(event.clientX, event.clientY, {
+            viewportWidth,
+            viewportHeight,
+            joystickSize,
+            edgePadding: JOYSTICK_EDGE_PADDING,
+          });
+          setCenter(nextCenter);
+          const saved = saveJoystickPosition({
+            rx: nextCenter.x / Math.max(1, viewportWidth),
+            ry: nextCenter.y / Math.max(1, viewportHeight),
+          });
+          if (saved) savedPosRef.current = saved;
+          applyPoint(event.clientX, event.clientY);
+        }}
+        onPointerMove={event => {
+          if (activePointerId.current !== event.pointerId) return;
+          event.preventDefault();
+          event.stopPropagation();
+          applyPoint(event.clientX, event.clientY);
+        }}
+        onPointerUp={event => {
+          if (activePointerId.current !== event.pointerId) return;
+          event.preventDefault();
+          event.stopPropagation();
+          release();
+        }}
+        onPointerCancel={event => {
+          if (activePointerId.current !== event.pointerId) return;
+          release();
+        }}
+        onLostPointerCapture={() => {
+          if (activePointerId.current !== null) release();
+        }}
+        onContextMenu={event => event.preventDefault()}
       />
-      {knob.sprint ? <span className="touch-joystick-sprint">SPRINT</span> : null}
-    </div>
+      <div className="touch-left-cluster">
+        <div
+          id="touch-joystick"
+          ref={joystickRef}
+          className={`touch-joystick${center ? ' is-floating' : ''}${knob.active ? ' is-active' : ''}${knob.sprint ? ' is-sprinting' : ''}`}
+          style={center ? { left: `${center.x}px`, top: `${center.y}px` } : undefined}
+          aria-hidden="true"
+        >
+          <div className="touch-joystick-ring" aria-hidden="true" />
+          <div
+            className="touch-joystick-knob"
+            aria-hidden="true"
+            style={{ transform: `translate3d(${knob.x}px, ${knob.y}px, 0)` }}
+          />
+          {knob.sprint ? <span className="touch-joystick-sprint">SPRINT</span> : null}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -1177,6 +1292,7 @@ export function TouchControls() {
   const targetEntity = state.wrenchTarget;
   const hasEntityTarget = Boolean(targetEntity);
   const spaceSub = state.isDriving ? 'Boost' : state.isFlying ? 'Up' : 'Jump';
+  const showFlyDescend = state.isFlying && !state.isDriving;
   const showContextToolbar = !state.mobileToolDrawerOpen
     && !state.paletteEditorOpen
     && !state.mobileModelingPropsOpen
@@ -1257,9 +1373,7 @@ export function TouchControls() {
         />
       ) : null}
 
-      <div className="touch-left-cluster">
-        <VirtualJoystick />
-      </div>
+      <VirtualJoystick disabled={state.mobileMenuOpen || state.mobileToolDrawerOpen} />
 
       <div className="touch-right-cluster">
         {showContextToolbar ? (
@@ -1272,7 +1386,7 @@ export function TouchControls() {
             hammerPlacementActive={state.hammerPlacementActive}
           />
         ) : null}
-        <div className="touch-primary-pad">
+        <div className={`touch-primary-pad${showFlyDescend ? ' is-flying' : ''}`}>
           <button
             type="button"
             id="touch-primary-action"
@@ -1294,6 +1408,20 @@ export function TouchControls() {
             <span className="touch-key-tag">RMB</span>
             <span className="touch-key-sub">{secondarySub}</span>
           </button>
+          {showFlyDescend ? (
+            <HoldKeyButton
+              id="touch-fly-descend-btn"
+              code="ShiftLeft"
+              label={(
+                <>
+                  <span className="touch-key-tag">DOWN</span>
+                  <span className="touch-key-sub">Descend</span>
+                </>
+              )}
+              ariaLabel="DOWN: Descend"
+              className="touch-action-descend"
+            />
+          ) : null}
           <HoldKeyButton
             id="touch-jump-btn"
             code="Space"

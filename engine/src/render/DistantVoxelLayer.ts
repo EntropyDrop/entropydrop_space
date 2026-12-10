@@ -213,6 +213,7 @@ export class DistantVoxelLayer {
 
   // Pending sources must not claim far coverage before their meshes exist.
   hasZone(x: number, z: number) { return this.zones.get(`${x},${z}`)?.readyMask === 0xffff; }
+  getZoneReadyMask(x: number, z: number): number { return this.zones.get(`${x},${z}`)?.readyMask ?? 0; }
   get hasPendingWork() { return this.active && !this.halted && this.zones.size > 0
     && (this.dirty || this.busy || !!this.packet || this.uploads.size > 0 || !!this.arena?.hasPendingWork || this.textureReconfigure || this.synchronousPending.size > 0); }
   get hasPendingTransitions() { return this.active && [...this.zones.values()]

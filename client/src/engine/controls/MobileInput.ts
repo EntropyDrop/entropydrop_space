@@ -4,6 +4,7 @@ import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 export type TouchControlsPreference = 'auto' | 'on' | 'off';
 
 export const TOUCH_CONTROLS_STORAGE_KEY = 'space_setting_touch_controls';
+export const TOUCH_JOYSTICK_POSITION_STORAGE_KEY = 'space_setting_touch_joystick_position';
 export const TOUCH_GIZMO_PICK_SCALE = 1.9;
 export const TOUCH_LOOK_DRAG_THRESHOLD_PX = 8;
 export const TOUCH_TAP_MAX_DURATION_MS = 450;
@@ -136,6 +137,88 @@ export interface JoystickAxes {
   left: boolean;
   right: boolean;
   sprint: boolean;
+}
+
+export interface AdaptiveJoystickBounds {
+  viewportWidth: number;
+  viewportHeight: number;
+  joystickSize: number;
+  edgePadding?: number;
+}
+
+export interface SavedJoystickPosition {
+  rx: number;
+  ry: number;
+}
+
+export function normalizeSavedJoystickPosition(value: unknown): SavedJoystickPosition | null {
+  if (!value || typeof value !== 'object') return null;
+  const rx = Number((value as Partial<SavedJoystickPosition>).rx);
+  const ry = Number((value as Partial<SavedJoystickPosition>).ry);
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+  return {
+    rx: Math.min(0.5, Math.max(0, rx)),
+    ry: Math.min(1, Math.max(0, ry)),
+  };
+}
+
+export function readStoredJoystickPosition(): SavedJoystickPosition | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(spacePreferenceKey(TOUCH_JOYSTICK_POSITION_STORAGE_KEY));
+    if (!raw) return null;
+    return normalizeSavedJoystickPosition(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function saveJoystickPosition(position: SavedJoystickPosition): SavedJoystickPosition | null {
+  const normalized = normalizeSavedJoystickPosition(position);
+  if (!normalized) return null;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        spacePreferenceKey(TOUCH_JOYSTICK_POSITION_STORAGE_KEY),
+        JSON.stringify(normalized),
+      );
+    }
+  } catch {
+    // Blocked or unavailable browser storage keeps the in-memory position.
+  }
+  return normalized;
+}
+
+export function resolveSavedJoystickCenter(
+  saved: SavedJoystickPosition | null,
+  bounds: AdaptiveJoystickBounds,
+): { x: number; y: number } | null {
+  const normalized = normalizeSavedJoystickPosition(saved);
+  if (!normalized) return null;
+  const width = Math.max(1, Number(bounds.viewportWidth) || 1);
+  const height = Math.max(1, Number(bounds.viewportHeight) || 1);
+  return clampAdaptiveJoystickCenter(normalized.rx * width, normalized.ry * height, bounds);
+}
+
+/**
+ * Clamp the floating joystick's visual center inside the viewport so touching
+ * near the outer bezel keeps the full ring visible without shifting the touch origin.
+ */
+export function clampAdaptiveJoystickCenter(
+  clientX: number,
+  clientY: number,
+  bounds: AdaptiveJoystickBounds,
+): { x: number; y: number } {
+  const half = Math.max(1, Number(bounds.joystickSize) || 1) / 2;
+  const pad = Math.max(0, Number(bounds.edgePadding) || 0);
+  const minX = half + pad;
+  const minY = half + pad;
+  const maxX = Math.max(minX, (Number(bounds.viewportWidth) || minX * 2) - half - pad);
+  const maxY = Math.max(minY, (Number(bounds.viewportHeight) || minY * 2) - half - pad);
+  return {
+    x: Math.min(maxX, Math.max(minX, Number(clientX) || 0)),
+    y: Math.min(maxY, Math.max(minY, Number(clientY) || 0)),
+  };
 }
 
 export function computeJoystickAxes(

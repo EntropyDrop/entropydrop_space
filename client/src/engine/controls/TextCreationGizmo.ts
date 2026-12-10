@@ -63,7 +63,7 @@ export class TextCreationGizmo {
 
   private isSceneEvent(event: MouseEvent | PointerEvent) {
     const target = event.target as HTMLElement | null;
-    return !target || (typeof document !== 'undefined' && target === document.body) || !!target.closest?.('#canvas-container');
+    return !target || (typeof document !== 'undefined' && target === document.body) || !!target.closest?.('#canvas-container, #touch-joystick-zone');
   }
 
   pointerMove(event: MouseEvent | PointerEvent) {

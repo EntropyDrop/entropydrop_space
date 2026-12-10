@@ -43,6 +43,7 @@ import { CinematicEffects } from './CinematicEffects.ts';
 import { EmissiveBloom } from './EmissiveBloom.ts';
 import { ShadowMapCache, snapShadowToTexels } from './ShadowMapCache.ts';
 import { createSkyMaterial } from './CinematicSky.ts';
+import { UnloadedChunkPlaceholderLayer } from './UnloadedChunkPlaceholderLayer.ts';
 import { DEFAULT_WORLD_LOOK, worldLookFor, type WorldLook } from './WorldLook.ts';
 import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, normalizeLightingQuality,
@@ -285,6 +286,7 @@ export class SceneRenderer {
   declare materialScanCountdown: number;
   declare skyDome: THREE.Mesh;
   declare skyDomeUniforms: Record<string, { value: any }>;
+  declare unloadedChunkPlaceholders: UnloadedChunkPlaceholderLayer;
   declare playerAppearance: PlayerAppearance;
   worldLook: Readonly<WorldLook> = DEFAULT_WORLD_LOOK;
 
@@ -384,6 +386,8 @@ export class SceneRenderer {
     // 4. Lighting & Environment
     this.setupLighting();
     this.setupSkyDome();
+    this.unloadedChunkPlaceholders = new UnloadedChunkPlaceholderLayer();
+    this.scene.add(this.unloadedChunkPlaceholders.group);
     this.applyLightingQuality();
     this.setupCursorHighlight();
     this.setupMicroCarvePreview();
@@ -2350,6 +2354,7 @@ export class SceneRenderer {
   setWorld(world: World | null) {
     this.world = world;
     this.applyWorldLook(worldLookFor(world?.terrainGen?.version));
+    if (!world) this.unloadedChunkPlaceholders?.sync(null, this.camera, 0);
     // Enable only with the adapter that preserves opaque ordering and replay statistics.
     world?.distantSurface?.voxels.setCommandCachingEnabled(this.renderer.terrainCommandCaching);
     world?.distantSurface?.voxels.setMergedBuffersEnabled(this.renderer.terrainMergedBuffers);
@@ -2476,6 +2481,7 @@ export class SceneRenderer {
       this.selectionGroup,
       this.selectionHighlight,
       this.previewForceArrow,
+      this.unloadedChunkPlaceholders?.group,
     ];
     for (const record of this.remotePlayers?.values() ?? []) overlays.push(record.nameTag);
     const visibility = overlays.map(object => object?.visible);
@@ -2677,6 +2683,9 @@ export class SceneRenderer {
       // keep consistent distant-face density instead of inflating detail +35%.
       this.world.distantSurface?.updateView(this.camera,
         Math.min(720, this.renderer.domElement.clientHeight || this.renderer.domElement.height));
+      if (!cleanScreenshot) {
+        this.unloadedChunkPlaceholders?.sync(this.world, this.camera, this.skyDomeUniforms?.uTime?.value ?? 0);
+      }
       this.updateSkyDome(this.camera.position);
       // Overlays use the same bent camera and interpolated component transforms
       // as this world pass, not the flat simulation pose or the editor preview.

@@ -721,6 +721,32 @@ export class DistantSurfaceLayer {
     return this.enabled;
   }
 
+  /** 16-bit mask of published 128 m tiles (4x4) for a 512 m distant zone. */
+  getZoneReadyTileMask(zoneX: number, zoneZ: number): number {
+    if (!this.enabled) return 0;
+    const stored = this.zones.get(`${zoneX},${zoneZ}`);
+    if (!stored) return 0;
+    if (stored.volumetric) return this.voxels.getZoneReadyMask(zoneX, zoneZ);
+    return (this.batches.size > 0 || this.mesh.geometry.instanceCount > 0) ? 0xffff : 0;
+  }
+
+  /** True when the given 16 m chunk already has rendered distant terrain. */
+  isChunkCoveredByDistant(chunkX: number, chunkZ: number): boolean {
+    if (!this.enabled) return false;
+    const cx = ((chunkX % WORLD_CHUNKS_X) + WORLD_CHUNKS_X) % WORLD_CHUNKS_X;
+    const cz = ((chunkZ % WORLD_CHUNKS_Z) + WORLD_CHUNKS_Z) % WORLD_CHUNKS_Z;
+    if (this.authoredChunks.has(cx, cz)) return true;
+    const mask = this.getZoneReadyTileMask(cx >> 5, cz >> 5);
+    if (mask === 0) return false;
+    const tile = (((cx >> 3) & 3) << 2) | ((cz >> 3) & 3);
+    return ((mask >>> tile) & 1) !== 0;
+  }
+
+  /** Read-only view of per-chunk detail coverage (255 = near, 128 = authored). */
+  getDetailMaskData(): Readonly<Uint8Array> {
+    return this.detailMaskData;
+  }
+
   /**
    * Atomically hand one chunk between the snapshot surface and its detailed
    * mesh. The 128 KiB mask is sampled per fragment, so even a 64 m far cell can
