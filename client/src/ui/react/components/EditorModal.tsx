@@ -105,7 +105,7 @@ function ComponentInspector() {
       <div className="inspector-field"><label className="inspector-label" htmlFor="prop-component-name">Name</label><div className="inspector-input-row"><input id="prop-component-name" className="inspector-input" placeholder={properties.id} value={displayName} onChange={event => setDisplayName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') spaceUiStore.setSelectedComponentName(displayName); }} /><button className="small-action-btn" title="Set display name; duplicate and empty names are allowed" onClick={() => spaceUiStore.setSelectedComponentName(displayName)}>Save</button></div></div>
       <div className="inspector-field"><label className="inspector-label">ID</label><div className="inspector-input-row"><input id="prop-node-name" className="inspector-input" value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') spaceUiStore.renameSelectedComponent(name); }} /><button id="prop-rename-btn" className="small-action-btn" title="Rename component id (unique across the whole entity)" onClick={() => spaceUiStore.renameSelectedComponent(name)}>Rename</button>{properties.parentId !== null ? <button id="prop-delete-btn" className="small-action-btn delete-btn" title="Delete this component and all its subcomponents" onClick={() => spaceUiStore.deleteComponent(properties.id)}>Delete</button> : null}</div></div>
       <div className="inspector-grid">
-        <div className="inspector-field has-tooltip"><label className="inspector-sublabel" title="Derived hierarchy role: root body is the main rigid body, child is an attached sub-contraption">Role ⓘ</label><span id="prop-node-kind" className="inspector-val">{properties.kind === 'root' ? 'root body' : properties.kind}</span><div className="tooltip-text">Derived from the tree:<br /><b>root body</b> is the entity&apos;s main rigid body;<br /><b>child</b> is an attached sub-contraption.</div></div>
+        <div className="inspector-field has-tooltip" tabIndex={0}><label className="inspector-sublabel" title="Derived hierarchy role: root body is the main rigid body, child is an attached sub-contraption">Role ⓘ</label><span id="prop-node-kind" className="inspector-val">{properties.kind === 'root' ? 'root body' : properties.kind}</span><div className="tooltip-text">Derived from the tree:<br /><b>root body</b> is the entity&apos;s main rigid body;<br /><b>child</b> is an attached sub-contraption.</div></div>
         <div className="inspector-field"><label className="inspector-sublabel">Parent</label><span id="prop-node-parent" className="inspector-val">{properties.parentId || 'None'}</span></div>
       </div>
       <div className="inspector-grid inspector-grid-three">
@@ -132,10 +132,10 @@ function ComponentInspector() {
           </div>
           <div className="inspector-group-title">AUTHORED FRAME · XYZ / XYZW</div>
           <div className="inspector-transform-list">
-            <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Pivot XYZ ⓘ</span><span id="prop-node-pivot" className="inspector-val mono">{formatTuple(properties.pivot)}</span><div className="tooltip-text">The component-local point about which it rotates and where local force/torque coordinates are anchored. A quaternion describes orientation; it does not contain this pivot.</div></div>
-            <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Mount Q (xyzw) ⓘ</span><span id="prop-node-anchor-quaternion" className="inspector-val mono">{formatTuple(properties.anchorQuaternion)}</span><div className="tooltip-text">Axis-aligned mounting frame saved with the module. Hammer arrow keys change this frame in 90° steps. It is separate from the component&apos;s current runtime rotation.</div></div>
-            {properties.restLocalPosition ? <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Stop Pos XYZ ⓘ</span><span id="prop-node-rest-pos" className="inspector-val mono">{formatTuple(properties.restLocalPosition)}</span><div className="tooltip-text">Authored child position relative to its parent. Global Stop restores this value.</div></div> : null}
-            {properties.restLocalQuaternion ? <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Stop Local Q ⓘ</span><span id="prop-node-rest-quaternion" className="inspector-val mono">{formatTuple(properties.restLocalQuaternion)}</span><div className="tooltip-text">Authored child quaternion relative to its parent, restricted to 90° grid rotations. Global Stop restores it so stopped component voxels return to their non-overlapping construction pose.</div></div> : null}
+            <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Pivot XYZ ⓘ</span><span id="prop-node-pivot" className="inspector-val mono">{formatTuple(properties.pivot)}</span><div className="tooltip-text">The component-local point about which it rotates and where local force/torque coordinates are anchored. A quaternion describes orientation; it does not contain this pivot.</div></div>
+            <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Mount Q (xyzw) ⓘ</span><span id="prop-node-anchor-quaternion" className="inspector-val mono">{formatTuple(properties.anchorQuaternion)}</span><div className="tooltip-text">Axis-aligned mounting frame saved with the module. Hammer arrow keys change this frame in 90° steps. It is separate from the component&apos;s current runtime rotation.</div></div>
+            {properties.restLocalPosition ? <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Stop Pos XYZ ⓘ</span><span id="prop-node-rest-pos" className="inspector-val mono">{formatTuple(properties.restLocalPosition)}</span><div className="tooltip-text">Authored child position relative to its parent. Global Stop restores this value.</div></div> : null}
+            {properties.restLocalQuaternion ? <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Stop Local Q ⓘ</span><span id="prop-node-rest-quaternion" className="inspector-val mono">{formatTuple(properties.restLocalQuaternion)}</span><div className="tooltip-text">Authored child quaternion relative to its parent, restricted to 90° grid rotations. Global Stop restores it so stopped component voxels return to their non-overlapping construction pose.</div></div> : null}
           </div>
           <div className="inspector-note">Persisted defaults — edits apply immediately and are written into inventory copies. Physics runs automatically; script <code>self.body.*</code> overrides are runtime-only and restored by <b>Stop</b>.</div>
         </div>
@@ -160,16 +160,16 @@ function ComponentInspector() {
               </div>
               <div className="inspector-group-title">LIVE COMPONENT FRAME · XYZ / XYZW</div>
               <div className="inspector-transform-list">
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">{properties.parentId ? 'Local Pos XYZ' : 'Root Local Pos'} ⓘ</span><span id="prop-node-pos" className="inspector-val mono">{formatTuple(properties.localPosition)}</span><div className="tooltip-text">{properties.parentId ? 'Current pivot position relative to the parent component.' : 'The root has no parent, so its script-local position is [0, 0, 0]. Use World Pos for its actual location.'}</div></div>
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Local Q (xyzw) ⓘ</span><span id="prop-node-local-quaternion" className="inspector-val mono">{formatTuple(properties.localQuaternion)}</span><div className="tooltip-text">Current quaternion relative to the parent. For root this is its world orientation. This is the value returned by <code>self.getLocalRotation()</code>.</div></div>
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Local Euler YXZ ⓘ</span><span id="prop-node-rot" className="inspector-val mono">{formatTuple(properties.localEuler.map((value: number) => `${value}°`))}</span><div className="tooltip-text">The same local orientation converted to Euler angles for readability. Scripts and persistence use the quaternion.</div></div>
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">World Pos XYZ ⓘ</span><span id="prop-node-world-pos" className="inspector-val mono">{formatTuple(properties.worldPosition)}</span><div className="tooltip-text">Current component pivot in world coordinates.</div></div>
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">World Q (xyzw) ⓘ</span><span id="prop-node-world-quaternion" className="inspector-val mono">{formatTuple(properties.worldQuaternion)}</span><div className="tooltip-text">Current world quaternion after composing all ancestor rotations. This is returned by <code>self.getWorldRotation()</code>.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">{properties.parentId ? 'Local Pos XYZ' : 'Root Local Pos'} ⓘ</span><span id="prop-node-pos" className="inspector-val mono">{formatTuple(properties.localPosition)}</span><div className="tooltip-text">{properties.parentId ? 'Current pivot position relative to the parent component.' : 'The root has no parent, so its script-local position is [0, 0, 0]. Use World Pos for its actual location.'}</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Local Q (xyzw) ⓘ</span><span id="prop-node-local-quaternion" className="inspector-val mono">{formatTuple(properties.localQuaternion)}</span><div className="tooltip-text">Current quaternion relative to the parent. For root this is its world orientation. This is the value returned by <code>self.getLocalRotation()</code>.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Local Euler YXZ ⓘ</span><span id="prop-node-rot" className="inspector-val mono">{formatTuple(properties.localEuler.map((value: number) => `${value}°`))}</span><div className="tooltip-text">The same local orientation converted to Euler angles for readability. Scripts and persistence use the quaternion.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">World Pos XYZ ⓘ</span><span id="prop-node-world-pos" className="inspector-val mono">{formatTuple(properties.worldPosition)}</span><div className="tooltip-text">Current component pivot in world coordinates.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">World Q (xyzw) ⓘ</span><span id="prop-node-world-quaternion" className="inspector-val mono">{formatTuple(properties.worldQuaternion)}</span><div className="tooltip-text">Current world quaternion after composing all ancestor rotations. This is returned by <code>self.getWorldRotation()</code>.</div></div>
               </div>
               <div className="inspector-group-title">LIVE RIGID BODY</div>
               <div className="inspector-transform-list">
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">COM World Pos ⓘ</span><span id="runtime-body-position" className="inspector-val mono">{formatTuple(runtime.position)}</span><div className="tooltip-text">World-space center of mass used by the physics solver; it can differ from the pivot.</div></div>
-                <div className="inspector-transform-row has-tooltip"><span className="inspector-sublabel">Body World Q ⓘ</span><span id="runtime-body-quaternion" className="inspector-val mono">{formatTuple(runtime.quaternion)}</span><div className="tooltip-text">World orientation used by the rigid-body collision solver.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">COM World Pos ⓘ</span><span id="runtime-body-position" className="inspector-val mono">{formatTuple(runtime.position)}</span><div className="tooltip-text">World-space center of mass used by the physics solver; it can differ from the pivot.</div></div>
+                <div className="inspector-transform-row has-tooltip" tabIndex={0}><span className="inspector-sublabel">Body World Q ⓘ</span><span id="runtime-body-quaternion" className="inspector-val mono">{formatTuple(runtime.quaternion)}</span><div className="tooltip-text">World orientation used by the rigid-body collision solver.</div></div>
                 <div className="inspector-transform-row"><span className="inspector-sublabel">Velocity XYZ</span><span id="runtime-velocity" className="inspector-val mono">{formatTuple(runtime.velocity, ' m/s')}</span></div>
                 <div className="inspector-transform-row"><span className="inspector-sublabel">Angular XYZ</span><span id="runtime-angular-velocity" className="inspector-val mono">{formatTuple(runtime.angularVelocity, ' rad/s')}</span></div>
                 <div className="inspector-transform-row"><span className="inspector-sublabel">Spin</span><span id="runtime-spin" className="inspector-val mono">{runtimeNumber(runtime.rpm, 1)} rpm</span></div>
@@ -264,6 +264,7 @@ function OnlineAgentChat() {
 export function CodeEditorModal() {
   const state = useSpaceUiFields('sceneRenderer', 'activeModal', 'editingContraption', 'editorDefinitionVersion',
     'inventoryRevision', 'entityLabels', 'globalPlaybackState', 'selectedComponentNodeId', 'scriptDraft', 'telemetry', 'currentUserName');
+  const [mobileTab, setMobileTab] = useState<'code' | 'components' | 'preview' | 'ai'>('code');
   const attachPreviewCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
     if (canvas) state.sceneRenderer?.setEntityPreviewCanvas?.(canvas);
   }, [state.sceneRenderer]);
@@ -302,7 +303,7 @@ export function CodeEditorModal() {
         ? contraption.serverExecutorName || state.currentUserName || 'Local player'
         : contraption.serverExecutorName || 'waiting for an execution endpoint';
   return (
-    <div id="code-editor-modal" className="custom-modal open" onMouseDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleCodeEditorModal(false); }}>
+    <div id="code-editor-modal" className="custom-modal open" onPointerDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleCodeEditorModal(false); }} onMouseDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleCodeEditorModal(false); }}>
       <div className="modal-content code-editor-container">
         <div className="editor-header">
           <div className="editor-title-group"><div className="editor-title">Entity Editor</div><button id="editor-entity-id" className="editor-tag" title={runtimeTitle} onClick={() => { void navigator.clipboard?.writeText?.(String(contraption.publicId)); spaceUiStore.showToast(`Entity ID copied: ${contraption.publicId}`); }}>ID: {contraption.publicId}</button><div id="editor-status-badge" title={`Component scripts: ${state.telemetry.status}`} className={`status-badge ${status}`}>{status.toUpperCase()}</div><div id="editor-exec-time" className="exec-time">{state.telemetry.executionTime}</div></div>
@@ -311,10 +312,29 @@ export function CodeEditorModal() {
               {([['play', '▶', 'Start: compile latest code and run component scripts'], ['stop', '⏹', 'Stop: stop component scripts, clear state and runtime decorations, and restore PB BodyConfig defaults while physics continues']] as const).map(([value, label, title]) => <React.Fragment key={value}><input type="radio" id={`pb-global-${value}`} name="pb-global" value={value} checked={playback === value} onChange={() => { void spaceUiStore.setGlobalPlayback(value); }} /><label htmlFor={`pb-global-${value}`} className={`pb-option ${value}`} title={title}>{label}</label></React.Fragment>)}
             </div>
             <button id="api-docs-btn" className="editor-btn" title="Open entityAPI docs for entity code, with links to spaceAPI for Agent HTTP requests" onClick={() => spaceUiStore.toggleApiDocs(true)}>📖 entityAPI Docs</button>
-            <button id="close-code-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} title="Close terminal (ESC)" onClick={() => spaceUiStore.toggleCodeEditorModal(false)}>✕</button>
+            <button id="close-code-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} aria-label="Close entity editor" title="Close terminal (ESC)" onClick={() => spaceUiStore.toggleCodeEditorModal(false)}>✕</button>
           </div>
         </div>
-        <div className="editor-body">
+        <div className="editor-mobile-tabs" role="tablist" aria-label="Entity editor panels">
+          {([
+            ['code', 'Code'],
+            ['components', 'Components'],
+            ['preview', '3D & Logs'],
+            ['ai', 'AI Assistant'],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === id}
+              className={`editor-mobile-tab${mobileTab === id ? ' active' : ''}`}
+              onClick={() => setMobileTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="editor-body" data-mobile-tab={mobileTab}>
           <div className="hierarchy-sidebar">
             <div className="sidebar-section-title"><span>ENTITY COMPONENT TREE</span></div>
             <div id="component-tree-panel" className="component-tree-panel"><div id="component-tree-list" className="component-tree-list">{tree ? <HierarchyNode node={tree} depth={0} selected={state.selectedComponentNodeId} /> : <div className="text-muted">No component hierarchy</div>}</div></div>
@@ -349,7 +369,7 @@ export function CodeEditorModal() {
               <div className="telemetry-item"><span className="tele-label">Altitude</span><span id="tele-altitude" className="tele-val">{state.telemetry.altitude}</span></div>
               <div className="telemetry-item"><span className="tele-label">Speed</span><span id="tele-speed" className="tele-val">{state.telemetry.speed}</span></div>
               <div className="telemetry-item"><span className="tele-label">Mass</span><span id="tele-mass" className="tele-val">{state.telemetry.mass}</span></div>
-              <div className="telemetry-item power-item has-tooltip"><span className="tele-label">Root Power Budget ⓘ</span><span id="tele-power" className="tele-val highlight">{state.telemetry.powerPercent}%</span><span className="power-meter"><span id="tele-power-fill" style={{ width: `${state.telemetry.powerPercent}%` }} /></span><div className="tooltip-text">Legacy root-body force budget used by top-level force and torque calls.</div></div>
+              <div className="telemetry-item power-item has-tooltip" tabIndex={0}><span className="tele-label">Root Power Budget ⓘ</span><span id="tele-power" className="tele-val highlight">{state.telemetry.powerPercent}%</span><span className="power-meter"><span id="tele-power-fill" style={{ width: `${state.telemetry.powerPercent}%` }} /></span><div className="tooltip-text">Legacy root-body force budget used by top-level force and torque calls.</div></div>
             </div>
             <div className="telemetry-section-title" style={{ marginTop: 8 }}>CONSOLE LOGS</div><div id="tele-console-logs" className="console-logs-box">{state.telemetry.logs.map((line, index) => <div key={index} className={`log-line ${state.telemetry.logs.length === 1 && line.startsWith('No ') ? 'text-muted' : ''}`}>{line}</div>)}</div>
           </div>
@@ -367,9 +387,9 @@ export function ApiDocsModal() {
     import.meta.env.VITE_SPACE_API_BASE_URL || import.meta.env.VITE_API_BASE_URL, window.location.origin,
   );
   return (
-    <div id="api-docs-modal" className="custom-modal open" onMouseDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleApiDocs(false); }}>
+    <div id="api-docs-modal" className="custom-modal open" onPointerDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleApiDocs(false); }} onMouseDown={event => { if (event.target === event.currentTarget) spaceUiStore.toggleApiDocs(false); }}>
       <div className="modal-content api-docs-container">
-        <div className="modal-header"><h2>📖 entityAPI V3 · ASSEMBLYSCRIPT</h2><button id="close-api-docs-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} title="Close docs (ESC)" onClick={() => spaceUiStore.toggleApiDocs(false)}>✕</button></div>
+        <div className="modal-header"><h2>📖 entityAPI V3 · ASSEMBLYSCRIPT</h2><button id="close-api-docs-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} aria-label="Close entityAPI docs" title="Close docs (ESC)" onClick={() => spaceUiStore.toggleApiDocs(false)}>✕</button></div>
         <div className="modal-sub">AssemblyScript → entityAPI (self / ctx) · Agent HTTP requests → spaceAPI · one script per component</div>
         <div className="api-docs-body" id="api-docs-body" dangerouslySetInnerHTML={{ __html: apiDocsBodyMarkup(apiOrigin) }} />
       </div>

@@ -27,4 +27,5 @@ export interface SelectionGizmoDrag extends SelectionGizmoHandle {
   accumulatedDelta: number;
   startX: number; startY: number;
   lastX: number; lastY: number;
+  useClientDelta?: boolean;
 }

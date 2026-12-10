@@ -155,7 +155,7 @@ test('help button in HUD toggles controls help popup', () => {
   assert.match(pauseSource, /activeModal === 'help'/);
   assert.match(pauseSource, /id="close-help-btn"/);
   const pauseScreenSource = pauseSource.slice(pauseSource.indexOf('export function PauseScreen()'));
-  assert.match(pauseScreenSource, /<ul className="controls-guide" aria-label="Controls">/);
+  assert.match(pauseScreenSource, /<ul className="controls-guide"(?:\s+tabIndex=\{0\})?\s+aria-label="Controls">/);
   assert.doesNotMatch(pauseScreenSource, /<details|hero-controls|quick-controls/);
   assert.ok(
     pauseScreenSource.indexOf('className="controls-guide"') < pauseScreenSource.indexOf('className="hero-actions"'),

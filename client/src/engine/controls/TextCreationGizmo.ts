@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { InventoryInput } from '@entropydrop/space-engine/storage/InventoryTypes.ts';
 import { TransformGizmo, transformAxis, transformGizmoSize, transformScreenPoint, transformViewCamera,
   type TransformAxis, type TransformHandle } from '../render/TransformGizmo.ts';
+import { TOUCH_GIZMO_PICK_SCALE } from './MobileInput.ts';
 import type { PlayerController } from './PlayerController.ts';
 
 /** Free-cursor translation of the text preview in its construction grid. */
@@ -60,12 +61,12 @@ export class TextCreationGizmo {
       width: rect?.width || globalThis.innerWidth || 1, height: rect?.height || globalThis.innerHeight || 1 };
   }
 
-  private isSceneEvent(event: MouseEvent) {
+  private isSceneEvent(event: MouseEvent | PointerEvent) {
     const target = event.target as HTMLElement | null;
     return !target || (typeof document !== 'undefined' && target === document.body) || !!target.closest?.('#canvas-container');
   }
 
-  pointerMove(event: MouseEvent) {
+  pointerMove(event: MouseEvent | PointerEvent) {
     this.update();
     if (this.drag) {
       const delta = new THREE.Vector2(event.clientX, event.clientY).sub(this.drag.start);
@@ -82,14 +83,16 @@ export class TextCreationGizmo {
       const raycaster = new THREE.Raycaster();
       raycaster.setFromCamera(new THREE.Vector2((event.clientX - left) / width * 2 - 1,
         -(event.clientY - top) / height * 2 + 1), transformViewCamera(this.controller.camera));
-      this.hovered = this.gizmo.pick(raycaster.ray);
+      const pickScale = 'pointerType' in event && event.pointerType === 'touch' ? TOUCH_GIZMO_PICK_SCALE : 1;
+      this.hovered = this.gizmo.pick(raycaster.ray, pickScale);
     }
     this.update();
     return !!this.hovered;
   }
 
-  pointerDown(event: MouseEvent) {
-    if (event.button !== 0 || !this.isSceneEvent(event)) return false;
+  pointerDown(event: MouseEvent | PointerEvent) {
+    const isTouch = 'pointerType' in event && event.pointerType === 'touch';
+    if ((!isTouch && event.button !== 0) || !this.isSceneEvent(event)) return false;
     this.pointerMove(event);
     const group = this.gizmo?.group, handle = this.hovered;
     if (!group || !handle) return false;

@@ -28,9 +28,12 @@ function NumberField({ label, value, step, onCommit }: {
 }
 
 export function ModelingPanel() {
-  const { controller, modelingView, perspective } = useSpaceUiFields('controller', 'modelingView', 'perspective');
+  const { controller, modelingView, perspective, touchMode, mobileModelingPropsOpen } = useSpaceUiFields(
+    'controller', 'modelingView', 'perspective', 'touchMode', 'mobileModelingPropsOpen',
+  );
   const tool = controller?.modeling;
   const { selection, editable, creationDimensions } = modelingView;
+  if (touchMode && !mobileModelingPropsOpen && !creationDimensions) return null;
   const value = selection?.value;
   const position = value?.position || [0, 0, 0];
   const scale = value?.scale || [1, 1, 1];
@@ -50,12 +53,24 @@ export function ModelingPanel() {
     </label>)}
   </div>;
 
-  return <aside id="modeling-panel" aria-label="Decoration properties" className="selector-panel-wrapper modeling-panel"
-    onPointerDown={event => { event.stopPropagation(); if (controller?.isLocked) tool?.openPrecision(); }}
+  return <aside id="modeling-panel" aria-label="Decoration properties" className={`selector-panel-wrapper modeling-panel${touchMode ? ' is-mobile-sheet' : ''}`}
+    onPointerDown={event => { event.stopPropagation(); if (!touchMode && controller?.isLocked) tool?.openPrecision(); }}
     onMouseDown={event => event.stopPropagation()}>
     <div className="palette-info-row">
-      <span className="palette-title">Modeling</span>
-      <span className="mode-badge std">DECORATION</span>
+      <div className="selector-title-group">
+        <span className="palette-title">Modeling</span>
+        <span className="mode-badge std">DECORATION</span>
+      </div>
+      {touchMode ? (
+        <button
+          type="button"
+          className="palette-editor-close"
+          aria-label="Close decoration properties"
+          onClick={() => spaceUiStore.setMobileModelingPropsOpen(false)}
+        >
+          ×
+        </button>
+      ) : null}
     </div>
     {creationDimensions && <div className="modeling-hint" role="status">Creating {creationDimensions.map((value: number) => Number(value.toFixed(3))).join(' × ')} m<br />{perspective === 'first_person' ? 'Wheel' : 'Shift+Wheel'}: thickness · release RMB: create · Esc: cancel</div>}
     {selection ? <>
@@ -67,7 +82,9 @@ export function ModelingPanel() {
       </fieldset>
       {selection.terrain && <div className="modeling-hint">Bound to this block: removing the block removes the decoration. Position is relative to the block centre.</div>}
       {!modelingView.canEdit && <div className="modeling-hint">Stop the entity and obtain edit access to change this decoration.</div>}
-    </> : <div className="modeling-hint">Select a decoration with LMB to inspect its position, rotation and dimensions. RMB on an entity or a standard terrain block adds one.</div>}
+    </> : <div className="modeling-hint">{touchMode
+      ? 'Tap Select to inspect a decoration, Add to create one on a block or entity, or drag the 3D arrows directly.'
+      : 'Select a decoration with LMB to inspect its position, rotation and dimensions. RMB on an entity or a standard terrain block adds one.'}</div>}
   </aside>;
 }
 

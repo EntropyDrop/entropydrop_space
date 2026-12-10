@@ -1,13 +1,28 @@
 import * as THREE from 'three';
 import { MICRO_SIZE } from '@entropydrop/space-engine/voxel/MicroGrid.ts';
 import { toMicroPlacementItem } from '../inventory/InventoryMicroPlacement.ts';
-import { getEntityPlacementShape } from '../inventory/InventoryPlacementGeometry.ts';
+import { getEntityPlacementShape, getRotatedEntityPlacementBounds } from '../inventory/InventoryPlacementGeometry.ts';
 import { TransformGizmo, transformAxis, transformGizmoSize, transformScreenPoint, transformViewCamera,
   type TransformAxis, type TransformHandle } from '../render/TransformGizmo.ts';
 import { SpecialTool } from './ControlBindings.ts';
+import { TOUCH_GIZMO_PICK_SCALE } from './MobileInput.ts';
 import type { PlayerController } from './PlayerController.ts';
 
 export type HammerPlacementPose = NonNullable<ReturnType<PlayerController['getInventoryPlacementPose']>>;
+
+export interface HammerPlacementHudAnchor {
+  anchor: THREE.Vector3;
+  center: THREE.Vector3;
+}
+
+export interface HammerPlacementHudInfo {
+  itemName: string;
+  gridMode: 'micro' | 'std';
+  gridStepLabel: string;
+  targetName: string | null;
+  targetUnavailable: boolean;
+  actionLabel: 'Place' | 'Attach';
+}
 
 /** Holds construction outside the world until the player confirms the adjusted pose. */
 export class HammerPlacementSession {
@@ -16,10 +31,13 @@ export class HammerPlacementSession {
   private gizmo: TransformGizmo | null = null;
   private hovered: TransformHandle | null = null;
   private center = new THREE.Vector3();
+  private hudTopOffset = new THREE.Vector3(0, 1, 0);
+  private hudBoundsSlot: unknown = null;
+  private hudBoundsQuat = new THREE.Quaternion();
   private installationPivot: THREE.Vector3 | null = null;
   private axesRotation = new THREE.Quaternion();
   private drag: { start: THREE.Vector2; position: THREE.Vector3; axis: TransformAxis;
-    delta: THREE.Vector2; screenVector: THREE.Vector2; size: number } | null = null;
+    delta: THREE.Vector2; screenVector: THREE.Vector2; size: number; useClientDelta: boolean } | null = null;
   private controller: PlayerController;
 
   constructor(controller: PlayerController) { this.controller = controller; }
@@ -45,6 +63,83 @@ export class HammerPlacementSession {
       .applyQuaternion(pose.quaternion || new THREE.Quaternion()).add(pose.position) };
   }
 
+  private syncBoundsFromPose(pose: HammerPlacementPose) {
+    const quaternion = pose.quaternion?.isQuaternion ? pose.quaternion : new THREE.Quaternion();
+    const shape = getEntityPlacementShape(pose.slot);
+    if (shape) {
+      this.center.set(shape.centerX, (shape.minY + shape.maxY) / 2, shape.centerZ);
+      const bounds = getRotatedEntityPlacementBounds(shape, quaternion);
+      this.hudTopOffset.set((bounds.minX + bounds.maxX) / 2, bounds.maxY, (bounds.minZ + bounds.maxZ) / 2);
+    } else {
+      this.center.set(0, 0, 0);
+      this.hudTopOffset.set(0, 1, 0);
+    }
+    this.hudBoundsSlot = pose.slot ?? null;
+    this.hudBoundsQuat.copy(quaternion);
+  }
+
+  /** World-space anchor above the pinned preview (and its XYZ arrows) for the floating HUD. */
+  getHudAnchor(): HammerPlacementHudAnchor | null {
+    const pose = this.pose;
+    if (!pose?.position) return null;
+    const quaternion = pose.quaternion?.isQuaternion ? pose.quaternion : new THREE.Quaternion();
+    if (this.hudBoundsSlot !== (pose.slot ?? null)
+      || (pose.slot && Math.abs(this.hudBoundsQuat.dot(quaternion)) < 1 - 1e-6)) {
+      this.syncBoundsFromPose(pose);
+    }
+    const center = this.center.clone().applyQuaternion(quaternion).add(pose.position);
+    const anchor = pose.position.clone().add(this.hudTopOffset);
+    if (this.gizmo?.group.visible) {
+      const gizmoScale = this.gizmo.group.scale.x;
+      if (Number.isFinite(gizmoScale) && gizmoScale > 0) {
+        let maxAxisUp = 0;
+        for (const axis of ['x', 'y', 'z'] as const) {
+          maxAxisUp = Math.max(maxAxisUp, transformAxis(axis).applyQuaternion(this.axesRotation).y);
+        }
+        const gizmoTopY = center.y + (maxAxisUp * 1.06 + 0.16) * gizmoScale;
+        if (gizmoTopY > anchor.y) anchor.y = gizmoTopY;
+      }
+    }
+    return { anchor, center };
+  }
+
+  getHudInfo(): HammerPlacementHudInfo | null {
+    const pose = this.pose;
+    if (!pose) return null;
+    const c = this.controller;
+    const slot = pose.slot as (typeof pose.slot & { itemName?: string }) | undefined;
+    const itemName = String(
+      slot?.itemName
+      || slot?.name
+      || c.inventoryItemName?.('item', slot as any, c.selectedInventoryIndex)
+      || 'Placement'
+    );
+    const target = this.installationTarget;
+    let targetName: string | null = null;
+    let targetUnavailable = false;
+    if (target) {
+      targetName = String(
+        target.getComponentName?.(pose.targetNodeId)
+        || target.getComponentName?.()
+        || target.rootComponentName
+        || target.rootComponentId
+        || `Entity #${target.id}`
+      );
+      targetUnavailable = !c.contraptions?.contraptions.includes(target)
+        || !target.getEntityNode?.(pose.targetNodeId)
+        || !target.canEditInternalSelection?.();
+    }
+    const gridMode = c.hammerMicroMode ? 'micro' : 'std';
+    return {
+      itemName,
+      gridMode,
+      gridStepLabel: gridMode === 'micro' ? '0.125 m' : '1 m',
+      targetName,
+      targetUnavailable,
+      actionLabel: target ? 'Attach' : 'Place',
+    };
+  }
+
   begin(installAsComponent = false) {
     const c = this.controller;
     if (this.pose) return true;
@@ -54,7 +149,8 @@ export class HammerPlacementSession {
     if (!slot) { c.ui?.showToast?.('Item slot is empty or cannot be prepared for placement'); return false; }
     const pose = c.getInventoryPlacementPose(slot);
     if (!pose) { c.ui?.showToast?.('Point at a surface to preview placement'); return false; }
-    this.pose = { ...pose, position: pose.position.clone(), quaternion: pose.quaternion?.clone() };
+    const activePose = { ...pose, position: pose.position.clone(), quaternion: pose.quaternion?.clone() };
+    this.pose = activePose;
     this.axesRotation.copy(this.installationTarget
       ? this.installationTarget.getEntityNodeWorldQuaternion(pose.targetNodeId)
       : new THREE.Quaternion());
@@ -76,8 +172,7 @@ export class HammerPlacementSession {
           .add(new THREE.Vector3().fromArray(source.itemPosition || [0, 0, 0]));
       }
     }
-    const shape = getEntityPlacementShape(pose.slot);
-    this.center.set(shape?.centerX || 0, shape ? (shape.minY + shape.maxY) / 2 : 0, shape?.centerZ || 0);
+    this.syncBoundsFromPose(activePose);
     c.updateInventoryPlacementPreview();
     c.ui?.refresh?.();
     c.ui?.showToast?.(`Aim at an XYZ axis and hold LMB to drag · ${c.hammerMicroMode ? 'MICRO' : 'STD'} grid · Enter confirms · RMB cancels`);
@@ -87,6 +182,7 @@ export class HammerPlacementSession {
   cancel(resume = true) {
     if (!this.pose) return false;
     this.pose = null;
+    this.hudBoundsSlot = null;
     this.installationPivot = null;
     this.endDrag();
     this.gizmo?.dispose();
@@ -128,6 +224,13 @@ export class HammerPlacementSession {
     return true;
   }
 
+  /** Nudge the pinned preview along one local axis by a whole number of grid steps. */
+  nudgeAxis(axis: TransformAxis, steps: number) {
+    if (!this.pose || !Number.isFinite(steps) || steps === 0) return false;
+    const step = this.controller.hammerMicroMode ? MICRO_SIZE : 1;
+    return this.moveAlongAxis(axis, steps * step);
+  }
+
   /** Snap the displacement, preserving the original surface/mounting alignment. */
   moveAlongAxis(axis: TransformAxis, distance: number, origin = this.pose?.position.clone()) {
     if (!this.pose || !origin || !Number.isFinite(distance)) return false;
@@ -159,11 +262,11 @@ export class HammerPlacementSession {
     }
   }
 
-  private pickHandle(pointer: THREE.Vector2) {
+  private pickHandle(pointer: THREE.Vector2, pickScale = 1) {
     if (!this.gizmo?.group.visible) return null;
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(pointer, transformViewCamera(this.controller.camera));
-    return this.gizmo.pick(raycaster.ray);
+    return this.gizmo.pick(raycaster.ray, pickScale);
   }
 
   private viewport() {
@@ -172,15 +275,16 @@ export class HammerPlacementSession {
       width: rect?.width || globalThis.innerWidth || 1, height: rect?.height || globalThis.innerHeight || 1 };
   }
 
-  private isSceneEvent(event: MouseEvent) {
+  private isSceneEvent(event: MouseEvent | PointerEvent) {
     const target = event.target as HTMLElement | null;
     return !target || (typeof document !== 'undefined' && target === document.body) || !!target.closest?.('#canvas-container');
   }
 
-  pointerMove(event: MouseEvent) {
+  pointerMove(event: MouseEvent | PointerEvent) {
     this.update();
+    const isTouch = 'pointerType' in event && event.pointerType === 'touch';
     if (this.drag && this.pose) {
-      if (this.controller.isLocked) {
+      if (this.controller.isLocked && !this.drag.useClientDelta) {
         this.drag.delta.x += Number(event.movementX) || 0;
         this.drag.delta.y += Number(event.movementY) || 0;
       } else {
@@ -193,20 +297,28 @@ export class HammerPlacementSession {
     this.hovered = null;
     if (this.isSceneEvent(event) && this.gizmo?.group.visible) {
       const { left, top, width, height } = this.viewport();
-      this.hovered = this.pickHandle(this.controller.isLocked ? new THREE.Vector2()
-        : new THREE.Vector2((event.clientX - left) / width * 2 - 1, -(event.clientY - top) / height * 2 + 1));
+      const useCrosshair = this.controller.isLocked && !isTouch;
+      this.hovered = this.pickHandle(
+        useCrosshair
+          ? new THREE.Vector2()
+          : new THREE.Vector2((event.clientX - left) / width * 2 - 1, -(event.clientY - top) / height * 2 + 1),
+        isTouch ? TOUCH_GIZMO_PICK_SCALE : 1,
+      );
     }
     this.update();
     return !!this.hovered;
   }
 
-  pointerDown(event: MouseEvent) {
+  pointerDown(event: MouseEvent | PointerEvent) {
     if (!this.pose || !this.isSceneEvent(event)) return false;
-    if (event.button === 2) return this.cancel();
-    if (event.button !== 0) return true;
+    const isTouch = 'pointerType' in event && event.pointerType === 'touch';
+    if (!isTouch && event.button === 2) return this.cancel();
+    if (!isTouch && event.button !== 0) return true;
+    if (!isTouch && this.controller.ui?.tryTriggerHammerPlacementControlAtPointer?.(event)) return true;
     this.pointerMove(event);
     const group = this.gizmo?.group, handle = this.hovered;
     if (!group || !handle || !this.pose) {
+      if (isTouch) return false;
       this.controller.tryActivateModeling(event);
       return true;
     }
@@ -215,9 +327,10 @@ export class HammerPlacementSession {
     const axis = transformAxis(handle.axis).applyQuaternion(this.axesRotation);
     const screenVector = transformScreenPoint(group.position.clone().add(axis), camera, width, height)
       .sub(transformScreenPoint(group.position, camera, width, height));
-    if (screenVector.length() < 2) return true;
+    if (screenVector.length() < 2) return !isTouch;
     this.drag = { start: new THREE.Vector2(event.clientX, event.clientY), position: this.pose.position.clone(),
-      axis: handle.axis, delta: new THREE.Vector2(), screenVector, size: group.scale.x };
+      axis: handle.axis, delta: new THREE.Vector2(), screenVector, size: group.scale.x,
+      useClientDelta: !this.controller.isLocked || isTouch };
     return true;
   }
 

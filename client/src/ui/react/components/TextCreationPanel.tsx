@@ -6,19 +6,42 @@ import { useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { MaterialSelector } from './MaterialSelector.tsx';
 
 export function TextCreationPanel() {
-  const { textCreation: view, controller } = useSpaceUiFields('textCreation', 'controller');
+  const { textCreation: view, controller, touchMode } = useSpaceUiFields('textCreation', 'controller', 'touchMode');
   const composing = useRef(false);
   const [draft, setDraft] = useState(view.text);
+  const [minimized, setMinimized] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (!composing.current) setDraft(view.text); }, [view.text, view.open]);
-  useEffect(() => { if (view.open) input.current?.focus(); }, [view.open]);
+  useEffect(() => {
+    if (view.open) {
+      setMinimized(false);
+      if (!touchMode) input.current?.focus();
+    }
+  }, [view.open, touchMode]);
   if (!view.open) return null;
   const session = controller?.textCreation;
-  return <aside className="text-creation-panel" aria-label="Create voxel text"
+  return <aside className={`text-creation-panel${touchMode && minimized ? ' is-minimized' : ''}`} aria-label="Create voxel text"
     onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}
     onContextMenu={event => event.preventDefault()}>
-    <header><div><span className="text-creation-eyebrow">HAMMER / TEXT</span><h2>Create text</h2></div>
-      <button type="button" aria-label="Close text creation" onClick={() => session?.close()}>×</button></header>
+    <header>
+      <div><span className="text-creation-eyebrow">HAMMER / TEXT</span><h2>Create text</h2></div>
+      <div className="text-creation-header-actions">
+        {touchMode ? (
+          <button
+            type="button"
+            className="text-creation-collapse-btn"
+            aria-label={minimized ? 'Expand text options' : 'Minimize text options to drag 3D arrows'}
+            onClick={() => setMinimized(value => !value)}
+          >
+            {minimized ? 'Edit' : '3D'}
+          </button>
+        ) : null}
+        <button type="button" aria-label="Close text creation" onClick={() => session?.close()}>×</button>
+      </div>
+    </header>
+    {minimized && touchMode ? (
+      <p className="text-creation-description">Drag the 3D X / Y / Z arrows to position text, or drag anywhere to look around.</p>
+    ) : <>
     <p className="text-creation-description">Drag the X / Y / Z arrows to position text.<br />Movement snaps to 0.125 m. Chinese and multiline text supported.</p>
     <label htmlFor="voxel-text-content">Text</label>
     <textarea ref={input} id="voxel-text-content" value={draft} rows={3} maxLength={TEXT_MAX_LENGTH}
@@ -61,6 +84,7 @@ export function TextCreationPanel() {
       {view.busy ? <span role="status">Generating preview…</span> : view.error ? <span role="alert">{view.error}</span>
         : <><strong>{view.blockCount.toLocaleString()} voxels</strong><span>{view.width.toFixed(2)} × {view.height.toFixed(2)} m</span></>}
     </div>
+    </>}
     <footer><button type="button" onClick={() => session?.close()}>Cancel <kbd>Esc</kbd></button>
       <button type="button" className="text-creation-submit" disabled={!view.canCreate} onClick={() => session?.create()}>Create text</button></footer>
   </aside>;

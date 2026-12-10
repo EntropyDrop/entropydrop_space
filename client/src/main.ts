@@ -10,6 +10,7 @@ import type { ContraptionPhysics } from '@entropydrop/space-engine/physics/Contr
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import { EntitySimulationClock } from '@entropydrop/space-engine/simulation/EntitySimulationClock.ts';
 import { PlayerController } from './engine/controls/PlayerController.ts';
+import { isTouchCapableDevice } from './engine/controls/MobileInput.ts';
 import { SoundManager } from './engine/audio/SoundManager.ts';
 import { ParticleSystem } from './engine/render/ParticleSystem.ts';
 import { Minimap } from './ui/Minimap.ts';
@@ -282,9 +283,11 @@ class Game {
     this.uiStore.setNavigationSystem(this.navigationSystem);
     this.uiStore.setTutorialActions({
       navigate: async enter => {
+        // Touch browsers often block window.open popups; navigate in-place on mobile.
+        const openInNewTab = enter && !isTouchCapableDevice();
         // Reserve the tab during the click, before awaiting storage writes.
-        const tutorialTab = enter ? window.open('about:blank', '_blank') : null;
-        if (enter && !tutorialTab) {
+        const tutorialTab = openInNewTab ? window.open('about:blank', '_blank') : null;
+        if (openInNewTab && !tutorialTab) {
           this.uiStore.showToast('Allow pop-ups to open the tutorial in a new tab.', { tone: 'warning' });
           return;
         }

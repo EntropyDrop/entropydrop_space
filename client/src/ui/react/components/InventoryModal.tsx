@@ -125,7 +125,7 @@ function Import3DModelPopover() {
   // Close on outside click or ESC
   useEffect(() => {
     if (!isOpen) return;
-    const handleMouseDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: Event) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
@@ -136,10 +136,10 @@ function Import3DModelPopover() {
         setIsOpen(false);
       }
     };
-    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);
@@ -491,6 +491,10 @@ function InventoryItemCard({
   index,
   item,
   isHotbar,
+  touchMode = false,
+  isSelected = false,
+  isSwapSource = false,
+  onSlotTap,
   onPublish,
   draggedIndex,
   dragOverIndex,
@@ -504,6 +508,10 @@ function InventoryItemCard({
   index: number;
   item: any;
   isHotbar?: boolean;
+  touchMode?: boolean;
+  isSelected?: boolean;
+  isSwapSource?: boolean;
+  onSlotTap?: (index: number) => void;
   onPublish: (category: InventoryCategory, item: any) => void;
   draggedIndex?: number | null;
   dragOverIndex?: number | null;
@@ -526,10 +534,15 @@ function InventoryItemCard({
 
   return (
     <div
-      className={`backpack-slot-card group ${item ? 'filled' : 'empty'} ${isHotbar ? 'hotbar-slot' : 'storage-slot'} ${isDragging ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
+      className={`backpack-slot-card group ${item ? 'filled' : 'empty'} ${isHotbar ? 'hotbar-slot' : 'storage-slot'} ${isDragging ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''} ${isSelected ? 'is-selected' : ''} ${isSwapSource ? 'is-swap-source' : ''}`}
       data-category={category}
       data-slot-index={index}
+      onClick={touchMode ? () => onSlotTap?.(index) : undefined}
       onDragStart={e => {
+        if (touchMode) {
+          e.preventDefault();
+          return;
+        }
         const target = e.target as HTMLElement | null;
         if (target?.tagName === 'INPUT' || target?.closest('.backpack-slot-name-row')) {
           e.preventDefault();
@@ -541,9 +554,9 @@ function InventoryItemCard({
       onDragLeave={onDragLeave}
       onDrop={e => onDrop?.(e, index)}
       onDragEnd={onDragEnd}
-      title={item ? `${name} (Slot #${index + 1}${isHotbar ? ' · Hotbar' : ''}) · Drag to reorder` : `Empty slot #${index + 1}`}
+      title={item ? `${name} (Slot #${index + 1}${isHotbar ? ' · Hotbar' : ''})${touchMode ? ' · Tap for actions' : ' · Drag to reorder'}` : `Empty slot #${index + 1}`}
     >
-      <div className="backpack-slot-thumb-container" draggable={Boolean(item)}>
+      <div className="backpack-slot-thumb-container" draggable={!touchMode && Boolean(item)}>
         <span className={`backpack-slot-index ${isHotbar ? 'hotbar-badge' : ''}`}>#{index + 1}</span>
         {thumbnail ? (
           <img className="inv-slot-thumb" src={thumbnail} alt={name || fallback} draggable={false} />
@@ -554,7 +567,7 @@ function InventoryItemCard({
         )}
         {count > 0 && <span className="backpack-slot-count">{count}</span>}
 
-        {item && (
+        {item && !touchMode && (
           <div className="backpack-slot-edge-actions" onClick={e => e.stopPropagation()}>
             <button
               type="button"
@@ -642,9 +655,55 @@ function InventorySlotsRow({ items, onPublish }: {
   items: any[];
   onPublish: (category: InventoryCategory, item: any) => void;
 }) {
+  const { touchMode, controller, selectedInventoryIndex } = useSpaceUiFields('touchMode', 'controller', 'selectedInventoryIndex');
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [selectedSlotIndex, setSelectedSlotIndex] = useState<number | null>(null);
+  const [swapSourceIndex, setSwapSourceIndex] = useState<number | null>(null);
   const storageGridRef = useRef<HTMLDivElement>(null);
+
+  const selectedItem = selectedSlotIndex !== null ? items[selectedSlotIndex] : null;
+  const activeSelectionIndex = selectedItem ? selectedSlotIndex : null;
+  const selectedFallback = activeSelectionIndex !== null ? `Item ${activeSelectionIndex + 1}` : '';
+  const selectedName = selectedItem && activeSelectionIndex !== null
+    ? (controller?.inventoryItemName?.('item', selectedItem, activeSelectionIndex) || selectedItem?.name || selectedItem?.rootComponentId || selectedFallback)
+    : '';
+
+  const handleSlotTap = (index: number) => {
+    if (swapSourceIndex !== null) {
+      if (swapSourceIndex === index) {
+        setSwapSourceIndex(null);
+        return;
+      }
+      spaceUiStore.swapInventorySlots('item', swapSourceIndex, index);
+      spaceUiStore.showToast(`Swapped slot #${swapSourceIndex + 1} with #${index + 1}`);
+      setSwapSourceIndex(null);
+      setSelectedSlotIndex(index);
+      return;
+    }
+    if (!items[index]) {
+      setSelectedSlotIndex(null);
+      return;
+    }
+    setSelectedSlotIndex(current => current === index ? null : index);
+  };
+
+  const handleEquipOrMoveToHotbar = () => {
+    if (activeSelectionIndex === null || !selectedItem) return;
+    if (activeSelectionIndex < 9) {
+      spaceUiStore.selectInventorySlot(activeSelectionIndex);
+      spaceUiStore.toggleInventoryModal(false);
+      return;
+    }
+    const emptyHotbar = Array.from({ length: 9 }, (_, i) => i).find(i => !items[i]);
+    const targetHotbar = emptyHotbar !== undefined
+      ? emptyHotbar
+      : (selectedInventoryIndex >= 0 && selectedInventoryIndex < 9 ? selectedInventoryIndex : 0);
+    spaceUiStore.swapInventorySlots('item', activeSelectionIndex, targetHotbar);
+    spaceUiStore.selectInventorySlot(targetHotbar);
+    setSelectedSlotIndex(targetHotbar);
+    spaceUiStore.showToast(`Moved "${selectedName}" to Hotbar #${targetHotbar + 1}`);
+  };
 
   const renderSlot = (index: number, isHotbar: boolean) => (
     <InventoryItemCard
@@ -653,6 +712,10 @@ function InventorySlotsRow({ items, onPublish }: {
       index={index}
       item={items[index]}
       isHotbar={isHotbar}
+      touchMode={touchMode}
+      isSelected={touchMode && activeSelectionIndex === index}
+      isSwapSource={touchMode && swapSourceIndex === index}
+      onSlotTap={handleSlotTap}
       onPublish={onPublish}
       draggedIndex={draggedIndex}
       dragOverIndex={dragOverIndex}
@@ -683,6 +746,89 @@ function InventorySlotsRow({ items, onPublish }: {
 
   return (
     <div className="backpack-slots-container">
+      {touchMode && (swapSourceIndex !== null || (activeSelectionIndex !== null && selectedItem)) ? (
+        <div id="backpack-touch-action-bar" className="backpack-touch-action-bar" role="region" aria-label="Selected slot actions">
+          {swapSourceIndex !== null ? (
+            <>
+              <span className="backpack-touch-action-label">Tap any slot to swap with #{swapSourceIndex + 1}</span>
+              <button
+                type="button"
+                className="backpack-section-btn"
+                onClick={() => setSwapSourceIndex(null)}
+              >
+                Cancel
+              </button>
+            </>
+          ) : activeSelectionIndex !== null && selectedItem ? (
+            <>
+              <span className="backpack-touch-action-label" title={selectedName}>
+                #{activeSelectionIndex + 1} · {selectedName}
+              </span>
+              <div className="backpack-touch-action-buttons">
+                <button
+                  type="button"
+                  id="backpack-touch-equip-btn"
+                  className="backpack-section-btn primary"
+                  onClick={handleEquipOrMoveToHotbar}
+                >
+                  {activeSelectionIndex < 9 ? 'Use' : 'To Hotbar'}
+                </button>
+                <button
+                  type="button"
+                  id="backpack-touch-swap-btn"
+                  className="backpack-section-btn"
+                  onClick={() => setSwapSourceIndex(activeSelectionIndex)}
+                >
+                  Swap
+                </button>
+                <button
+                  type="button"
+                  className="backpack-pixel-btn publish"
+                  title={SPACE_LOCAL_SESSION ? 'Publish in Space Online' : 'Publish to market (AGPL-3.0)'}
+                  aria-label={SPACE_LOCAL_SESSION ? 'Publish item online' : 'Publish item to market'}
+                  onClick={() => onPublish('item', selectedItem)}
+                >
+                  <PixelPublishIcon />
+                </button>
+                <button
+                  type="button"
+                  className="backpack-pixel-btn"
+                  title="Copy item"
+                  aria-label="Copy item"
+                  onClick={() => spaceUiStore.copyInventoryItem('item', activeSelectionIndex)}
+                >
+                  <PixelCopyIcon />
+                </button>
+                <button
+                  type="button"
+                  className="backpack-pixel-btn"
+                  title="Export Protobuf"
+                  aria-label="Export Protobuf"
+                  onClick={() => spaceUiStore.downloadProtobuf(
+                    spaceUiStore.inventoryProtobufFilename(selectedName, selectedFallback),
+                    controller?.encodeInventoryItem?.('item', selectedItem)
+                  )}
+                >
+                  <PixelExportIcon />
+                </button>
+                <button
+                  type="button"
+                  className="backpack-pixel-btn danger"
+                  title="Delete item"
+                  aria-label="Delete item"
+                  onClick={() => {
+                    spaceUiStore.deleteInventoryItem('item', activeSelectionIndex);
+                    setSelectedSlotIndex(null);
+                  }}
+                >
+                  <PixelDeleteIcon />
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       <div
         className="backpack-section-subgroup hotbar-group"
         onWheel={event => {
@@ -695,6 +841,7 @@ function InventorySlotsRow({ items, onPublish }: {
           <div className="backpack-hotbar-label-group">
             <span className="backpack-hotbar-badge">HOTBAR</span>
           </div>
+          {touchMode ? <span className="backpack-subgroup-hint">Swipe Slots 1–9</span> : null}
         </div>
         <div className="backpack-slots-row hotbar-grid">
           {Array.from({ length: 9 }, (_, index) => renderSlot(index, true))}
@@ -706,7 +853,11 @@ function InventorySlotsRow({ items, onPublish }: {
           <div className="backpack-storage-label-group">
             <span className="backpack-storage-label">Backpack Storage · Slots 10–198</span>
           </div>
-          <span className="backpack-subgroup-hint">Scroll down for storage · Drag items to swap with hotbar</span>
+          <span className="backpack-subgroup-hint">
+            {touchMode
+              ? 'Tap a slot to equip, swap, or manage'
+              : 'Scroll down for storage · Drag items to swap with hotbar'}
+          </span>
         </div>
         <div className="backpack-items-grid backpack-storage-grid" id="inventory-grid" ref={storageGridRef}>
           {Array.from({ length: MAX_BACKPACK_ITEM_SLOTS - 9 }, (_, offset) => renderSlot(offset + 9, false))}
@@ -1261,7 +1412,9 @@ function OnlineMarketSection({
 }
 
 export function InventoryModal() {
-  const state = useSpaceUiFields('activeInventoryCategory', 'activeModal', 'controller', 'inventoryRevision', 'selectedInventoryIndex', 'activeColorSetId');
+  const state = useSpaceUiFields(
+    'activeInventoryCategory', 'activeModal', 'controller', 'inventoryRevision', 'selectedInventoryIndex', 'activeColorSetId', 'touchMode',
+  );
   const activeCategory: 'item' | 'colorset' = state.activeInventoryCategory === 'colorset' ? 'colorset' : 'item';
 
   const [marketRefreshKey, setMarketRefreshKey] = useState(0);
@@ -1273,13 +1426,13 @@ export function InventoryModal() {
 
   const AGPL_STORAGE_KEY = 'space_market_agpl_acknowledged';
 
-  // Small screen auto-collapse detection
+  // Small screen / touch auto-collapse detection
   const isSmallScreen = useCallback(() => {
-    return typeof window !== 'undefined' && window.innerWidth < 1100;
-  }, []);
+    return state.touchMode || (typeof window !== 'undefined' && window.innerWidth < 1100);
+  }, [state.touchMode]);
 
   const [marketOpen, setMarketOpen] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
+    if (state.touchMode || typeof window === 'undefined') return false;
     return window.innerWidth >= 1100;
   });
 
@@ -1405,6 +1558,9 @@ export function InventoryModal() {
     <div
       id="inventory-modal"
       className="custom-modal open"
+      onPointerDown={event => {
+        if (event.target === event.currentTarget) spaceUiStore.toggleInventoryModal(false);
+      }}
       onMouseDown={event => {
         if (event.target === event.currentTarget) spaceUiStore.toggleInventoryModal(false);
       }}
@@ -1454,8 +1610,8 @@ export function InventoryModal() {
             <button
               type="button"
               id="close-inv-btn"
-              className="icon-btn"
-              style={{ width: 32, height: 32, fontSize: 16 }}
+              className="icon-btn inventory-close-btn"
+              aria-label="Close backpack"
               title="Close backpack (ESC)"
               onClick={() => spaceUiStore.toggleInventoryModal(false)}
             >
@@ -1465,7 +1621,7 @@ export function InventoryModal() {
         </div>
 
         {activeCategory !== 'colorset' && (
-          <div className={`backpack-tab-panel backpack-split-layout ${marketOpen ? '' : 'market-collapsed'}`} id="backpack-panel-items">
+          <div className={`backpack-tab-panel backpack-split-layout ${marketOpen ? 'market-open' : 'market-collapsed'}`} id="backpack-panel-items">
             <div className="backpack-main-col">
               <div className="backpack-section-header">
                 <div className="backpack-section-title">
@@ -1502,7 +1658,7 @@ export function InventoryModal() {
         )}
 
         {activeCategory === 'colorset' && (
-          <div className={`backpack-tab-panel backpack-split-layout ${marketOpen ? '' : 'market-collapsed'}`} id="backpack-panel-colorset">
+          <div className={`backpack-tab-panel backpack-split-layout ${marketOpen ? 'market-open' : 'market-collapsed'}`} id="backpack-panel-colorset">
             <div className="backpack-main-col">
               <div className="backpack-section-header">
                 <div className="backpack-section-title">

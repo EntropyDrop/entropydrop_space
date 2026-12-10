@@ -398,7 +398,10 @@ export class SceneRenderer {
     this.timeOfDay = 10.0; // 10:00 AM, permanently
 
     // Resize handling
-    window.addEventListener('resize', this.onWindowResize.bind(this));
+    const handleResize = this.onWindowResize.bind(this);
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
+    window.visualViewport?.addEventListener('resize', handleResize);
   }
 
   setupLighting() {
@@ -1177,7 +1180,7 @@ export class SceneRenderer {
     if (this.wrenchPivotGizmo) this.wrenchPivotGizmo.visible = false;
   }
 
-  raycastWrenchPivotGizmo(raycaster: THREE.Raycaster) {
+  raycastWrenchPivotGizmo(raycaster: THREE.Raycaster, pickScale = 1) {
     if (!this.wrenchPivotGizmo?.visible || !raycaster?.ray) return null;
     const flatOrigin = raycaster.ray.origin;
     const flatDirection = raycaster.ray.direction;
@@ -1185,12 +1188,12 @@ export class SceneRenderer {
     const directionBent = bendDirection(
       flatOrigin.x, flatOrigin.y, flatOrigin.z, flatDirection, new THREE.Vector3()
     );
-    return this.raycastWrenchPivotGizmoBent(eyeBent, directionBent);
+    return this.raycastWrenchPivotGizmoBent(eyeBent, directionBent, pickScale);
   }
 
-  raycastWrenchPivotGizmoBent(origin: THREE.Vector3, direction: THREE.Vector3) {
+  raycastWrenchPivotGizmoBent(origin: THREE.Vector3, direction: THREE.Vector3, pickScale = 1) {
     if (!this.wrenchPivotGizmo?.visible || !origin || !direction) return null;
-    const hit = this.wrenchTransformGizmo.pick(new THREE.Ray(origin.clone(), direction.clone().normalize()));
+    const hit = this.wrenchTransformGizmo.pick(new THREE.Ray(origin.clone(), direction.clone().normalize()), pickScale);
     return hit ? { ...hit, handleKey: hit.key } : null;
   }
 
@@ -1447,7 +1450,7 @@ export class SceneRenderer {
     }
   }
 
-  raycastSelectionGizmo(raycaster: THREE.Raycaster): SelectionGizmoHit | null {
+  raycastSelectionGizmo(raycaster: THREE.Raycaster, pickScale = 1): SelectionGizmoHit | null {
     if (!this.selectionAxisGizmo || !this.selectionAxisGizmo.visible) return null;
     const candidates: THREE.Object3D[] = [];
     if (this.selectionGizmoHandles) {
@@ -1476,7 +1479,7 @@ export class SceneRenderer {
     const directionBent = bendDirection(
       flatOrigin.x, flatOrigin.y, flatOrigin.z, flatDirection, new THREE.Vector3()
     );
-    return this.raycastSelectionGizmoBent(eyeBent, directionBent);
+    return this.raycastSelectionGizmoBent(eyeBent, directionBent, pickScale);
   }
 
   /**
@@ -1486,10 +1489,11 @@ export class SceneRenderer {
    * ray and the handle centres the same way the renderer (and the entity pick)
    * do, so the arrows are grabbed exactly where they appear.
    */
-  raycastSelectionGizmoBent(origin: THREE.Vector3, direction: THREE.Vector3): SelectionGizmoHit | null {
+  raycastSelectionGizmoBent(origin: THREE.Vector3, direction: THREE.Vector3, pickScale = 1): SelectionGizmoHit | null {
     if (!this.selectionAxisGizmo || !this.selectionAxisGizmo.visible) return null;
     if (!origin || !direction) return null;
     const ray = new THREE.Ray(origin.clone(), direction.clone().normalize());
+    const scaleFactor = Math.max(1, Number(pickScale) || 1);
     this.selectionAxisGizmo.updateMatrixWorld(true);
     let best: SelectionGizmoHit | null = null;
     const worldPos = new THREE.Vector3();
@@ -1503,7 +1507,7 @@ export class SceneRenderer {
       pick.getWorldPosition(worldPos);
       const pickRadius = pick.geometry instanceof THREE.SphereGeometry
         ? pick.geometry.parameters.radius : SELECTION_GIZMO_PICK_RADIUS;
-      const radius = pickRadius * (handleGroup.scale?.x || 1);
+      const radius = pickRadius * (handleGroup.scale?.x || 1) * scaleFactor;
       bendPointForView(worldPos.x, worldPos.y, worldPos.z, bentCenter);
       sphere.center.copy(bentCenter);
       sphere.radius = radius;
@@ -1766,8 +1770,8 @@ export class SceneRenderer {
   }
 
   onWindowResize() {
-    const width = window.innerWidth;
-    const height = window.innerHeight;
+    const width = Math.max(1, this.container?.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.container?.clientHeight || window.innerHeight);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.applyResolutionScale(this.adaptiveResolution.currentScale, true);

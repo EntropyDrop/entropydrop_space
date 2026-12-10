@@ -13,6 +13,7 @@ import { normalizeWorldTerrainDecoration, type TerrainDecoration } from '@entrop
 import { TransformGizmo, transformAxis, transformGizmoSize, transformScreenPoint, transformViewCamera, type TransformHandle } from '../render/TransformGizmo.ts';
 import { DecorationOwnershipLinks, type DecorationOwnershipEndpoints } from '../render/DecorationOwnershipLink.ts';
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
+import { TOUCH_GIZMO_PICK_SCALE } from './MobileInput.ts';
 
 /** A decoration owner: an entity component, or one standard terrain voxel. */
 type TerrainAnchor = { x: number; y: number; z: number };
@@ -23,7 +24,7 @@ export type EntityDecorationHit = DecorationHitDetails & { contraption: Contrapt
 type DecorationHit = EntityDecorationHit
   | (DecorationHitDetails & { terrain: TerrainAnchor; contraption?: undefined; componentId?: undefined });
 type Edit = { target: Target; before: DecorationDefinition[]; after: DecorationDefinition[] };
-type PointerInput = Pick<MouseEvent, 'clientX' | 'clientY'> & Partial<Pick<MouseEvent, 'movementX' | 'movementY' | 'shiftKey'>>;
+type PointerInput = Pick<MouseEvent, 'clientX' | 'clientY'> & Partial<Pick<PointerEvent, 'movementX' | 'movementY' | 'shiftKey' | 'pointerType'>>;
 type PointerGesture = { locked: boolean; startX: number; startY: number; delta: THREE.Vector2 };
 type Drag = PointerGesture & { target: Target; before: DecorationDefinition[]; start: DecorationDefinition; value: DecorationDefinition;
   handle: TransformHandle; screenVector: THREE.Vector2; size: number; freeMove?: { x: THREE.Vector3; y: THREE.Vector3 } };
@@ -424,7 +425,7 @@ export class ModelingTool {
     this.ownershipLink.setLinks(entries, camera, seconds);
   }
 
-  private isSceneEvent(event: MouseEvent) {
+  private isSceneEvent(event: MouseEvent | PointerEvent) {
     const target = event.target as HTMLElement | null;
     return !target || target === document.body || !!target.closest?.('#canvas-container');
   }
@@ -432,7 +433,8 @@ export class ModelingTool {
   private pointerRay(event?: PointerInput | null) {
     const rect = this.controller.sceneRenderer?.renderer?.domElement?.getBoundingClientRect();
     const width = rect?.width || globalThis.innerWidth, height = rect?.height || globalThis.innerHeight;
-    const pointer = !event || this.controller.isLocked ? new THREE.Vector2() : new THREE.Vector2(
+    const isTouch = event?.pointerType === 'touch';
+    const pointer = !event || (this.controller.isLocked && !isTouch) ? new THREE.Vector2() : new THREE.Vector2(
       (event.clientX - (rect?.left || 0)) / width * 2 - 1, -(event.clientY - (rect?.top || 0)) / height * 2 + 1);
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(pointer, transformViewCamera(this.controller.camera));
@@ -450,7 +452,7 @@ export class ModelingTool {
     return this.raycastDecoration(this.queryPointerRay(ray), ray.origin, ray.direction);
   }
 
-  pointerMove(event: MouseEvent) {
+  pointerMove(event: MouseEvent | PointerEvent) {
     if (this.creation) return this.updateCreation(event);
     if (this.drag) return this.updateDrag(event);
     if (!this.isSceneEvent(event)) {
@@ -459,37 +461,57 @@ export class ModelingTool {
       return false;
     }
     this.renderGizmo();
-    this.hoveredHandle = this.gizmo?.pick(this.pointerRay(event)) || null;
+    const pickScale = 'pointerType' in event && event.pointerType === 'touch' ? TOUCH_GIZMO_PICK_SCALE : 1;
+    this.hoveredHandle = this.gizmo?.pick(this.pointerRay(event), pickScale) || null;
     this.renderGizmo();
     return !!this.hoveredHandle;
   }
 
-  pointerDown(event: MouseEvent) {
+  pointerDown(event: MouseEvent | PointerEvent) {
     if (!this.precisionOpen) return false;
-    if (!this.isSceneEvent(event) || ![0, 2].includes(event.button)) return false;
+    const isTouch = 'pointerType' in event && event.pointerType === 'touch';
+    if (!this.isSceneEvent(event) || (!isTouch && ![0, 2].includes(event.button))) return false;
     if (this.isDragging) return true;
     this.pointerMove(event);
-    if (event.button === 0 && this.hoveredHandle) return this.beginDrag(this.hoveredHandle, event);
+    if ((isTouch || event.button === 0) && this.hoveredHandle) return this.beginDrag(this.hoveredHandle, event);
+    if (isTouch) return false;
     const ray = this.pointerRay(event);
     this.updateTarget(this.queryPointerRay(ray), ray.origin, ray.direction);
     if (event.button === 2) return this.beginCreation(event);
     return this.leftDown(event);
   }
 
+  /** Directly drag a visible modeling transform gizmo handle by touch. */
+  beginTouchGizmoDrag(event: PointerEvent) {
+    if (!this.getSelection() || !this.isSceneEvent(event)) return false;
+    if (this.isDragging) return true;
+    this.renderGizmo();
+    const handle = this.gizmo?.pick(this.pointerRay(event), TOUCH_GIZMO_PICK_SCALE) || null;
+    if (!handle) return false;
+    this.hoveredHandle = handle;
+    return this.beginDrag(handle, event);
+  }
+
   leftDown(event: PointerInput | null = null) {
     if (this.isDragging) return true;
     if (this.controller.handleRunningEntityInteraction(this.hovered?.contraption || this.placement?.target.contraption)) return false;
     this.renderGizmo();
-    this.hoveredHandle = this.gizmo?.pick(this.pointerRay(event)) || null;
+    const pickScale = event?.pointerType === 'touch' ? TOUCH_GIZMO_PICK_SCALE : 1;
+    this.hoveredHandle = this.gizmo?.pick(this.pointerRay(event), pickScale) || null;
     const input = event || { clientX: 0, clientY: 0 };
     if (this.hoveredHandle) return this.beginDrag(this.hoveredHandle, input);
     if (!this.selectHovered()) return false;
-    this.beginFreeDrag(input);
+    if (event?.pointerType !== 'touch') this.beginFreeDrag(input);
     return true;
   }
 
   private gesture(event?: PointerInput | null): PointerGesture {
-    return { locked: !!this.controller.isLocked, startX: event?.clientX || 0, startY: event?.clientY || 0, delta: new THREE.Vector2() };
+    return {
+      locked: !!this.controller.isLocked && event?.pointerType !== 'touch',
+      startX: event?.clientX || 0,
+      startY: event?.clientY || 0,
+      delta: new THREE.Vector2(),
+    };
   }
 
   private updateDelta(gesture: PointerGesture, event: PointerInput) {

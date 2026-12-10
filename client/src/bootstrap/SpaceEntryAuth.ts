@@ -206,27 +206,13 @@ export function renderEntryError(error: unknown) {
   }
 }
 
-export function checkSpaceDevice(): void {
-  const url = new URL(window.location.href);
-  const forcePc = import.meta.env?.DEV && (url.searchParams.get('force_pc') === '1' || url.searchParams.get('force') === '1');
-  const overview = mainSiteUrl('/space/intro');
-  if (isNonPcDevice() && !forcePc) {
-    if (import.meta.env?.DEV) url.searchParams.set('force_pc', '1');
-    throw new SpaceEntryError(
-      'PC_ONLY_REQUIRED',
-      'Open Space on a desktop browser with WebGPU, a keyboard, and a mouse.',
-      overview,
-      'Back to Space Overview',
-      [
-        { label: 'Back to Space Overview', url: overview },
-        ...(import.meta.env?.DEV ? [{ label: 'Try Anyway (Dev)', url: url.href, secondary: true }] : []),
-      ],
-    );
-  }
-  if (!navigator.gpu || typeof document.body.requestPointerLock !== 'function') {
+export function checkSpaceDevice(options?: { hasWebGpu?: boolean; overviewUrl?: string }): void {
+  const overview = options?.overviewUrl ?? mainSiteUrl('/space/intro');
+  const hasWebGpu = options?.hasWebGpu ?? (typeof navigator !== 'undefined' && Boolean((navigator as Navigator & { gpu?: unknown }).gpu));
+  if (!hasWebGpu) {
     throw new SpaceEntryError(
       'BROWSER_UNSUPPORTED',
-      'This browser does not provide WebGPU or pointer lock. Try a supported desktop browser with graphics acceleration enabled.',
+      'This browser does not provide WebGPU. Open Space in a WebGPU-capable desktop or mobile browser with graphics acceleration enabled.',
       overview,
       'Back to Space Overview',
     );

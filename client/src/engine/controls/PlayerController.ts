@@ -56,6 +56,18 @@ import { transformGizmoSize, transformScreenPoint, transformViewCamera, TRANSFOR
 import type { SpaceStorage } from '../storage/BrowserStorage.ts';
 import { CameraPerspectiveTransition } from './CameraPerspectiveTransition.ts';
 import { isPerspectiveToggleCode, SpecialTool, type PlayerPerspective } from './ControlBindings.ts';
+import {
+  isTouchCapableDevice,
+  normalizeTouchControlsPreference,
+  readStoredTouchControlsPreference,
+  resolveTouchControlsActive,
+  saveTouchControlsPreference,
+  TOUCH_GIZMO_PICK_SCALE,
+  TOUCH_LOOK_DRAG_THRESHOLD_PX,
+  TOUCH_TAP_MAX_DURATION_MS,
+  type JoystickAxes,
+  type TouchControlsPreference,
+} from './MobileInput.ts';
 import { ModelingTool, type EntityDecorationHit } from './ModelingTool.ts';
 import { type SelectorShape } from './SelectorShapes.ts';
 // Keep existing imports working while new consumers use the owning modules directly.
@@ -571,11 +583,30 @@ export class PlayerController {
   contraptions: ContraptionManager;
   ui: SpaceUiStore;
 
-  // --- Pointer lock state ---
+  // --- Pointer lock & touch input state ---
   isLocked: boolean;
   pointerLockDesired: boolean;
   ignoreNextLockedMouseMove: boolean;
   mouseSensitivity: number;
+  touchLookSensitivity: number;
+  touchControlsPreference: TouchControlsPreference;
+  touchMode: boolean;
+  touchMultiSelect: boolean;
+  private observedTouchPointer = false;
+  private lastTouchEventAt = -Infinity;
+  private virtualJoystickDirections = { forward: false, backward: false, left: false, right: false, sprint: false };
+  private sceneTouchPointers = new Map<number, {
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    downAt: number;
+    moved: boolean;
+    multiTouch: boolean;
+  }>();
+  private touchPinchDistance: number | null = null;
+  private touchGizmoPointerId: number | null = null;
+  private touchGizmoKind: 'text' | 'hammer' | 'modeling' | 'selector' | 'wrench' | null = null;
 
   // --- Movement key states ---
   keys: {
@@ -634,6 +665,7 @@ export class PlayerController {
   bulkEditJob: BulkEditJob | null;
   serverEntityRunStateHandler: ((contraption: any, state: 'running' | 'stopped') => Promise<any>) | null;
   serverEntityDeleteHandler: ((contraption: any) => Promise<any>) | null = null;
+  private disassemblingEntities?: WeakSet<Contraption>;
   serverEntityClickHandler: ((contraption: Contraption, click: ScriptClickedBlock) => Promise<unknown>) | null = null;
 
   // --- Camera / View Settings ---
@@ -671,6 +703,10 @@ export class PlayerController {
     this.pointerLockDesired = false;
     this.ignoreNextLockedMouseMove = false;
     this.mouseSensitivity = 0.0022;
+    this.touchLookSensitivity = 0.0048;
+    this.touchControlsPreference = readStoredTouchControlsPreference();
+    this.touchMode = resolveTouchControlsActive(this.touchControlsPreference, isTouchCapableDevice(), false);
+    this.touchMultiSelect = false;
 
     // Movement key states
     this.keys = {
@@ -747,6 +783,7 @@ export class PlayerController {
 
     this.setupPointerLock();
     this.setupEventListeners();
+    this.setupTouchEventListeners();
   }
 
   setupPointerLock() {
@@ -791,14 +828,26 @@ export class PlayerController {
   }
 
   syncPointerLockState() {
+    if (this.touchMode) {
+      return this.applyPointerLockState(this.pointerLockDesired);
+    }
     return this.applyPointerLockState(this.pointerLockDesired
       && typeof document !== 'undefined' && document.pointerLockElement === document.body);
+  }
+
+  private usesVirtualTouchLock() {
+    return Boolean(this.touchMode)
+      || (typeof document !== 'undefined' && typeof document.body?.requestPointerLock !== 'function');
   }
 
   requestLock() {
     this.pointerLockDesired = true;
     if (typeof document === 'undefined') {
       return Promise.resolve(false);
+    }
+    if (this.usesVirtualTouchLock()) {
+      this.sound?.init();
+      return Promise.resolve(this.applyPointerLockState(true));
     }
     if (document.pointerLockElement === document.body) {
       this.syncPointerLockState();
@@ -837,15 +886,469 @@ export class PlayerController {
     // exitPointerLock / pointerlockchange are asynchronous in some browsers.
     // Stop consuming look deltas before restoring the system cursor.
     this.applyPointerLockState(false);
+    this.resetTouchControlState();
     this.resetEntityInputState();
     if (typeof document !== 'undefined' && document.exitPointerLock && document.pointerLockElement) {
       try { document.exitPointerLock(); } catch (e) { }
     }
   }
 
+  setTouchControlsPreference(preference: TouchControlsPreference) {
+    this.touchControlsPreference = saveTouchControlsPreference(normalizeTouchControlsPreference(preference));
+    this.syncTouchMode();
+    return this.touchControlsPreference;
+  }
+
+  syncTouchMode() {
+    const next = resolveTouchControlsActive(
+      this.touchControlsPreference,
+      isTouchCapableDevice(),
+      this.observedTouchPointer,
+    );
+    if (next !== this.touchMode) {
+      this.touchMode = next;
+      if (!next) this.resetTouchControlState();
+    }
+    this.ui?.setTouchControlsState?.(this.touchMode, this.touchControlsPreference);
+    return this.touchMode;
+  }
+
+  resetTouchControlState() {
+    this.sceneTouchPointers?.clear();
+    this.touchPinchDistance = null;
+    this.touchGizmoPointerId = null;
+    this.touchGizmoKind = null;
+    if (this.virtualJoystickDirections) {
+      this.setVirtualJoystick({
+        x: 0, y: 0, magnitude: 0,
+        forward: false, backward: false, left: false, right: false, sprint: false,
+      });
+    }
+    if (this.keys) {
+      this.keys.jump = false;
+      this.keys.jumpPressed = false;
+    }
+  }
+
+  applyTouchLookDelta(dx: number, dy: number) {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (dx === 0 && dy === 0) return;
+    this.yaw -= dx * this.touchLookSensitivity;
+    this.pitch -= dy * this.touchLookSensitivity;
+    const maxPitch = Math.PI / 2 - 0.01;
+    this.pitch = Math.max(-maxPitch, Math.min(maxPitch, this.pitch));
+    this.updateCameraRotation();
+    if (this.hammerPlacementActive) this.hammerPlacement.update();
+  }
+
+  zoomThirdPersonByPinch(deltaPixels: number) {
+    if (!Number.isFinite(deltaPixels) || deltaPixels === 0) return;
+    this.cameraSession.zoomThirdPerson(deltaPixels);
+  }
+
+  setVirtualJoystick(axes: JoystickAxes) {
+    const prev = this.virtualJoystickDirections ?? { forward: false, backward: false, left: false, right: false, sprint: false };
+    const next = {
+      forward: Boolean(axes.forward),
+      backward: Boolean(axes.backward),
+      left: Boolean(axes.left),
+      right: Boolean(axes.right),
+      sprint: Boolean(axes.sprint),
+    };
+    this.virtualJoystickDirections = next;
+    if (!this.keys) return;
+    this.keys.forward = next.forward;
+    this.keys.backward = next.backward;
+    this.keys.left = next.left;
+    this.keys.right = next.right;
+
+    if (next.forward || next.backward || next.left || next.right) {
+      if (this.navigationSystem?.isNavigating) {
+        this.navigationSystem.stopNavigation('cancelled');
+      }
+    }
+
+    const syncCode = (code: string, wasDown: boolean, isDown: boolean) => {
+      if (isDown && !wasDown) this.recordEntityKeyDown(code);
+      else if (!isDown && wasDown) this.recordEntityKeyUp(code);
+    };
+    syncCode('KeyW', prev.forward, next.forward);
+    syncCode('KeyS', prev.backward, next.backward);
+    syncCode('KeyA', prev.left, next.left);
+    syncCode('KeyD', prev.right, next.right);
+    if (next.sprint !== prev.sprint) {
+      const modifiers = this.movementModifiers ??= new Set();
+      if (next.sprint) modifiers.add('ControlLeft');
+      else modifiers.delete('ControlLeft');
+      this.syncMovementModifiers();
+      syncCode('ControlLeft', prev.sprint, next.sprint);
+    }
+  }
+
+  setVirtualKey(code: string, pressed: boolean) {
+    if (!code) return;
+    if (pressed) {
+      this.sound?.init();
+      this.recordEntityKeyDown(code);
+      if (code === 'Space') {
+        if (this.navigationSystem?.isNavigating) this.navigationSystem.stopNavigation('cancelled');
+        if (!this.keys.jump) {
+          if (this.isDriving || this.navigationSystem?.isNavigating) {
+            this.lastJumpPressTime = null;
+          } else {
+            const now = performance.now();
+            const elapsed = this.lastJumpPressTime == null ? Infinity : now - this.lastJumpPressTime;
+            if (elapsed >= 0 && elapsed <= 350) {
+              this.toggleFlyMode();
+            } else {
+              this.lastJumpPressTime = now;
+              this.keys.jumpPressed = true;
+            }
+          }
+        }
+        this.keys.jump = true;
+      } else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'ControlLeft' || code === 'ControlRight') {
+        (this.movementModifiers ??= new Set()).add(code);
+        this.syncMovementModifiers();
+      } else if (code === 'KeyW') this.keys.forward = true;
+      else if (code === 'KeyS') this.keys.backward = true;
+      else if (code === 'KeyA') this.keys.left = true;
+      else if (code === 'KeyD') this.keys.right = true;
+    } else {
+      this.recordEntityKeyUp(code);
+      if (code === 'Space') {
+        this.keys.jump = false;
+      } else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'ControlLeft' || code === 'ControlRight') {
+        (this.movementModifiers ??= new Set()).delete(code);
+        this.syncMovementModifiers();
+      } else if (code === 'KeyW') this.keys.forward = false;
+      else if (code === 'KeyS') this.keys.backward = false;
+      else if (code === 'KeyA') this.keys.left = false;
+      else if (code === 'KeyD') this.keys.right = false;
+    }
+  }
+
+  toggleFlyMode() {
+    if (this.isDriving || this.navigationSystem?.isNavigating) return false;
+    this.lastJumpPressTime = null;
+    this.keys.jumpPressed = false;
+    this.physics.isFlying = !this.physics.isFlying;
+    this.physics.velocity.set(0, 0, 0);
+    this.physics.isOnGround = false;
+    this.physics.isCrouching = false;
+    this.physics.ridingContraption = null;
+    this.physics.ridingBodyId = null;
+    this.physics.resetJumpState?.(true);
+    this.ui?.showToast?.(this.physics.isFlying ? 'FLY MODE ON' : 'FLY MODE OFF');
+    this.ui?.refresh?.();
+    return this.physics.isFlying;
+  }
+
+  setTouchMultiSelect(active: boolean) {
+    this.touchMultiSelect = Boolean(active);
+    this.ui?.refresh?.();
+    return this.touchMultiSelect;
+  }
+
+  performPrimaryAction(options: { shiftKey?: boolean; clientX?: number; clientY?: number } = {}) {
+    if (this.worldPickingSuspended || this.ui?.hasAnyModalOpen?.()) return false;
+    this.sound?.init();
+    this.updateAimRaycast();
+    const synthetic = {
+      button: 0,
+      clientX: options.clientX ?? (typeof window !== 'undefined' ? window.innerWidth / 2 : 0),
+      clientY: options.clientY ?? (typeof window !== 'undefined' ? window.innerHeight / 2 : 0),
+      shiftKey: Boolean(options.shiftKey || this.touchMultiSelect),
+      pointerType: this.touchMode ? 'touch' : 'mouse',
+    } as unknown as MouseEvent;
+    const result = this.handleLeftClick(synthetic);
+    this.refreshAimAfterPointerAction();
+    this.ui?.refresh?.();
+    return result;
+  }
+
+  performTouchSceneTap() {
+    if (!this.isLocked || this.worldPickingSuspended || this._textCreationSession?.isOpen) return false;
+    if (this.ui?.hasAnyModalOpen?.() || this.ui?.isEntityContextMenuOpen?.() || this.ui?.getSnapshot?.().selectorContextMenu) {
+      return false;
+    }
+    if (this.activeTool === SpecialTool.WRENCH) {
+      return this.toggleWrenchGrab();
+    }
+    return this.performPrimaryAction();
+  }
+
+  performSecondaryAction(options: { shiftKey?: boolean; clientX?: number; clientY?: number } = {}) {
+    if (this.worldPickingSuspended || this.ui?.hasAnyModalOpen?.()) return false;
+    this.sound?.init();
+    this.updateAimRaycast();
+    const synthetic = {
+      button: 2,
+      clientX: options.clientX ?? (typeof window !== 'undefined' ? window.innerWidth / 2 : 0),
+      clientY: options.clientY ?? (typeof window !== 'undefined' ? window.innerHeight / 2 : 0),
+      shiftKey: Boolean(options.shiftKey || this.touchMultiSelect),
+    } as MouseEvent;
+    if (this.activeTool === SpecialTool.MODELING) {
+      const ok = this.modeling.create();
+      this.refreshAimAfterPointerAction();
+      this.ui?.refresh?.();
+      return ok;
+    }
+    const result = this.handleRightClick(synthetic);
+    this.refreshAimAfterPointerAction();
+    this.ui?.refresh?.();
+    return result;
+  }
+
+  sampleTargetedColorOrAssemble() {
+    if (this.worldPickingSuspended || this.ui?.hasAnyModalOpen?.()) return false;
+    this.sound?.init();
+    this.updateAimRaycast();
+    if (this.currentRaycast && this.currentRaycast.hit
+      && this.currentRaycast.color !== undefined && this.currentRaycast.color !== null) {
+      this.ui?.setBuildColor?.(this.currentRaycast.color);
+      this.ui?.showToast?.('Sampled block color');
+      return true;
+    }
+    return this.sampleTargetedColor();
+  }
+
+  toggleWrenchGrab() {
+    if (this.wrenchGrab?.active) {
+      this.releaseWrenchGrab();
+      this.ui?.refresh?.();
+      return false;
+    }
+    this.sound?.init();
+    this.updateAimRaycast();
+    const grabbed = Boolean(this.startWrenchGrab());
+    this.ui?.refresh?.();
+    return grabbed;
+  }
+
+  adjustWrenchDistance(distanceChange: number) {
+    if (!Number.isFinite(distanceChange) || distanceChange === 0) return false;
+    const clamped = THREE.MathUtils.clamp(distanceChange, -2, 2);
+    const focusedEntity = this.hoveredContraptionHit?.contraption || this.hoveredContraption || this.wrenchPivotTarget?.contraption || null;
+    const grab = this.wrenchGrab;
+    if (grab?.active && (!focusedEntity || focusedEntity === grab.contraption)) {
+      const nextDistance = THREE.MathUtils.clamp(grab.targetDistance + clamped, 0.75, 48);
+      if (nextDistance !== grab.targetDistance) {
+        grab.targetDistance = nextDistance;
+        return true;
+      }
+      return false;
+    }
+    if (focusedEntity) {
+      return this.scrollFocusedWrenchEntity(focusedEntity, this.hoveredContraptionHit, clamped);
+    }
+    return false;
+  }
+
+  rotateActiveToolSelection(direction: 1 | -1, axis: 'x' | 'y') {
+    if (this.activeTool === SpecialTool.HAMMER) {
+      this.rotateActiveInventoryItem(direction, axis);
+      return true;
+    }
+    if ((this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE) && this.hasActiveSelection()) {
+      this.rotateSelection(direction, axis);
+      return true;
+    }
+    return false;
+  }
+
+  private isTouchSceneTarget(target: EventTarget | null) {
+    const element = target as HTMLElement | null;
+    if (!element) return false;
+    if (element === document.body || element.id === 'canvas-container') return true;
+    return Boolean(element.closest?.('#canvas-container'));
+  }
+
+  private isSynthesizedMouseEvent() {
+    return performance.now() - this.lastTouchEventAt < 650;
+  }
+
+  handleSceneTouchPointerDown(e: PointerEvent) {
+    if (e.pointerType !== 'touch') return;
+    this.lastTouchEventAt = performance.now();
+    if (!this.observedTouchPointer) {
+      this.observedTouchPointer = true;
+      this.syncTouchMode();
+    }
+    if (!this.isTouchSceneTarget(e.target)) return;
+    const modalBlocking = this.ui?.hasAnyModalOpen?.() && !this._textCreationSession?.isOpen;
+    if (modalBlocking || this.ui?.isEntityContextMenuOpen?.() || this.ui?.getSnapshot?.().selectorContextMenu) return;
+
+    this.sound?.init();
+
+    if (this.touchGizmoPointerId === null) {
+      if (this._textCreationSession?.isOpen && this._textCreationGizmo?.pointerDown(e)) {
+        this.touchGizmoPointerId = e.pointerId;
+        this.touchGizmoKind = 'text';
+        e.preventDefault();
+        return;
+      }
+      if (this.hammerPlacementActive && this.hammerPlacement.pointerDown(e)) {
+        this.touchGizmoPointerId = e.pointerId;
+        this.touchGizmoKind = 'hammer';
+        e.preventDefault();
+        return;
+      }
+      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.MODELING && this.modeling.beginTouchGizmoDrag(e)) {
+        this.touchGizmoPointerId = e.pointerId;
+        this.touchGizmoKind = 'modeling';
+        e.preventDefault();
+        return;
+      }
+      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.SELECTOR) {
+        this.updateSelectionGizmoPointerHover(e);
+        if (this.hoveredGizmoHandle) {
+          this.startGizmoDrag(this.hoveredGizmoHandle, e);
+          this.touchGizmoPointerId = e.pointerId;
+          this.touchGizmoKind = 'selector';
+          e.preventDefault();
+          return;
+        }
+      }
+      if (!this.worldPickingSuspended && this.activeTool === SpecialTool.WRENCH) {
+        this.updateWrenchGizmoPointerHover(e);
+        if (this.hoveredWrenchGizmoHandle) {
+          this.startWrenchGizmoDrag(this.hoveredWrenchGizmoHandle, e);
+          this.touchGizmoPointerId = e.pointerId;
+          this.touchGizmoKind = 'wrench';
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+
+    if (!this.isLocked && !this._textCreationSession?.isOpen && !this.hammerPlacementActive && !this.modeling?.precisionOpen) {
+      return;
+    }
+
+    const hadActivePointers = this.sceneTouchPointers.size > 0;
+    this.sceneTouchPointers.set(e.pointerId, {
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      downAt: performance.now(),
+      moved: hadActivePointers,
+      multiTouch: hadActivePointers,
+    });
+    if (this.sceneTouchPointers.size >= 2) {
+      for (const pointer of this.sceneTouchPointers.values()) {
+        pointer.multiTouch = true;
+        pointer.moved = true;
+      }
+      if (this.sceneTouchPointers.size === 2) {
+        const [a, b] = [...this.sceneTouchPointers.values()];
+        this.touchPinchDistance = Math.hypot(b.lastX - a.lastX, b.lastY - a.lastY);
+      }
+    }
+  }
+
+  handleSceneTouchPointerMove(e: PointerEvent) {
+    if (e.pointerType !== 'touch') return;
+    this.lastTouchEventAt = performance.now();
+    if (this.touchGizmoPointerId === e.pointerId) {
+      e.preventDefault();
+      if (this.touchGizmoKind === 'text') this._textCreationGizmo?.pointerMove(e);
+      else if (this.touchGizmoKind === 'hammer') this.hammerPlacement.pointerMove(e);
+      else if (this.touchGizmoKind === 'modeling') this.modeling.pointerMove(e);
+      else if (this.touchGizmoKind === 'selector') this.updateGizmoDrag(e);
+      else if (this.touchGizmoKind === 'wrench') this.updateWrenchGizmoDrag(e);
+      return;
+    }
+    const entry = this.sceneTouchPointers.get(e.pointerId);
+    if (!entry) return;
+
+    if (this.sceneTouchPointers.size === 1) {
+      if (!entry.moved) {
+        const travel = Math.hypot(e.clientX - entry.startX, e.clientY - entry.startY);
+        if (travel < TOUCH_LOOK_DRAG_THRESHOLD_PX) return;
+        entry.moved = true;
+      }
+      e.preventDefault();
+      const dx = e.clientX - entry.lastX;
+      const dy = e.clientY - entry.lastY;
+      entry.lastX = e.clientX;
+      entry.lastY = e.clientY;
+      this.applyTouchLookDelta(dx, dy);
+    } else if (this.sceneTouchPointers.size === 2) {
+      e.preventDefault();
+      entry.lastX = e.clientX;
+      entry.lastY = e.clientY;
+      entry.moved = true;
+      entry.multiTouch = true;
+      const [a, b] = [...this.sceneTouchPointers.values()];
+      const distance = Math.hypot(b.lastX - a.lastX, b.lastY - a.lastY);
+      if (this.touchPinchDistance !== null) {
+        const delta = distance - this.touchPinchDistance;
+        if (Math.abs(delta) > 0.5) {
+          if (this.perspective !== 'first_person') {
+            this.zoomThirdPersonByPinch(-delta * 3.2);
+          } else if (this.activeTool === SpecialTool.WRENCH) {
+            this.adjustWrenchDistance(delta * 0.03);
+          }
+        }
+      }
+      this.touchPinchDistance = distance;
+    }
+  }
+
+  handleSceneTouchPointerEnd(e: PointerEvent, cancelled = false) {
+    if (e.pointerType !== 'touch') return;
+    this.lastTouchEventAt = performance.now();
+    if (this.touchGizmoPointerId === e.pointerId) {
+      const kind = this.touchGizmoKind;
+      this.touchGizmoPointerId = null;
+      this.touchGizmoKind = null;
+      if (kind === 'text') this._textCreationGizmo?.endDrag();
+      else if (kind === 'hammer') this._hammerPlacement?.endDrag();
+      else if (kind === 'modeling') this.modeling?.endDrag();
+      else if (kind === 'selector') this.releaseGizmoDrag();
+      else if (kind === 'wrench') this.releaseWrenchGizmoDrag();
+      return;
+    }
+    const entry = this.sceneTouchPointers.get(e.pointerId);
+    if (!entry) return;
+    this.sceneTouchPointers.delete(e.pointerId);
+    if (this.sceneTouchPointers.size < 2) this.touchPinchDistance = null;
+
+    const isTap = !cancelled
+      && !entry.moved
+      && !entry.multiTouch
+      && this.sceneTouchPointers.size === 0
+      && (performance.now() - entry.downAt) <= TOUCH_TAP_MAX_DURATION_MS;
+    if (isTap) {
+      this.performTouchSceneTap();
+    }
+  }
+
+  private setupTouchEventListeners() {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+
+    document.addEventListener('pointerdown', (e: PointerEvent) => {
+      this.handleSceneTouchPointerDown(e);
+    }, { passive: false });
+
+    document.addEventListener('pointermove', (e: PointerEvent) => {
+      this.handleSceneTouchPointerMove(e);
+    }, { passive: false });
+
+    document.addEventListener('pointerup', (e: PointerEvent) => {
+      this.handleSceneTouchPointerEnd(e, false);
+    });
+    document.addEventListener('pointercancel', (e: PointerEvent) => {
+      this.handleSceneTouchPointerEnd(e, true);
+    });
+  }
+
   setupEventListeners() {
     // Mouse Look
     document.addEventListener('mousemove', (e) => {
+      if (this.isSynthesizedMouseEvent()) return;
       if (this._textCreationSession?.isOpen) {
         this._textCreationGizmo?.pointerMove(e);
         return;
@@ -901,6 +1404,7 @@ export class PlayerController {
     });
 
     document.addEventListener('mouseup', (e) => {
+      if (this.isSynthesizedMouseEvent()) return;
       if (e.button === 2) this.modeling?.endCreation();
       if (e.button !== 0) return;
       this.finishEntityPlaybackClick(e);
@@ -908,12 +1412,15 @@ export class PlayerController {
       this._hammerPlacement?.endDrag();
       this.modeling?.endDrag();
       this.releaseWrenchGizmoDrag();
-      this.releaseWrenchGrab();
+      if (!this.touchMode || document.pointerLockElement === document.body) {
+        this.releaseWrenchGrab();
+      }
       this.releaseGizmoDrag();
     });
 
     // Mouse Clicks
     document.addEventListener('mousedown', (e) => {
+      if (this.isSynthesizedMouseEvent()) return;
       if (this._textCreationSession?.isOpen) {
         if (this._textCreationGizmo?.pointerDown(e)) { e.preventDefault(); e.stopPropagation(); }
         return;
@@ -946,6 +1453,10 @@ export class PlayerController {
             return;
           }
         }
+        return;
+      }
+
+      if (this.touchMode && typeof document !== 'undefined' && document.pointerLockElement !== document.body) {
         return;
       }
 
@@ -989,6 +1500,7 @@ export class PlayerController {
     document.addEventListener('keyup', (e) => this.handleKeyUp(e, this.isLocked && this.keys.jump && !e.defaultPrevented));
 
     window.addEventListener('blur', () => {
+      this.resetTouchControlState();
       this._textCreationGizmo?.endDrag();
       this._hammerPlacement?.endDrag();
       this.modeling?.cancelDrag();
@@ -1199,6 +1711,13 @@ export class PlayerController {
               this.assembleSelectionKinematic();
             }
           }
+        }
+        break;
+
+      case 'KeyJ': // J key: align targeted entity to nearest grid and disassemble to terrain (yields to vehicle scripts while driving)
+        if (!this.isDriving && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault?.();
+          if (!e.repeat) void this.disassembleTargetEntity();
         }
         break;
 
@@ -4512,7 +5031,7 @@ export class PlayerController {
     return this.sceneRenderer.raycastWrenchPivotGizmoBent?.(view.position, view.getWorldDirection(new THREE.Vector3())) || null;
   }
 
-  updateWrenchGizmoPointerHover(e: MouseEvent) {
+  updateWrenchGizmoPointerHover(e: MouseEvent | PointerEvent) {
     if (this.worldPickingSuspended || this.isEntityActivelySimulating(this.wrenchPivotTarget?.contraption)) {
       this.clearWrenchPivotDisplay();
       return null;
@@ -4528,14 +5047,15 @@ export class PlayerController {
       (e.clientX / width) * 2 - 1,
       -(e.clientY / height) * 2 + 1
     );
+    const pickScale = 'pointerType' in e && e.pointerType === 'touch' ? TOUCH_GIZMO_PICK_SCALE : 1;
     let hit;
     if (this.sceneRenderer.raycastWrenchPivotGizmoBent) {
       this.wrenchGizmoRaycaster.setFromCamera(pointer, transformViewCamera(this.camera));
       const { origin, direction } = this.wrenchGizmoRaycaster.ray;
-      hit = this.sceneRenderer.raycastWrenchPivotGizmoBent(origin, direction);
+      hit = this.sceneRenderer.raycastWrenchPivotGizmoBent(origin, direction, pickScale);
     } else {
       this.wrenchGizmoRaycaster.setFromCamera(pointer, this.camera);
-      hit = this.sceneRenderer.raycastWrenchPivotGizmo?.(this.wrenchGizmoRaycaster);
+      hit = this.sceneRenderer.raycastWrenchPivotGizmo?.(this.wrenchGizmoRaycaster, pickScale);
     }
     this.hoveredWrenchGizmoHandle = hit || null;
     this.renderWrenchPivotTarget();
@@ -4654,7 +5174,7 @@ export class PlayerController {
       .sub(transformScreenPoint(origin, view, width, height));
   }
 
-  startWrenchGizmoDrag(hit: any, e: MouseEvent | null = null) {
+  startWrenchGizmoDrag(hit: any, e: MouseEvent | PointerEvent | null = null) {
     const target = this.refreshWrenchPivotTargetPose();
     if (!hit || !target?.contraption || !['move', 'rotate'].includes(hit.kind)) return false;
     const contraption = target.contraption;
@@ -4711,7 +5231,8 @@ export class PlayerController {
       totalDistance: 0,
       totalAngle: 0,
       lastX: Number(e?.clientX) || 0,
-      lastY: Number(e?.clientY) || 0
+      lastY: Number(e?.clientY) || 0,
+      useClientDelta: !this.isLocked || Boolean(e && 'pointerType' in e && e.pointerType === 'touch')
     };
     this.sound?.playWrenchClick?.();
     const operation = hit.kind === 'move' ? 'move' : 'rotate';
@@ -4722,16 +5243,17 @@ export class PlayerController {
     return true;
   }
 
-  updateWrenchGizmoDrag(e: MouseEvent) {
+  updateWrenchGizmoDrag(e: MouseEvent | PointerEvent) {
     const drag = this.activeWrenchGizmoDrag;
     if (!drag?.contraption) return false;
-    const dx = this.isLocked
+    const useClient = !this.isLocked || Boolean(drag.useClientDelta);
+    const dx = !useClient
       ? Number(e.movementX) || 0
       : (Number(e.clientX) || 0) - drag.lastX;
-    const dy = this.isLocked
+    const dy = !useClient
       ? Number(e.movementY) || 0
       : (Number(e.clientY) || 0) - drag.lastY;
-    if (!this.isLocked) {
+    if (useClient) {
       drag.lastX = Number(e.clientX) || 0;
       drag.lastY = Number(e.clientY) || 0;
     }
@@ -5245,7 +5767,31 @@ export class PlayerController {
     );
   }
 
+  async disassembleTargetEntity(target: Contraption | null = null): Promise<boolean> {
+    const selectorActive = this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE;
+    const selectorEntity = selectorActive
+      ? (this.selectedBlockSelection?.contraption
+        || this.selectedSubtree?.contraption
+        || this.selectorLevel?.contraption
+        || this.selectorRange?.contraption
+        || this.contraptions?.childSelection?.contraption
+        || null)
+      : null;
+    const resolved = target
+      || this.hoveredContraption
+      || this.wrenchGrab?.contraption
+      || selectorEntity
+      || null;
+    if (!resolved || !this.contraptions?.contraptions?.includes(resolved)) {
+      this.ui?.showToast?.('Point at an entity to disassemble it to terrain.');
+      return false;
+    }
+    return this.performEntityMenuAction(resolved, 'disassemble');
+  }
+
   private async disassembleEntity(contraption: Contraption): Promise<boolean> {
+    const inFlight = (this.disassemblingEntities ??= new WeakSet());
+    if (inFlight.has(contraption)) return false;
     const isServerManaged = contraption.serverManaged === true;
     if (isServerManaged
       && (contraption.serverExecutionMode === 'hosted'
@@ -5258,52 +5804,58 @@ export class PlayerController {
       this.ui?.showToast?.('Entity disassembly is temporarily unavailable', { tone: 'warning' });
       return false;
     }
-    const originalRootRotation = contraption.getRigidBody?.(contraptionRootId(contraption))?.quaternion?.clone?.();
-    if (this.wrenchGrab?.contraption === contraption) this.releaseWrenchGrab();
-    const aligned = await this.snapEntityRotationToGrid(contraption, {
-      save: false,
-      refresh: false
-    });
-    if (!aligned) return false;
-    if (!this.contraptions?.contraptions?.includes(contraption)) {
-      this.ui?.showToast?.('This entity is no longer available', { tone: 'warning' });
-      return false;
-    }
-
-    if (isServerManaged) {
-      try {
-        const deleteEntity = this.serverEntityDeleteHandler;
-        if (!deleteEntity) throw new Error('Entity deletion is unavailable');
-        await deleteEntity(contraption);
-      } catch {
-        if (originalRootRotation?.isQuaternion) {
-          this.applyEntityRotation(contraption, originalRootRotation, { save: false });
-        }
-        this.ui?.showToast?.('Entity could not be disassembled; please try again', { tone: 'warning' });
+    inFlight.add(contraption);
+    try {
+      const originalRootRotation = contraption.getRigidBody?.(contraptionRootId(contraption))?.quaternion?.clone?.();
+      if (this.activeWrenchGizmoDrag?.contraption === contraption) this.releaseWrenchGizmoDrag?.();
+      if (this.wrenchGrab?.contraption === contraption) this.releaseWrenchGrab();
+      const aligned = await this.snapEntityRotationToGrid(contraption, {
+        save: false,
+        refresh: false
+      });
+      if (!aligned) return false;
+      if (!this.contraptions?.contraptions?.includes(contraption)) {
+        this.ui?.showToast?.('This entity is no longer available', { tone: 'warning' });
         return false;
       }
-    }
 
-    if (this.isDriving && this.drivenContraption === contraption) this.toggleDriveVehicle();
-    if ([this.selectedBlockSelection, this.selectedSubtree, this.selectorLevel, this.selectorRange]
-      .some(selection => selection?.contraption === contraption)) this.clearSelection();
-    if (this.hoveredContraption === contraption) this.hoveredContraption = null;
-    if (this.hoveredContraptionHit?.contraption === contraption) this.hoveredContraptionHit = null;
-    const disassembled = this.contraptions.disassembleContraption?.(contraption, {
-      skipRemoteDelete: isServerManaged
-    }) === true;
-    if (!disassembled) {
-      this.ui?.showToast?.('Entity could not be disassembled', { tone: 'warning' });
-      return false;
+      if (isServerManaged) {
+        try {
+          const deleteEntity = this.serverEntityDeleteHandler;
+          if (!deleteEntity) throw new Error('Entity deletion is unavailable');
+          await deleteEntity(contraption);
+        } catch {
+          if (originalRootRotation?.isQuaternion) {
+            this.applyEntityRotation(contraption, originalRootRotation, { save: false });
+          }
+          this.ui?.showToast?.('Entity could not be disassembled; please try again', { tone: 'warning' });
+          return false;
+        }
+      }
+
+      if (this.isDriving && this.drivenContraption === contraption) this.toggleDriveVehicle();
+      if ([this.selectedBlockSelection, this.selectedSubtree, this.selectorLevel, this.selectorRange]
+        .some(selection => selection?.contraption === contraption)) this.clearSelection();
+      if (this.hoveredContraption === contraption) this.hoveredContraption = null;
+      if (this.hoveredContraptionHit?.contraption === contraption) this.hoveredContraptionHit = null;
+      const disassembled = this.contraptions.disassembleContraption?.(contraption, {
+        skipRemoteDelete: isServerManaged
+      }) === true;
+      if (!disassembled) {
+        this.ui?.showToast?.('Entity could not be disassembled', { tone: 'warning' });
+        return false;
+      }
+      this.ui?.notifyContraptionRemoved?.(contraption);
+      this.ui?.refresh?.();
+      const decorations = this.contraptions.lastDisassemblyDecorations ?? { placed: 0, skipped: 0 };
+      this.ui?.showToast?.(`Entity #${contraption.id} aligned to the grid and disassembled`
+        + (decorations.placed ? ` · ${decorations.placed} decoration(s) bound to terrain` : '')
+        + (decorations.skipped ? ` · ${decorations.skipped} decoration(s) dropped (no standard block within 16 m, or chunk full)` : ''),
+        decorations.skipped ? { tone: 'warning' } : undefined);
+      return true;
+    } finally {
+      inFlight.delete(contraption);
     }
-    this.ui?.notifyContraptionRemoved?.(contraption);
-    this.ui?.refresh?.();
-    const decorations = this.contraptions.lastDisassemblyDecorations ?? { placed: 0, skipped: 0 };
-    this.ui?.showToast?.(`Entity #${contraption.id} aligned to the grid and disassembled`
-      + (decorations.placed ? ` · ${decorations.placed} decoration(s) bound to terrain` : '')
-      + (decorations.skipped ? ` · ${decorations.skipped} decoration(s) dropped (no standard block within 16 m, or chunk full)` : ''),
-      decorations.skipped ? { tone: 'warning' } : undefined);
-    return true;
   }
 
   /** Menu commands use their captured entity and optional component rather
@@ -7534,15 +8086,15 @@ export class PlayerController {
     return this.selectionSession.updateSelectionAxisGizmo();
   }
 
-  updateSelectionGizmoPointerHover(e: MouseEvent) {
+  updateSelectionGizmoPointerHover(e: MouseEvent | PointerEvent) {
     return this.selectionSession.updateSelectionGizmoPointerHover(e);
   }
 
-  startGizmoDrag(hit: SelectionGizmoHandle | null, e: MouseEvent | null = null) {
+  startGizmoDrag(hit: SelectionGizmoHandle | null, e: MouseEvent | PointerEvent | null = null) {
     return this.selectionSession.startGizmoDrag(hit, e);
   }
 
-  updateGizmoDrag(e: MouseEvent) {
+  updateGizmoDrag(e: MouseEvent | PointerEvent) {
     return this.selectionSession.updateGizmoDrag(e);
   }
 

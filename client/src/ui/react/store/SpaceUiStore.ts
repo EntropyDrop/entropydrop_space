@@ -1,5 +1,6 @@
 import type { UiPlayerController, UiWorld, UiContraptionManager, UiSceneRenderer, UiNavigationSystem, UiMinimap } from './UiPorts.ts';
 import { EMPTY_TEXT_CREATION, type TextCreationView } from '../../../engine/controls/TextCreationSession.ts';
+import { EMPTY_HAMMER_PLACEMENT, type HammerPlacementView } from '../utils/hammerPlacementHud.ts';
 import * as THREE from 'three';
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { componentOutlineColor } from '@entropydrop/space-engine/render/ComponentOutlineColors.ts';
@@ -17,6 +18,16 @@ import {
   THIRD_PERSON_DISTANCE_LIMITS,
   type PlayerPerspective
 } from '../../../engine/controls/ControlBindings.ts';
+import {
+  extractEntityInputCodes,
+  isTouchCapableDevice,
+  normalizeTouchControlsPreference,
+  readStoredTouchControlsPreference,
+  requiresLandscapeOrientation,
+  resolveTouchControlsActive,
+  saveTouchControlsPreference,
+  type TouchControlsPreference,
+} from '../../../engine/controls/MobileInput.ts';
 import type { SelectorShape } from '../../../engine/controls/SelectorShapes.ts';
 import {
   TORUS_SIZE_X,
@@ -197,6 +208,7 @@ export interface SelectorView {
 export interface SelectorContextMenuView {
   x: number;
   y: number;
+  actionsOnly?: boolean;
 }
 
 export interface EntityContextMenuView extends SelectorContextMenuView {
@@ -298,6 +310,7 @@ export interface SpaceUiSnapshot {
   brushMicro: boolean;
   hammerMicro: boolean;
   hammerPlacementActive: boolean;
+  hammerPlacement: HammerPlacementView;
   bulkEdit: BulkEditView | null;
   tutorialSaving: boolean;
   worldEditSync: WorldEditSyncView;
@@ -328,6 +341,18 @@ export interface SpaceUiSnapshot {
   sessionMode: 'online';
   queuePosition: number | null;
   onlineReady: boolean;
+  touchMode: boolean;
+  touchControlsPreference: TouchControlsPreference;
+  touchMultiSelect: boolean;
+  isFlying: boolean;
+  isDriving: boolean;
+  wrenchGrabActive: boolean;
+  drivenVehicleInputCodes: string[];
+  mobileToolDrawerOpen: boolean;
+  mobileModelingPropsOpen: boolean;
+  mobileMenuOpen: boolean;
+  mobileNavOpen: boolean;
+  landscapeBlocked: boolean;
 }
 
 type Listener = () => void;
@@ -351,7 +376,7 @@ const EMPTY_SELECTOR: SelectorView = {
   canAssemble: false,
   canAssembleKinematic: false,
   isSubContraptionAssembly: false,
-  assembleLabel: 'Assemble (G)',
+  assembleLabel: 'Assemble (Dynamic)',
   canCopy: false,
   canModify: false,
   canDelete: false
@@ -500,6 +525,7 @@ export class SpaceUiStore {
     brushMicro: false,
     hammerMicro: false,
     hammerPlacementActive: false,
+    hammerPlacement: EMPTY_HAMMER_PLACEMENT,
     bulkEdit: null,
     tutorialSaving: false,
     worldEditSync: EMPTY_WORLD_EDIT_SYNC,
@@ -529,7 +555,24 @@ export class SpaceUiStore {
     effectsEnabled: true,
     sessionMode: 'online',
     queuePosition: null,
-    onlineReady: false
+    onlineReady: false,
+    touchMode: resolveTouchControlsActive(readStoredTouchControlsPreference(), isTouchCapableDevice()),
+    touchControlsPreference: readStoredTouchControlsPreference(),
+    touchMultiSelect: false,
+    isFlying: false,
+    isDriving: false,
+    wrenchGrabActive: false,
+    drivenVehicleInputCodes: [],
+    mobileToolDrawerOpen: false,
+    mobileModelingPropsOpen: false,
+    mobileMenuOpen: false,
+    mobileNavOpen: false,
+    landscapeBlocked: typeof window !== 'undefined'
+      && requiresLandscapeOrientation(
+        resolveTouchControlsActive(readStoredTouchControlsPreference(), isTouchCapableDevice()),
+        window.innerWidth,
+        window.innerHeight,
+      )
   };
 
   subscribe = (listener: Listener): (() => void) => {
@@ -575,7 +618,21 @@ export class SpaceUiStore {
     } : EMPTY_MODELING_VIEW);
     next.editorDefinitionVersion = next.editingContraption?.definitionVersion ?? 0;
     next.textCreation = retainView(previous.textCreation, next.controller?.textCreationView ?? EMPTY_TEXT_CREATION);
-    next.hammerPlacementActive = !!next.controller?.hammerPlacementActive;
+    const derivedHammerPlacement = next.controller
+      ? this.buildHammerPlacementView(next.controller)
+      : (partial.hammerPlacement ?? previous.hammerPlacement);
+    next.hammerPlacement = retainView(previous.hammerPlacement, derivedHammerPlacement);
+    next.hammerPlacementActive = next.controller
+      ? !!next.controller.hammerPlacementActive
+      : next.hammerPlacement.active;
+    next.isFlying = Boolean(next.controller?.physics?.isFlying);
+    next.isDriving = Boolean(next.controller?.isDriving);
+    next.wrenchGrabActive = Boolean(next.controller?.wrenchGrab?.active);
+    next.touchMultiSelect = Boolean(next.controller?.touchMultiSelect);
+    next.drivenVehicleInputCodes = retainView(
+      previous.drivenVehicleInputCodes,
+      next.isDriving ? extractEntityInputCodes(next.controller?.drivenContraption) : [],
+    );
     next.componentProperties = retainView(previous.componentProperties, next.activeModal === 'code'
       ? next.editingContraption?.getNodeProperties?.(next.selectedComponentNodeId) ?? null : null);
     this.snapshot = next;
@@ -707,6 +764,12 @@ export class SpaceUiStore {
     const fov = Number(controller?.fov || 75);
     const perspective = (controller?.perspective || 'first_person') as PlayerPerspective;
     const cameraDistance = Number(controller?.thirdPersonDistance || 4);
+    const touchControlsPreference = normalizeTouchControlsPreference(
+      controller?.touchControlsPreference ?? this.snapshot.touchControlsPreference,
+    );
+    const touchMode = typeof controller?.touchMode === 'boolean'
+      ? controller.touchMode
+      : resolveTouchControlsActive(touchControlsPreference, isTouchCapableDevice());
     this.patch({
       controller,
       hammerMicro: Boolean(controller?.hammerMicroMode),
@@ -714,6 +777,8 @@ export class SpaceUiStore {
       fov,
       perspective,
       cameraDistance,
+      touchControlsPreference,
+      touchMode,
       selectedMaterialId: normalizeVoxelMaterialId(controller?.selectedMaterialId)
     });
 
@@ -894,11 +959,12 @@ export class SpaceUiStore {
 
   startGame(capturePointer = true): void {
     this.patch({ hasStarted: true, activeModal: null });
-    if (capturePointer) void this.snapshot.controller?.requestLock?.();
+    if (capturePointer && !this.snapshot.landscapeBlocked) void this.snapshot.controller?.requestLock?.();
   }
 
   resumeFromCanvas(): void {
     const state = this.snapshot;
+    if (state.landscapeBlocked) return;
     if (state.textCreation.open) return;
     if (state.controller?.modeling?.capturesPointer()) return;
     if (state.hasStarted && !state.activeModal && !state.apiDocsOpen
@@ -911,8 +977,84 @@ export class SpaceUiStore {
     this.patch({ pointerLocked: !!locked, hasStarted: locked ? true : this.snapshot.hasStarted });
   }
 
+  setTouchControlsState(active: boolean, preference?: TouchControlsPreference): void {
+    const nextPreference = preference
+      ? normalizeTouchControlsPreference(preference)
+      : this.snapshot.touchControlsPreference;
+    const nextActive = Boolean(active);
+    if (nextActive === this.snapshot.touchMode && nextPreference === this.snapshot.touchControlsPreference) {
+      return;
+    }
+    this.patch({
+      touchMode: nextActive,
+      touchControlsPreference: nextPreference,
+      ...(nextActive ? {} : {
+        mobileMenuOpen: false,
+        mobileToolDrawerOpen: false,
+        mobileModelingPropsOpen: false,
+        landscapeBlocked: false,
+      }),
+    });
+  }
+
+  setLandscapeBlocked(blocked: boolean): void {
+    const next = Boolean(blocked);
+    if (next === this.snapshot.landscapeBlocked) return;
+    this.patch({ landscapeBlocked: next });
+    const controller = this.snapshot.controller;
+    if (next) {
+      controller?.resetTouchControlState?.();
+      controller?.unlock?.();
+    } else if (
+      this.snapshot.touchMode
+      && this.snapshot.hasStarted
+      && !this.hasAnyModalOpen()
+      && !this.snapshot.selectorContextMenu
+      && !this.snapshot.entityContextMenu
+      && !this.snapshot.paletteEditorOpen
+    ) {
+      void controller?.requestLock?.();
+    }
+  }
+
+  setTouchControlsPreference(preference: TouchControlsPreference): void {
+    const normalized = saveTouchControlsPreference(normalizeTouchControlsPreference(preference));
+    if (this.snapshot.controller?.setTouchControlsPreference) {
+      this.snapshot.controller.setTouchControlsPreference(normalized);
+      return;
+    }
+    const active = resolveTouchControlsActive(normalized, isTouchCapableDevice());
+    this.setTouchControlsState(active, normalized);
+  }
+
+  setMobileToolDrawerOpen(open?: boolean): void {
+    const next = open === undefined ? !this.snapshot.mobileToolDrawerOpen : Boolean(open);
+    this.patch({
+      mobileToolDrawerOpen: next,
+      ...(next ? { mobileMenuOpen: false } : { paletteEditorOpen: false }),
+    });
+  }
+
+  setMobileModelingPropsOpen(open?: boolean): void {
+    const next = open === undefined ? !this.snapshot.mobileModelingPropsOpen : Boolean(open);
+    this.patch({ mobileModelingPropsOpen: next });
+  }
+
+  setMobileMenuOpen(open?: boolean): void {
+    const next = open === undefined ? !this.snapshot.mobileMenuOpen : Boolean(open);
+    this.patch({ mobileMenuOpen: next, ...(next ? { mobileToolDrawerOpen: false } : {}) });
+  }
+
+  setMobileNavOpen(open?: boolean): void {
+    const next = open === undefined ? !this.snapshot.mobileNavOpen : Boolean(open);
+    this.patch({ mobileNavOpen: next, ...(next ? { mobileMenuOpen: false } : {}) });
+  }
+
   hasAnyModalOpen(): boolean {
-    return this.snapshot.activeModal !== null || this.snapshot.apiDocsOpen || this.snapshot.textCreation.open;
+    return this.snapshot.activeModal !== null
+      || this.snapshot.apiDocsOpen
+      || this.snapshot.textCreation.open
+      || this.snapshot.landscapeBlocked;
   }
 
   private saveCurrentDraft(): void {
@@ -941,10 +1083,11 @@ export class SpaceUiStore {
       apiDocsOpen: false,
       selectorContextMenu: null,
       entityContextMenu: null,
-      agentSetupOpen: false
+      agentSetupOpen: false,
+      mobileMenuOpen: false
     });
     if (controller?.activeTool === SpecialTool.HAMMER) this.syncInventoryState();
-    if (resumePointerLock) void controller?.requestLock?.();
+    if (resumePointerLock || (this.snapshot.touchMode && this.snapshot.hasStarted)) void controller?.requestLock?.();
     else controller?.unlock?.();
   }
 
@@ -966,7 +1109,14 @@ export class SpaceUiStore {
         this.snapshot.controller?.setActiveInventoryCategory?.(targetCategory);
         this.patch({ activeInventoryCategory: targetCategory });
       }
-      this.patch({ activeModal: modal, apiDocsOpen: false, selectorContextMenu: null, entityContextMenu: null });
+      this.patch({
+        activeModal: modal,
+        apiDocsOpen: false,
+        selectorContextMenu: null,
+        entityContextMenu: null,
+        mobileMenuOpen: false,
+        mobileToolDrawerOpen: false,
+      });
       this.snapshot.controller?.unlock?.();
       if (modal === 'inventory') this.syncInventoryState();
     } else {
@@ -1060,6 +1210,7 @@ export class SpaceUiStore {
   }
 
   handleEscape(): boolean {
+    if (this.snapshot.landscapeBlocked) return false;
     if (this.snapshot.textCreation.open) {
       this.snapshot.controller?.closeTextCreation();
       return true;
@@ -1085,7 +1236,7 @@ export class SpaceUiStore {
     return false;
   }
 
-  showSelectorContextMenu(position: { x?: number; y?: number } = {}): void {
+  showSelectorContextMenu(position: { x?: number; y?: number; actionsOnly?: boolean } = {}): void {
     const viewportWidth = typeof window === 'undefined' ? 1024 : window.innerWidth;
     const viewportHeight = typeof window === 'undefined' ? 768 : window.innerHeight;
     const inputX = Number(position.x);
@@ -1097,9 +1248,14 @@ export class SpaceUiStore {
       || (typeof document !== 'undefined' && !!document.pointerLockElement);
     const x = !locked && Number.isFinite(inputX) ? inputX : viewportWidth / 2;
     const y = !locked && Number.isFinite(inputY) ? inputY : viewportHeight / 2;
+    const actionsOnly = position.actionsOnly === true;
     // Publish the overlay first so synchronous lock-state subscribers cannot
     // accidentally resume the canvas between unlocking and opening the menu.
-    this.patch({ selectorContextMenu: { x, y }, entityContextMenu: null, selector: this.buildSelectorView() });
+    this.patch({
+      selectorContextMenu: actionsOnly ? { x, y, actionsOnly: true } : { x, y },
+      entityContextMenu: null,
+      selector: this.buildSelectorView(),
+    });
     controller?.unlock?.();
   }
 
@@ -1141,6 +1297,53 @@ export class SpaceUiStore {
     const success = await this.snapshot.controller?.performEntityMenuAction?.(contraption, action);
     this.refresh();
     return !!success;
+  }
+
+  private buildHammerPlacementView(controller: UiPlayerController): HammerPlacementView {
+    if (!controller.hammerPlacementActive) return EMPTY_HAMMER_PLACEMENT;
+    const info = controller.hammerPlacement?.getHudInfo?.();
+    if (info) return { active: true, ...info };
+    const gridMode = controller.hammerMicroMode ? 'micro' : 'std';
+    return {
+      active: true,
+      itemName: 'Placement',
+      gridMode,
+      gridStepLabel: gridMode === 'micro' ? '0.125 m' : '1 m',
+      targetName: null,
+      targetUnavailable: false,
+      actionLabel: 'Place',
+    };
+  }
+
+  confirmHammerPlacement(): boolean {
+    return this.snapshot.controller?.hammerPlacement?.confirm?.() ?? false;
+  }
+
+  cancelHammerPlacement(): boolean {
+    return this.snapshot.controller?.cancelHammerPlacement?.() ?? false;
+  }
+
+  tryTriggerHammerPlacementControlAtPointer(event: any): boolean {
+    if (!event || !(this.snapshot.hammerPlacementActive || this.snapshot.controller?.hammerPlacementActive)
+      || typeof document === 'undefined' || !document.elementFromPoint
+      || this.hasAnyModalOpen() || this.snapshot.entityContextMenu || this.snapshot.selectorContextMenu) return false;
+    const locked = this.snapshot.controller?.isLocked || this.snapshot.pointerLocked || document.pointerLockElement;
+    const x = locked ? window.innerWidth / 2 : Number(event.clientX);
+    const y = locked ? window.innerHeight / 2 : Number(event.clientY);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const button = document.elementFromPoint(x, y)?.closest<HTMLButtonElement>('[data-hammer-placement-action]');
+    if (!button || button.disabled) return false;
+    const action = button.dataset.hammerPlacementAction;
+    if (action === 'confirm') {
+      this.confirmHammerPlacement();
+    } else if (action === 'cancel') {
+      this.cancelHammerPlacement();
+    } else {
+      return false;
+    }
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    return true;
   }
 
   tryToggleEntityPlaybackAtPointer(event: any): boolean {
@@ -1325,11 +1528,19 @@ export class SpaceUiStore {
 
   openColorPicker(): void {
     this.snapshot.controller?.unlock?.();
-    this.patch({ paletteEditorOpen: true });
+    this.patch({ paletteEditorOpen: true, mobileMenuOpen: false });
   }
 
-  closeColorPicker(): void {
+  closeColorPicker(resumePointerLock = false): void {
     this.patch({ paletteEditorOpen: false });
+    if (
+      (resumePointerLock || (this.snapshot.touchMode && this.snapshot.hasStarted))
+      && !this.hasAnyModalOpen()
+      && !this.snapshot.selectorContextMenu
+      && !this.snapshot.entityContextMenu
+    ) {
+      void this.snapshot.controller?.requestLock?.();
+    }
   }
 
   private persistPalette(paletteColors: PaletteEntry[]): void {
@@ -2330,7 +2541,7 @@ export class SpaceUiStore {
         canAssemble: canDelete && !!child.ready,
         canAssembleKinematic: false,
         isSubContraptionAssembly: true,
-        assembleLabel: 'Assemble Sub-Contraption (G)',
+        assembleLabel: 'Assemble Sub-Contraption',
         canCopy: canDelete,
         canModify: canDelete,
         canDelete
@@ -2350,7 +2561,7 @@ export class SpaceUiStore {
         canAssemble: false,
         canAssembleKinematic: false,
         isSubContraptionAssembly: true,
-        assembleLabel: 'Assemble Sub-Contraption (G)',
+        assembleLabel: 'Assemble Sub-Contraption',
         canCopy: canDelete,
         canModify: canDelete,
         canDelete
@@ -2370,7 +2581,7 @@ export class SpaceUiStore {
         canAssemble: canDelete,
         canAssembleKinematic: false,
         isSubContraptionAssembly: true,
-        assembleLabel: 'Assemble Sub-Contraption (G)',
+        assembleLabel: 'Assemble Sub-Contraption',
         canCopy: canDelete,
         canModify: canDelete,
         canDelete
@@ -2385,8 +2596,8 @@ export class SpaceUiStore {
       } else if (worldSelection.ready) {
         const bounds = contraptions.getSelectionBounds?.();
         details = bounds
-          ? `Box [2/2] · ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${worldSelection.count} cells) · G assemble · H kinematic · R copy · X cut · Del delete`
-          : `Box [2/2] · ${worldSelection.count} cells · G assemble · H kinematic · R copy · X cut · Del delete`;
+          ? `Box [2/2] · ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${worldSelection.count} cells) · G assemble (dynamic) · H assemble (kinematic) · R copy · X cut · Del delete`
+          : `Box [2/2] · ${worldSelection.count} cells · G assemble (dynamic) · H assemble (kinematic) · R copy · X cut · Del delete`;
       } else {
         details = `${isMicro ? 'Micro box' : 'Box'} [${worldSelection.pointCount}/2] · preview ${worldSelection.count} cells · need ${2 - worldSelection.pointCount} more clicks`;
       }
@@ -2399,7 +2610,7 @@ export class SpaceUiStore {
         canAssemble: canDelete && !!worldSelection.ready,
         canAssembleKinematic: canDelete && !!worldSelection.ready,
         isSubContraptionAssembly: false,
-        assembleLabel: 'Assemble (G)',
+        assembleLabel: 'Assemble (Dynamic)',
         canCopy: canDelete,
         canModify: canDelete,
         canDelete
@@ -2413,13 +2624,13 @@ export class SpaceUiStore {
         shape,
         title: 'Selection Ready',
         details: bounds
-          ? `Region: ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${count} blocks) · G assemble · H kinematic · R copy · X cut`
-          : `Selected structure (${count} blocks) · G assemble · H kinematic · R copy · X cut`,
+          ? `Region: ${bounds.maxX - bounds.minX + 1}x${bounds.maxY - bounds.minY + 1}x${bounds.maxZ - bounds.minZ + 1} (${count} blocks) · G assemble (dynamic) · H assemble (kinematic) · R copy · X cut`
+          : `Selected structure (${count} blocks) · G assemble (dynamic) · H assemble (kinematic) · R copy · X cut`,
         hasSelection: true,
         canAssemble: canDelete,
         canAssembleKinematic: canDelete,
         isSubContraptionAssembly: false,
-        assembleLabel: 'Assemble (G)',
+        assembleLabel: 'Assemble (Dynamic)',
         canCopy: canDelete,
         canModify: canDelete,
         canDelete

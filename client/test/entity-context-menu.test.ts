@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { BlockTypes } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
@@ -548,4 +549,100 @@ test('pointer-lock menu hit-test uses crosshair rather than stale cursor coordin
     (globalThis as any).window = previousWindow;
     (globalThis as any).document = previousDocument;
   }
+});
+
+test('KeyJ disassembles hovered, wrench-grabbed, or selector-selected entity aligned to the nearest grid', async () => {
+  const { controller, target, calls } = harness();
+  controller.activeTool = SpecialTool.SHOVEL;
+  controller.hoveredContraption = target;
+  controller.snapEntityRotationToGrid = async (entity: any) => {
+    calls.push(['align', entity]);
+    return true;
+  };
+  controller.contraptions.disassembleContraption = (entity: any, options: Record<string, unknown>) => {
+    calls.push(['disassemble', entity, options]);
+    return true;
+  };
+  controller.ui.refresh = () => calls.push(['refresh']);
+
+  // While driving, KeyJ yields to vehicle scripts.
+  controller.isDriving = true;
+  controller.handleKeyDown({ code: 'KeyJ', ctrlKey: false, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  await Promise.resolve();
+  assert.equal(calls.length, 0, 'driving yields KeyJ to vehicle scripts');
+  controller.isDriving = false;
+
+  // Modifier keys and repeat events do not trigger disassembly.
+  controller.handleKeyDown({ code: 'KeyJ', ctrlKey: true, metaKey: false, altKey: false, repeat: false, preventDefault() {} } as any);
+  controller.handleKeyDown({ code: 'KeyJ', ctrlKey: false, metaKey: false, altKey: false, repeat: true, preventDefault() {} } as any);
+  await Promise.resolve();
+  assert.equal(calls.length, 0, 'modifiers and repeat keydowns do not trigger KeyJ');
+
+  // Pointing at an entity under any tool disassembles it via KeyJ.
+  let prevented = false;
+  controller.handleKeyDown({
+    code: 'KeyJ', ctrlKey: false, metaKey: false, altKey: false, repeat: false,
+    preventDefault() { prevented = true; }
+  } as any);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(prevented, true);
+  assert.ok(calls.findIndex(call => call[0] === 'align') >= 0);
+  assert.ok(calls.findIndex(call => call[0] === 'align') < calls.findIndex(call => call[0] === 'disassemble'));
+
+  // Falls back to Wrench-grabbed entity when crosshair is not hovering another entity.
+  calls.length = 0;
+  controller.hoveredContraption = null;
+  controller.wrenchGrab = { contraption: target };
+  controller.releaseWrenchGrab = () => { calls.push(['releaseGrab']); controller.wrenchGrab = null; };
+  assert.equal(await controller.disassembleTargetEntity(), true);
+  assert.ok(calls.some(call => call[0] === 'releaseGrab'));
+  assert.ok(calls.some(call => call[0] === 'disassemble' && call[1] === target));
+
+  // Falls back to Selector-selected entity when Selector is active.
+  calls.length = 0;
+  controller.activeTool = SpecialTool.SELECTOR;
+  controller.hoveredContraption = null;
+  controller.wrenchGrab = null;
+  controller.selectedBlockSelection = { contraption: target, nodeId: 'root', blocks: [] };
+  controller.clearSelection = () => { calls.push(['clearSelection']); controller.selectedBlockSelection = null; };
+  assert.equal(await controller.disassembleTargetEntity(), true);
+  assert.ok(calls.some(call => call[0] === 'clearSelection'));
+  assert.ok(calls.some(call => call[0] === 'disassemble' && call[1] === target));
+
+  // Without any targeted entity, KeyJ shows a helpful toast and returns false.
+  calls.length = 0;
+  controller.hoveredContraption = null;
+  controller.wrenchGrab = null;
+  controller.selectedBlockSelection = null;
+  assert.equal(await controller.disassembleTargetEntity(), false);
+  assert.ok(calls.some(call => call[0] === 'toast' && String(call[1]).includes('Point at an entity')));
+});
+
+test('KeyJ guards against concurrent disassembly and exposes UI shortcut hints', async () => {
+  const { controller, target, calls } = harness();
+  let releaseAlign!: () => void;
+  controller.hoveredContraption = target;
+  controller.snapEntityRotationToGrid = () => new Promise<boolean>(resolve => {
+    calls.push(['align']);
+    releaseAlign = () => resolve(true);
+  });
+  controller.contraptions.disassembleContraption = () => {
+    calls.push(['disassemble']);
+    return true;
+  };
+  controller.ui.refresh = () => {};
+
+  const first = controller.disassembleTargetEntity();
+  const second = controller.disassembleTargetEntity();
+  assert.equal(await second, false, 'duplicate in-flight KeyJ press is ignored');
+  releaseAlign();
+  assert.equal(await first, true);
+  assert.equal(calls.filter(call => call[0] === 'disassemble').length, 1);
+
+  const hudSource = readFileSync(new URL('../src/ui/react/components/Hud.tsx', import.meta.url), 'utf8');
+  const modalsSource = readFileSync(new URL('../src/ui/react/components/SimpleModals.tsx', import.meta.url), 'utf8');
+  const menusSource = readFileSync(new URL('../src/ui/react/components/EntityMenus.tsx', import.meta.url), 'utf8');
+  assert.match(hudSource, /disassembleTargetEntity\?\.\(targetEntity\)[^>]*><b>J<\/b> Disassemble</);
+  assert.match(modalsSource, /<kbd className="key-badge">J<\/kbd> Disassemble entity to terrain/);
+  assert.match(menusSource, /convert the entity to terrain voxels \(J\)/);
 });

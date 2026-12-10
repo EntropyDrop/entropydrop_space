@@ -436,6 +436,75 @@ test('standard entities solidify without losing blocks above the legacy y=32 bou
   assert.equal(world.getBlockColor(3, 40, 3), 0x48dbfb);
 });
 
+test('disassembly snaps rotated and off-grid standard, micro, and decorated entities coherently to the nearest grid', () => {
+  const scene = new THREE.Scene();
+  const world = new World(scene) as any;
+  const manager = new ContraptionManager(scene, world, null, null);
+
+  // 1. Standard 2x1x1 entity rotated 90 deg around Y (even length -> exact integer Z centers)
+  // plus sub-voxel translation: must preserve both adjacent cells with zero gaps or collapses.
+  world.setBlock(10, 50, 10, BlockTypes.COLOR_BLOCK, false, 0xff4400);
+  world.setBlock(11, 50, 10, BlockTypes.COLOR_BLOCK, false, 0x00aaff);
+  world.setTerrainDecoration({ id: 'd_front', x: 10, y: 50, z: 10, color: 7, position: [0.25, 0, 0] });
+  manager.setCornerA({ x: 10, y: 50, z: 10 });
+  manager.setCornerB({ x: 11, y: 50, z: 10 });
+  const bar = manager.assembleSelection() as any;
+  assert.ok(bar);
+  const rootBody = bar.getRigidBody(bar.rootComponentId);
+  const rotY90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+  rootBody.quaternion.copy(rotY90);
+  rootBody.position.add(new THREE.Vector3(0.18, -0.12, 0.0));
+  bar.position.copy(rootBody.position);
+  bar.quaternion.copy(rootBody.quaternion);
+  bar.syncAllBodyTransforms();
+  bar.updateTransform();
+
+  assert.equal(manager.disassembleContraption(bar), true);
+  const writtenStandard: Array<{ x: number; y: number; z: number; color: number }> = [];
+  for (let x = 9; x <= 13; x++) {
+    for (let y = 48; y <= 52; y++) {
+      for (let z = 8; z <= 13; z++) {
+        if (world.getBlock(x, y, z) === BlockTypes.COLOR_BLOCK) {
+          writtenStandard.push({ x, y, z, color: world.getBlockColor(x, y, z) });
+        }
+      }
+    }
+  }
+  assert.equal(writtenStandard.length, 2, 'rotated 2-block bar preserves both blocks without collapsing or splitting');
+  assert.equal(writtenStandard[0].x, writtenStandard[1].x);
+  assert.equal(writtenStandard[0].y, 50);
+  assert.equal(writtenStandard[1].y, 50);
+  assert.equal(Math.abs(writtenStandard[0].z - writtenStandard[1].z), 1, 'blocks stay adjacent along Z after 90 deg rotation');
+  const redCell = writtenStandard.find(cell => cell.color === 0xff4400)!;
+  const [boundDeco] = world.terrainDecorations.atAnchor(redCell.x, redCell.y, redCell.z);
+  assert.ok(boundDeco, 'decoration stays anchored to its snapped block');
+  assert.ok(Math.abs(boundDeco.position[2] + 0.25) < 1e-5, 'decoration follows rotated block coherently');
+
+  // 2. Micro-only 2x1x1 bar rotated 90 deg and shifted off the 0.125 m grid
+  const microWorld = new World(new THREE.Scene()) as any;
+  const microManager = new ContraptionManager(new THREE.Scene(), microWorld, null, null);
+  microWorld.setMicroBlock(24, 320, 24, 0x112233);
+  microWorld.setMicroBlock(25, 320, 24, 0x445566);
+  microManager.microSelection = [{ x: 24, y: 320, z: 24 }, { x: 25, y: 320, z: 24 }];
+  const microBar = microManager.assembleSelection() as any;
+  assert.ok(microBar);
+  const microRoot = microBar.getRigidBody(microBar.rootComponentId);
+  microRoot.quaternion.copy(rotY90);
+  microRoot.position.add(new THREE.Vector3(0.03, -0.02, 0.0));
+  microBar.position.copy(microRoot.position);
+  microBar.quaternion.copy(microRoot.quaternion);
+  microBar.syncAllBodyTransforms();
+  microBar.updateTransform();
+
+  assert.equal(microManager.disassembleContraption(microBar), true);
+  assert.equal(microWorld.microVoxels.cells.size, 2, 'rotated micro bar preserves both adjacent micro voxels');
+  const microCoords = [...microWorld.microVoxels.cells.keys()].map(key => key.split(',').map(Number));
+  assert.equal(microCoords[0][0], microCoords[1][0]);
+  assert.equal(microCoords[0][1], 320);
+  assert.equal(microCoords[1][1], 320);
+  assert.equal(Math.abs(microCoords[0][2] - microCoords[1][2]), 1);
+});
+
 test('bulk terrain cells mark exactly the partitions, cells and materials of per-cell edits', () => {
   const cells: number[] = [];
   const add = (x: number, y: number, z: number, color: number, material = 0) => cells.push(x, y, z, (material << 24) | color);

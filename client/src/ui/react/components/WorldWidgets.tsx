@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { LiaAngleDownSolid } from 'react-icons/lia';
-import { useSpaceUi } from '../store/useSpaceUi.ts';
+import { spaceUiStore } from '../store/SpaceUiStore.ts';
+import { useSpaceUi, useSpaceUiFields } from '../store/useSpaceUi.ts';
 
 export function NavigationPanel() {
-  const navigation = useSpaceUi(state => state.navigationSystem);
+  const { navigationSystem: navigation, touchMode, mobileNavOpen } = useSpaceUiFields(
+    'navigationSystem', 'touchMode', 'mobileNavOpen',
+  );
   const [x, setX] = useState('');
   const [y, setY] = useState('');
   const [z, setZ] = useState('');
@@ -23,6 +26,12 @@ export function NavigationPanel() {
       setExpanded(true);
     }
   }, [navigating]);
+
+  useEffect(() => {
+    if (touchMode && mobileNavOpen) {
+      setExpanded(true);
+    }
+  }, [touchMode, mobileNavOpen]);
 
   useEffect(() => {
     if (!navigating) return;
@@ -47,8 +56,10 @@ export function NavigationPanel() {
     }
   };
 
+  if (touchMode && !mobileNavOpen && !navigating) return null;
+
   return (
-    <div id="nav-system-container" className={`nav-system-container ${navigating ? 'navigating' : ''} ${expanded ? 'expanded' : 'collapsed'}`}>
+    <div id="nav-system-container" className={`nav-system-container ${navigating ? 'navigating' : ''} ${expanded ? 'expanded' : 'collapsed'}${touchMode ? ' is-mobile-nav' : ''}`}>
       <div
         className="nav-header"
         id="nav-header-toggle"
@@ -85,8 +96,21 @@ export function NavigationPanel() {
               setExpanded(val => !val);
             }}
           >
-            <LiaAngleDownSolid />
+            <LiaAngleDownSolid aria-hidden="true" />
           </button>
+          {touchMode && (
+            <button
+              type="button"
+              className="nav-toggle-btn nav-close-btn"
+              aria-label="Hide navigation panel"
+              onClick={e => {
+                e.stopPropagation();
+                spaceUiStore.setMobileNavOpen(false);
+              }}
+            >
+              ✕
+            </button>
+          )}
         </div>
       </div>
       <div className="nav-body" id="nav-body" style={{ display: expanded ? 'flex' : 'none' }}>

@@ -7,7 +7,7 @@ export function AgentBuildModal() {
   const open = useSpaceUi(state => state.activeModal === 'agent-build');
   if (!open) return null;
   return (
-    <div id="agent-build-modal" className="custom-modal open" onMouseDown={event => {
+    <div id="agent-build-modal" className="custom-modal open" onPointerDown={event => {
       if (event.target === event.currentTarget) spaceUiStore.toggleAgentBuild(false);
     }}>
       <div className="modal-content agent-build-modal-content" role="dialog" aria-modal="true" aria-labelledby="agent-build-title">

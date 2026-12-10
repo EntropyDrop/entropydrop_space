@@ -11,6 +11,7 @@ import { OnlineSpaceNotice } from './OnlineSpaceNotice.tsx';
 import { spaceUiStore, hostingAvailabilityMessage } from '../store/SpaceUiStore.ts';
 import { useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { entityDisplayName, entityRunStatus, EntityNameplateProjector, EntityNameplateAimHighlighter } from '../utils/entityNameplate.ts';
+import { HammerPlacementHudProjector } from '../utils/hammerPlacementHud.ts';
 import { selectorMenuPosition } from '../utils/selectorMenuPosition.ts';
 
 const statusIcons = { play: FaPlay, stop: FaStop, pause: LiaPauseSolid, waiting: LiaHourglassHalfSolid };
@@ -67,14 +68,34 @@ function EntityActionButton({ label, caption = label, icon: Icon, title = label,
 }
 
 export function EntityNameplates() {
-  const { contraptions, sceneRenderer, hasStarted, activeModal, apiDocsOpen, controller, entityLabels } = useSpaceUiFields(
-    'contraptions', 'sceneRenderer', 'hasStarted', 'activeModal', 'apiDocsOpen', 'controller', 'entityLabels');
+  const { contraptions, sceneRenderer, hasStarted, activeModal, apiDocsOpen, controller, entityLabels, hammerPlacement } = useSpaceUiFields(
+    'contraptions', 'sceneRenderer', 'hasStarted', 'activeModal', 'apiDocsOpen', 'controller', 'entityLabels', 'hammerPlacement');
   const rootRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<any, HTMLDivElement>());
+  const hammerHudRef = useRef<HTMLDivElement>(null);
+  const hammerHudSizeRef = useRef({ width: 0, height: 0 });
   const hidden = !hasStarted || !!activeModal || apiDocsOpen;
+  useEffect(() => {
+    const element = hammerHudRef.current;
+    if (!element || !hammerPlacement.active || hidden) {
+      hammerHudSizeRef.current = { width: 0, height: 0 };
+      return;
+    }
+    const updateSize = () => {
+      if (element.offsetWidth > 0 && element.offsetHeight > 0) {
+        hammerHudSizeRef.current = { width: element.offsetWidth, height: element.offsetHeight };
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [hammerPlacement.active, hammerPlacement.itemName, hammerPlacement.targetName, hammerPlacement.targetUnavailable, hidden]);
   useEffect(() => {
     if (!sceneRenderer?.subscribeWorldOverlay || hidden) return;
     const projector = new EntityNameplateProjector();
+    const hammerProjector = new HammerPlacementHudProjector();
     const highlighter = new EntityNameplateAimHighlighter();
     const unsubscribe = sceneRenderer.subscribeWorldOverlay((camera: any) => {
       const viewport = { width: window.innerWidth, height: window.innerHeight };
@@ -87,13 +108,37 @@ export function EntityNameplates() {
         element.style.top = `${position.y}px`;
         element.style.zIndex = String(Math.round((1 - position.depth) * 1000));
       }
+      const hammerElement = hammerHudRef.current;
+      if (hammerElement) {
+        const anchorInfo = controller?.hammerPlacement?.getHudAnchor?.();
+        if (!anchorInfo) {
+          hammerElement.style.display = 'none';
+        } else {
+          hammerElement.style.display = '';
+          if (hammerHudSizeRef.current.width === 0 && hammerElement.offsetWidth > 0) {
+            hammerHudSizeRef.current = { width: hammerElement.offsetWidth, height: hammerElement.offsetHeight };
+          }
+          const position = hammerProjector.project(anchorInfo.anchor, anchorInfo.center, camera, viewport, hammerHudSizeRef.current);
+          hammerElement.style.display = position ? '' : 'none';
+          if (position) {
+            hammerElement.style.left = `${position.x}px`;
+            hammerElement.style.top = `${position.y}px`;
+            hammerElement.style.zIndex = String(2000 + Math.round((1 - position.depth) * 1000));
+            hammerElement.classList.toggle('is-docked', position.docked);
+          }
+        }
+      }
       // Pointer lock hides the OS cursor; CSS :hover alone cannot track aim.
       // Hit-test once, after all projected labels have moved for this frame.
+      // Touch mode keeps nameplates directly tappable without pointer-lock gating.
       const root = rootRef.current;
       if (root) {
         const state = spaceUiStore.getSnapshot();
-        highlighter.update(root, !!(controller?.isLocked || state.pointerLocked || document.pointerLockElement), viewport,
-          !!(state.activeModal || state.apiDocsOpen || state.entityContextMenu || state.selectorContextMenu));
+        const pointerLockedDesktop = !state.touchMode
+          && !!(controller?.isLocked || state.pointerLocked || document.pointerLockElement);
+        highlighter.update(root, pointerLockedDesktop, viewport,
+          !!(state.activeModal || state.apiDocsOpen || state.entityContextMenu || state.selectorContextMenu
+            || controller?.hammerPlacement?.isDragging));
       }
     });
     return () => { unsubscribe(); highlighter.clear(rootRef.current); };
@@ -127,6 +172,70 @@ export function EntityNameplates() {
           onMouseUp={event => event.stopPropagation()} onClick={open} onContextMenu={open}><LiaEllipsisHSolid size={22} aria-hidden="true" /></button>
       </div>;
     })}
+    {hammerPlacement.active && <div
+      id="hammer-placement-hud"
+      ref={hammerHudRef}
+      className={`entity-nameplate hammer-placement-hud${hammerPlacement.targetUnavailable ? ' is-warning' : ''}`}
+      role="group"
+      aria-label="Hammer placement controls"
+      style={{ display: 'none' }}
+    >
+      <div className="hammer-placement-hud-main">
+        <span className={`hammer-placement-status-dot${hammerPlacement.targetUnavailable ? ' warning' : ''}`} aria-hidden="true" />
+        <div className="entity-nameplate-labels">
+          <span className="entity-nameplate-name" title={hammerPlacement.itemName}>{hammerPlacement.itemName}</span>
+          <span className="hammer-placement-subtitle">
+            {hammerPlacement.targetUnavailable
+              ? 'Target unavailable'
+              : hammerPlacement.targetName
+                ? `Attach to ${hammerPlacement.targetName} · ${hammerPlacement.gridMode.toUpperCase()}`
+                : `Pre-placement · ${hammerPlacement.gridMode.toUpperCase()} (${hammerPlacement.gridStepLabel})`}
+          </span>
+        </div>
+        <div className="hammer-placement-hud-actions">
+          <button
+            type="button"
+            tabIndex={-1}
+            className="hammer-placement-btn confirm"
+            data-hammer-placement-action="confirm"
+            data-entity-nameplate-control="hammer-confirm"
+            disabled={hammerPlacement.targetUnavailable}
+            title={`${hammerPlacement.actionLabel} at current position (Enter)`}
+            onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
+            onMouseUp={event => event.stopPropagation()}
+            onClick={event => { event.preventDefault(); event.stopPropagation(); spaceUiStore.confirmHammerPlacement(); }}
+            onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}
+          >
+            <LiaCheckSolid size={14} aria-hidden="true" />
+            <span>{hammerPlacement.actionLabel}</span>
+            <kbd>Enter</kbd>
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            className="hammer-placement-btn cancel"
+            data-hammer-placement-action="cancel"
+            data-entity-nameplate-control="hammer-cancel"
+            title="Cancel placement (RMB or Esc)"
+            onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
+            onMouseUp={event => event.stopPropagation()}
+            onClick={event => { event.preventDefault(); event.stopPropagation(); spaceUiStore.cancelHammerPlacement(); }}
+            onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}
+          >
+            <LiaTimesSolid size={14} aria-hidden="true" />
+            <span>Cancel</span>
+            <kbd>RMB</kbd>
+          </button>
+        </div>
+      </div>
+      <div className="hammer-placement-hud-hints">
+        <span>Drag <b className="axis-x">X</b> <b className="axis-y">Y</b> <b className="axis-z">Z</b> (LMB)</span>
+        <span className="hammer-placement-hint-sep" aria-hidden="true">·</span>
+        <span><kbd>Enter</kbd> {hammerPlacement.actionLabel.toLowerCase()}</span>
+        <span className="hammer-placement-hint-sep" aria-hidden="true">·</span>
+        <span><kbd>RMB</kbd> / <kbd>Esc</kbd> cancel</span>
+      </div>
+    </div>}
   </div>;
 }
 
@@ -139,7 +248,8 @@ export function EntityContextMenu() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmHosting, setConfirmHosting] = useState(false);
   const [hostingBudget, setHostingBudget] = useState('1');
-  useEffect(() => { setConfirmDelete(false); setConfirmHosting(false); setHostingBudget('1'); }, [entityContextMenu?.contraption, entityContextMenu?.componentId]);
+  const [bodyTypeHelpOpen, setBodyTypeHelpOpen] = useState(false);
+  useEffect(() => { setConfirmDelete(false); setConfirmHosting(false); setHostingBudget('1'); setBodyTypeHelpOpen(false); }, [entityContextMenu?.contraption, entityContextMenu?.componentId]);
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu || !entityContextMenu) return;
@@ -189,6 +299,7 @@ export function EntityContextMenu() {
     } finally { setBusy(false); }
   };
   return <div id="entity-context-menu-layer" className="selector-context-menu-layer"
+    onPointerDown={event => { event.stopPropagation(); if (event.target === event.currentTarget) close(); }}
     onMouseDown={event => { event.stopPropagation(); if (event.target === event.currentTarget) close(); }}
     onMouseUp={event => event.stopPropagation()} onClick={event => event.stopPropagation()}
     onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
@@ -212,9 +323,11 @@ export function EntityContextMenu() {
               : !canChangeBodyType ? 'This entity is read-only or occupied by another endpoint' : `Set root body to ${bodyType}`}
             onClick={() => void run(`set-${bodyType}`)}>{bodyType}</button>)}
         </div>
-        <div className="entity-body-type-help">
+        <div className={`entity-body-type-help${bodyTypeHelpOpen ? ' is-open' : ''}`}>
           <button type="button" className="entity-body-type-help-trigger" aria-label="About entity body types"
-            aria-describedby="entity-body-type-tooltip">?</button>
+            aria-expanded={bodyTypeHelpOpen}
+            aria-describedby="entity-body-type-tooltip"
+            onClick={() => setBodyTypeHelpOpen(value => !value)}>?</button>
           <div id="entity-body-type-tooltip" className="entity-body-type-tooltip" role="tooltip">
             <p><b>kinematic</b>: Moved by scripts; unaffected by gravity and forces. Collision-enabled movement is clipped against other entities.</p>
             <p><b>dynamic</b>: Simulated by physics automatically; responds immediately to forces, and to gravity and collisions when enabled. Switching from kinematic enables gravity.</p>
@@ -235,7 +348,7 @@ export function EntityContextMenu() {
           title={isHosted ? 'Hosted entities cannot be rotated from this client' : 'Stops scripts and resets orientation and component poses while keeping position'}
           onClick={() => void run('reset-rotation')} />
         <EntityActionButton label="Disassemble entity" caption="Disassemble" icon={LiaObjectUngroupSolid} disabled={busy || !canDisassemble}
-          title={isHosted ? 'Hosted entities cannot be disassembled from this client' : 'Align to the nearest grid orientation, then convert the entity to terrain voxels'}
+          title={isHosted ? 'Hosted entities cannot be disassembled from this client' : 'Align to the nearest grid, then convert the entity to terrain voxels (J)'}
           onClick={() => void run('disassemble')} />
         {!SPACE_TUTORIAL && (SPACE_LOCAL_SESSION ? <OnlineSpaceNotice feature="hosting" compact /> : isHosted && entity.serverHostingEnabled ?
           <EntityActionButton label="Stop hosting" icon={FaStop} className="entity-action-stop" disabled={hostingBusy || entity.serverCanManageHosting !== true}

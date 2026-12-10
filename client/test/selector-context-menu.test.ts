@@ -248,6 +248,8 @@ test('Selector context menu exposes mode, every shape, rotation, and all selecti
     assert.ok(source.includes(action), `missing selector menu action: ${action}`);
   }
   assert.match(source, />Select All<\/button>/);
+  assert.ok(source.includes('Assemble (Dynamic)'), 'selector menu should label dynamic assembly explicitly');
+  assert.ok(source.includes('Assemble (Kinematic)'), 'selector menu should label kinematic assembly explicitly');
 });
 
 test('Selector UI enables every selection action only for confirmed A/B', () => {
@@ -275,6 +277,7 @@ test('Selector UI enables every selection action only for confirmed A/B', () => 
   assert.equal(selector().canAssemble, true);
   assert.equal(selector().canAssembleKinematic, true);
   assert.equal(selector().isSubContraptionAssembly, false);
+  assert.equal(selector().assembleLabel, 'Assemble (Dynamic)');
   store.showSelectorContextMenu();
   assert.equal(store.getSnapshot().selector.canDelete, true, 'opening the menu refreshes deletion readiness immediately');
 
@@ -294,5 +297,6 @@ test('Selector UI enables every selection action only for confirmed A/B', () => 
   controller.canEditEntityInternals = () => true;
   assert.equal(selector().isSubContraptionAssembly, true);
   assert.equal(selector().canAssemble, true);
+  assert.equal(selector().assembleLabel, 'Assemble Sub-Contraption');
   assert.equal(selector().canAssembleKinematic, false, 'entity internal selection hides standalone kinematic root assembly');
 });

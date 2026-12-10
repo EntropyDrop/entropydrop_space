@@ -80,13 +80,14 @@ export class TransformGizmo {
     }
   }
 
-  pick(ray: THREE.Ray): TransformHandle | null {
+  pick(ray: THREE.Ray, pickScale = 1): TransformHandle | null {
     if (!this.group.visible) return null;
     this.group.updateWorldMatrix(true, false);
+    const scaleFactor = Math.max(1, Number(pickScale) || 1);
     let best: (TransformHandle & { score: number; distance: number }) | null = null;
     for (const handle of this.handles) {
       if (!this.operations.has(handle.kind)) continue;
-      const radius = handle.radius * this.group.scale.x;
+      const radius = handle.radius * this.group.scale.x * scaleFactor;
       for (const [start, end] of handle.segments) {
         const a = this.group.localToWorld(start.clone()), b = this.group.localToWorld(end.clone());
         const ba = bendPointForView(a.x, a.y, a.z), bb = bendPointForView(b.x, b.y, b.z);

@@ -29,8 +29,13 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   place-items: safe center;
+  min-block-size: 100dvh;
   overflow-y: auto;
-  padding: clamp(12px, 4vw, 24px);
+  padding:
+    max(clamp(12px, 4vw, 24px), env(safe-area-inset-top, 0px))
+    max(clamp(12px, 4vw, 24px), env(safe-area-inset-right, 0px))
+    max(clamp(12px, 4vw, 24px), env(safe-area-inset-bottom, 0px))
+    max(clamp(12px, 4vw, 24px), env(safe-area-inset-left, 0px));
   background: radial-gradient(circle at 50% 30%, #253122 0, #10130f 52%, #080908 100%);
   color: #fff;
 }

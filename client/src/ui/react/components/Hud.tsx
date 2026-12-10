@@ -26,7 +26,10 @@ import {
   LiaShapesSolid,
   LiaBoxesSolid,
   LiaRobotSolid,
-  LiaEyeDropperSolid
+  LiaEyeDropperSolid,
+  LiaBarsSolid,
+  LiaCompassSolid,
+  LiaMapSolid
 } from 'react-icons/lia';
 import { ContraptionMode } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { colorToHex } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
@@ -47,6 +50,7 @@ import { SPACE_OFFLINE_BUILD, SPACE_LOCAL_SESSION, SPACE_TUTORIAL, SPACE_TUTORIA
 import { LuShovel } from "react-icons/lu";
 import { ModelingPanel, ModelingToolbar } from './ModelingPanel.tsx';
 import { MaterialSelector } from './MaterialSelector.tsx';
+import { MobileTopRightControls } from './TouchControls.tsx';
 import modelingToolSvg from '../../../assets/icons/modeling-tool.svg?raw';
 
 function getHotbarToolIcon(toolValue: string): React.ReactNode {
@@ -173,7 +177,9 @@ function hsvToHex(h: number, s: number, v: number) {
 }
 
 function PaletteEditor() {
-  const { paletteColors, selectedColorIndex, paletteEditorOpen } = useSpaceUiFields('paletteColors', 'selectedColorIndex', 'paletteEditorOpen');
+  const { paletteColors, selectedColorIndex, paletteEditorOpen, touchMode } = useSpaceUiFields(
+    'paletteColors', 'selectedColorIndex', 'paletteEditorOpen', 'touchMode',
+  );
   const [activeStop, setActiveStop] = useState(0);
   const [draggedStop, setDraggedStop] = useState<{ index: number; position: number } | null>(null);
   const draggedStopRef = useRef<{ index: number; position: number } | null>(null);
@@ -246,14 +252,24 @@ function PaletteEditor() {
     fallbackColorPickerRef.current?.click();
   };
 
-  return (
-    <div className="palette-editor" role="dialog" aria-label="Palette editor">
+  const close = () => spaceUiStore.closeColorPicker(touchMode);
+
+  const editorDialog = (
+    <div
+      id="palette-editor-dialog"
+      className="palette-editor"
+      role="dialog"
+      aria-label="Palette and material editor"
+      onPointerDown={event => event.stopPropagation()}
+      onMouseDown={event => event.stopPropagation()}
+      onClick={event => event.stopPropagation()}
+    >
       <div className="palette-editor-header">
         <div>
           <strong>Palette {selectedColorIndex + 1}</strong>
           <span>{entry.stops.length > 1 ? `${entry.stops.length}-stop gradient` : 'Solid color'}</span>
         </div>
-        <button type="button" className="palette-editor-close" onClick={() => spaceUiStore.closeColorPicker()} aria-label="Close palette editor">×</button>
+        <button type="button" className="palette-editor-close" onClick={close} aria-label="Close palette editor">×</button>
       </div>
       <div
         className="gradient-stop-rail"
@@ -341,10 +357,22 @@ function PaletteEditor() {
         <span className="palette-sv-cursor" style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%` }} />
       </div>
       <label className="palette-editor-field hue-field">
-        <span>Hue</span>
-        <input type="range" min="0" max="359" value={Math.round(hsv.h)} onChange={event => {
-          spaceUiStore.setPaletteStop(selectedColorIndex, stopIndex, { color: hsvToHex(Number(event.target.value), hsv.s, hsv.v) });
-        }} />
+        <span className="hue-field-label">
+          <span>Hue</span>
+          <span>{Math.round(hsv.h)}°</span>
+        </span>
+        <input
+          className="hue-spectrum-slider"
+          type="range"
+          min="0"
+          max="359"
+          value={Math.round(hsv.h)}
+          aria-valuetext={`${Math.round(hsv.h)} degrees`}
+          style={{ '--hue-thumb-color': hsvToHex(hsv.h, 1, 1) } as React.CSSProperties}
+          onChange={event => {
+            spaceUiStore.setPaletteStop(selectedColorIndex, stopIndex, { color: hsvToHex(Number(event.target.value), hsv.s, hsv.v) });
+          }}
+        />
       </label>
       <div className="palette-editor-fields">
         <label className="palette-editor-field">
@@ -379,6 +407,28 @@ function PaletteEditor() {
       <p className="palette-editor-note">Selector gradients run from point A to B. Brush, shovel, spoon, and non-box selections use the first stop.</p>
     </div>
   );
+
+  if (touchMode) {
+    return (
+      <div
+        id="palette-editor-layer"
+        className="palette-editor-layer"
+        onPointerDown={event => {
+          event.stopPropagation();
+          if (event.target === event.currentTarget) close();
+        }}
+        onMouseDown={event => {
+          event.stopPropagation();
+          if (event.target === event.currentTarget) close();
+        }}
+        onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}
+      >
+        {editorDialog}
+      </div>
+    );
+  }
+
+  return editorDialog;
 }
 
 function PaletteBar({ isBrush = false }: { isBrush?: boolean }) {
@@ -445,7 +495,6 @@ function PaletteBar({ isBrush = false }: { isBrush?: boolean }) {
           );
         })}
       </div>
-      <PaletteEditor />
     </div>
   );
 }
@@ -463,12 +512,17 @@ function InventoryBar() {
       <div className="palette-info-row">
         <div className="palette-title-group">
           <button type="button" className="palette-title" id="backpack-bar-title" title="Click or press B to open full backpack" onClick={() => spaceUiStore.toggleInventoryModal(true)}>
-            <LiaBoxesSolid size={14} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: 3 }} />Backpack
+            <LiaBoxesSolid size={14} aria-hidden="true" style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: 3 }} />Backpack
           </button>
           <button type="button" id="hammer-mode-toggle" disabled={hammerPlacementActive} className="selector-mode-btn" title={hammerPlacementActive ? `Placement adjustment: ${hammerMicro ? 'MICRO' : 'STD'} grid` : `Positioning: ${hammerMicro ? 'MICRO' : 'STD'} · Click or press Tab to switch grid`} onClick={() => controller?.toggleHammerMicroMode?.()}>
             <span className={`mode-badge ${hammerMicro ? 'micro' : 'std'}`}>{hammerMicro ? 'MICRO' : 'STANDARD'}</span>
-            <span className="mode-tab-hint flex items-center gap-0.5">Tab <LiaExchangeAltSolid style={{ display: 'inline' }} /></span>
+            <span className="mode-tab-hint flex items-center gap-0.5">Tab <LiaExchangeAltSolid aria-hidden="true" style={{ display: 'inline' }} /></span>
           </button>
+          {!hammerPlacementActive ? (
+            <button type="button" className="selector-mode-btn hammer-text-trigger" title="Create voxel text (T)" onClick={() => controller?.openTextCreation?.()}>
+              <span className="mode-badge std">TEXT</span>
+            </button>
+          ) : null}
         </div>
         <span className="palette-hotkey-hint">{hammerPlacementActive
           ? <><b>Aim + LMB drag XYZ</b> · <b>Enter</b> Confirm · <b>RMB</b> Cancel</>
@@ -566,41 +620,53 @@ function SelectorPanel() {
           <button
             id="assemble-btn"
             type="button"
-            className="banner-btn primary"
+            className={`banner-btn primary assemble-action-btn${selector.isSubContraptionAssembly ? ' assemble-action-btn-full' : ''}`}
             title={selector.isSubContraptionAssembly
               ? 'Split selected blocks into a kinematic child component (G)'
               : 'Assemble into a dynamic contraption with gravity and collisions (G)'}
             disabled={!selector.canAssemble}
             onClick={() => assembleCurrentSelection(controller)}
           >
-            {selector.assembleLabel}
+            <span>{selector.assembleLabel}</span>
+            <kbd>G</kbd>
           </button>
           {!selector.isSubContraptionAssembly ? (
             <button
               id="assemble-kinematic-btn"
               type="button"
-              className="banner-btn secondary"
+              className="banner-btn secondary assemble-action-btn"
               title="Assemble into an anchored kinematic contraption without gravity (H)"
               disabled={!selector.canAssembleKinematic}
               onClick={() => assembleKinematicSelection(controller)}
             >
-              Kinematic (H)
+              <span>Assemble (Kinematic)</span>
+              <kbd>H</kbd>
             </button>
           ) : null}
           <button id="fill-btn" type="button" className="banner-btn secondary" title="Fill selection with the active color (F)" disabled={!selector.canModify} onClick={() => controller?.fillSelectionBlocks?.()}>
             <span className="btn-color-dot" style={{ background: activeBackground }} />
-            Fill (F)
+            <span>Fill</span>
+            <kbd>F</kbd>
           </button>
           <button id="paint-btn" type="button" className="banner-btn secondary" title="Recolor selection with the active color (P)" disabled={!selector.canModify} onClick={() => controller?.paintSelectionBlocks?.()}>
             <span className="btn-color-dot" style={{ background: activeBackground }} />
-            Paint (P)
+            <span>Paint</span>
+            <kbd>P</kbd>
           </button>
-          <button id="copy-btn" type="button" className="banner-btn secondary" title="Copy selected blocks and complete entities inside the world selection (R)" disabled={!selector.canCopy} onClick={() => controller?.copySelectionSmart?.()}>Copy (R)</button>
-          <button id="cut-btn" type="button" className="banner-btn secondary" title="Cut selection to the hotbar (X)" disabled={!selector.canCopy} onClick={() => controller?.cutSelectionSmart?.()}>Cut (X)</button>
-          <button id="delete-btn" type="button" className="banner-btn danger" title="Delete selection (Del)" disabled={!selector.canDelete} onClick={() => controller?.deleteSelectionBlocks?.()}>Delete (Del)</button>
+          <button id="copy-btn" type="button" className="banner-btn secondary" title="Copy selected blocks and complete entities inside the world selection (R)" disabled={!selector.canCopy} onClick={() => controller?.copySelectionSmart?.()}>
+            <span>Copy</span>
+            <kbd>R</kbd>
+          </button>
+          <button id="cut-btn" type="button" className="banner-btn secondary" title="Cut selection to the hotbar (X)" disabled={!selector.canCopy} onClick={() => controller?.cutSelectionSmart?.()}>
+            <span>Cut</span>
+            <kbd>X</kbd>
+          </button>
+          <button id="delete-btn" type="button" className="banner-btn danger" title="Delete selection (Del)" disabled={!selector.canDelete} onClick={() => controller?.deleteSelectionBlocks?.()}>
+            <span>Delete</span>
+            <kbd>Del</kbd>
+          </button>
         </div>
       </div>
-      <PaletteEditor />
     </div>
   );
 }
@@ -630,7 +696,8 @@ function SelectorContextMenu() {
   if (!selectorContextMenu) return null;
 
   const activeHex = colorToHex(selectedColor ?? 0xf2a93b);
-  const activeBackground = gradientCss(normalizePaletteEntry(paletteColors[selectedColorIndex], activeHex).stops);
+  const activeEntry = normalizePaletteEntry(paletteColors[selectedColorIndex], activeHex);
+  const activeBackground = gradientCss(activeEntry.stops);
   const selectorShapeItems = getSelectorShapeItems();
   const selectedEntity = controller?.selectedBlockSelection?.contraption
     || controller?.selectedSubtree?.contraption
@@ -647,10 +714,16 @@ function SelectorContextMenu() {
     if (selector.micro !== micro) controller?.toggleSelectorMicroMode?.();
   };
 
+  const actionsOnly = selectorContextMenu.actionsOnly === true;
+
   return (
     <div
       id="selector-context-menu-layer"
       className="selector-context-menu-layer"
+      onPointerDown={event => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget) close();
+      }}
       onMouseDown={event => {
         event.stopPropagation();
         if (event.target === event.currentTarget) close();
@@ -662,7 +735,7 @@ function SelectorContextMenu() {
       <div
         id="selector-context-menu"
         ref={menuRef}
-        className="selector-context-menu"
+        className={`selector-context-menu${actionsOnly ? ' is-actions-only' : ''}`}
         role="menu"
         aria-label="Selector actions"
         style={position}
@@ -670,61 +743,77 @@ function SelectorContextMenu() {
       >
         <div className="selector-context-header">
           <div>
-            <div className="selector-context-kicker">SELECTOR MENU</div>
+            <div className="selector-context-kicker">{actionsOnly ? 'SELECTOR ACTIONS' : 'SELECTOR MENU'}</div>
             <div className="selector-context-title">{selector.title}</div>
           </div>
           <button type="button" className="selector-context-close" aria-label="Close selector menu" onClick={close}>×</button>
         </div>
-        {selector.details ? <div className="selector-context-details">{selector.details}</div> : null}
+        {!actionsOnly && selector.details ? <div className="selector-context-details">{selector.details}</div> : null}
 
-        <div className="selector-context-section">
-          <div className="selector-context-section-title">Grid</div>
-          <div className="selector-context-grid two">
-            <button type="button" role="menuitemradio" aria-checked={!selector.micro} className={!selector.micro ? 'active' : ''} onClick={() => run(() => setMicro(false))}>Standard <kbd>Tab</kbd></button>
-            <button type="button" role="menuitemradio" aria-checked={selector.micro} className={selector.micro ? 'active' : ''} onClick={() => run(() => setMicro(true))}>Micro <kbd>Tab</kbd></button>
-          </div>
-        </div>
+        {!actionsOnly ? (
+          <>
+            <div className="selector-context-section">
+              <div className="selector-context-section-title">Grid</div>
+              <div className="selector-context-grid two">
+                <button type="button" role="menuitemradio" aria-checked={!selector.micro} className={!selector.micro ? 'active' : ''} onClick={() => run(() => setMicro(false))}>Standard <kbd>Tab</kbd></button>
+                <button type="button" role="menuitemradio" aria-checked={selector.micro} className={selector.micro ? 'active' : ''} onClick={() => run(() => setMicro(true))}>Micro <kbd>Tab</kbd></button>
+              </div>
+            </div>
 
-        <div className="selector-context-section">
-          <div className="selector-context-section-title">Shape</div>
-          <div className="selector-context-shapes">
-            {selectorShapeItems.map(item => {
-              const Icon = item.icon;
-              const isActive = selector.shape === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={isActive}
-                  className={isActive ? 'active' : ''}
-                  title={`${item.name} · ${item.shortcut}`}
-                  onClick={() => run(() => spaceUiStore.setSelectorShape(item.id))}
-                >
-                  <Icon size={16} />
-                  <span>{item.name}</span>
-                  <kbd>{item.shortcut}</kbd>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+            <div className="selector-context-section">
+              <div className="selector-context-section-title">Shape</div>
+              <div className="selector-context-shapes">
+                {selectorShapeItems.map(item => {
+                  const Icon = item.icon;
+                  const isActive = selector.shape === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isActive}
+                      className={isActive ? 'active' : ''}
+                      title={`${item.name} · ${item.shortcut}`}
+                      onClick={() => run(() => spaceUiStore.setSelectorShape(item.id))}
+                    >
+                      <Icon size={16} />
+                      <span>{item.name}</span>
+                      <kbd>{item.shortcut}</kbd>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-        <div className="selector-context-section">
-          <div className="selector-context-section-title">Rotate Selection</div>
-          <div className="selector-context-grid four">
-            <button type="button" role="menuitem" disabled={!canRotate} title="Rotate left around Y (Left Arrow)" onClick={() => run(() => controller?.rotateSelection?.(-1, 'y'))}>Y− <kbd>←</kbd></button>
-            <button type="button" role="menuitem" disabled={!canRotate} title="Rotate right around Y (Right Arrow)" onClick={() => run(() => controller?.rotateSelection?.(1, 'y'))}>Y+ <kbd>→</kbd></button>
-            <button type="button" role="menuitem" disabled={!canRotate} title="Rotate up around X (Up Arrow)" onClick={() => run(() => controller?.rotateSelection?.(1, 'x'))}>X+ <kbd>↑</kbd></button>
-            <button type="button" role="menuitem" disabled={!canRotate} title="Rotate down around X (Down Arrow)" onClick={() => run(() => controller?.rotateSelection?.(-1, 'x'))}>X− <kbd>↓</kbd></button>
-          </div>
-        </div>
+            <div className="selector-context-section">
+              <div className="selector-context-section-title">Rotate Selection</div>
+              <div className="selector-context-grid four">
+                <button type="button" role="menuitem" disabled={!canRotate} title="Rotate left around Y (Left Arrow)" onClick={() => run(() => controller?.rotateSelection?.(-1, 'y'))}>Y− <kbd>←</kbd></button>
+                <button type="button" role="menuitem" disabled={!canRotate} title="Rotate right around Y (Right Arrow)" onClick={() => run(() => controller?.rotateSelection?.(1, 'y'))}>Y+ <kbd>→</kbd></button>
+                <button type="button" role="menuitem" disabled={!canRotate} title="Rotate up around X (Up Arrow)" onClick={() => run(() => controller?.rotateSelection?.(1, 'x'))}>X+ <kbd>↑</kbd></button>
+                <button type="button" role="menuitem" disabled={!canRotate} title="Rotate down around X (Down Arrow)" onClick={() => run(() => controller?.rotateSelection?.(-1, 'x'))}>X− <kbd>↓</kbd></button>
+              </div>
+            </div>
+          </>
+        ) : null}
 
         <div className="selector-context-section">
           <div className="selector-context-section-title selector-context-color-title">
             <span>Actions</span>
-            <button type="button" className="selector-context-color" title="Edit active palette" onClick={() => run(() => spaceUiStore.openColorPicker())}>
-              <span style={{ background: activeBackground }} />
+            <button
+              type="button"
+              className="selector-context-color"
+              aria-label={`Edit active palette ${activeHex.toUpperCase()}`}
+              title="Edit active palette & material"
+              onClick={() => {
+                spaceUiStore.closeSelectorContextMenu(false);
+                spaceUiStore.openColorPicker();
+              }}
+            >
+              <span
+                className={isMetalVoxelMaterial(activeEntry.materialId) ? 'color-chip-metal' : undefined}
+                style={{ background: activeBackground }}
+              />
               <code>{activeHex.toUpperCase()}</code>
             </button>
           </div>
@@ -732,7 +821,7 @@ function SelectorContextMenu() {
             {selector.isSubContraptionAssembly ? (
               <>
                 <button type="button" role="menuitem" disabled={!canSelectAll} title="Select all directly owned blocks of the current entity component and confirm A/B" onClick={() => run(() => controller?.selectAllSelectionBlocks?.())}>Select All</button>
-                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Split selected blocks into a kinematic child component (G)" onClick={() => run(() => assembleCurrentSelection(controller))}>{selector.assembleLabel}</button>
+                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Split selected blocks into a kinematic child component (G)" onClick={() => run(() => assembleCurrentSelection(controller))}><span>{selector.assembleLabel}</span><kbd>G</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.fillSelectionBlocks?.())}>Fill <kbd>F</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.paintSelectionBlocks?.())}>Paint <kbd>P</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.copySelectionSmart?.())}>Copy <kbd>R</kbd></button>
@@ -742,8 +831,8 @@ function SelectorContextMenu() {
               </>
             ) : (
               <>
-                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Assemble into a dynamic contraption with gravity and collisions (G)" onClick={() => run(() => assembleCurrentSelection(controller))}>Assemble <kbd>G</kbd></button>
-                <button type="button" role="menuitem" disabled={!selector.canAssembleKinematic} title="Assemble into an anchored kinematic contraption without gravity (H)" onClick={() => run(() => assembleKinematicSelection(controller))}>Kinematic <kbd>H</kbd></button>
+                <button type="button" role="menuitem" className="primary" disabled={!selector.canAssemble} title="Assemble into a dynamic contraption with gravity and collisions (G)" onClick={() => run(() => assembleCurrentSelection(controller))}><span>Assemble (Dynamic)</span><kbd>G</kbd></button>
+                <button type="button" role="menuitem" disabled={!selector.canAssembleKinematic} title="Assemble into an anchored kinematic contraption without gravity (H)" onClick={() => run(() => assembleKinematicSelection(controller))}><span>Assemble (Kinematic)</span><kbd>H</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.fillSelectionBlocks?.())}>Fill <kbd>F</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canModify} onClick={() => run(() => controller?.paintSelectionBlocks?.())}>Paint <kbd>P</kbd></button>
                 <button type="button" role="menuitem" disabled={!selector.canCopy} onClick={() => run(() => controller?.copySelectionSmart?.())}>Copy <kbd>R</kbd></button>
@@ -782,6 +871,7 @@ function WrenchPanel() {
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Open more actions for the focused entity (RMB)" onClick={event => targetEntity && spaceUiStore.showEntityContextMenu(targetEntity, { x: event.clientX, y: event.clientY })}><b>RMB</b> More Actions</button>
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at an entity and press C to open its code editor" onClick={() => controller?.openCodeEditorForTarget?.()}><b>C</b> Code</button>
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at a seat block and press V to mount/drive" onClick={() => controller?.toggleDriveVehicle?.()}><b>V</b> Drive</button>
+          <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at an entity and press J to align to the nearest grid and disassemble to terrain" onClick={() => void controller?.disassembleTargetEntity?.(targetEntity)}><b>J</b> Disassemble</button>
         </div>
       </div>
     </div>
@@ -789,21 +879,29 @@ function WrenchPanel() {
 }
 
 function Hotbar() {
-  const { hotbarSlots, selectedHotbarIndex, selector, brushMicro, hammerMicro } = useSpaceUiFields('hotbarSlots', 'selectedHotbarIndex', 'selector', 'brushMicro', 'hammerMicro');
+  const { hotbarSlots, selectedHotbarIndex, touchMode } = useSpaceUiFields(
+    'hotbarSlots', 'selectedHotbarIndex', 'touchMode',
+  );
   return (
     <div id="hotbar">
       {hotbarSlots.map((slot, index) => (
-        <button type="button" key={slot.value} className={`hotbar-slot ${index === selectedHotbarIndex ? 'active' : ''}`} onClick={() => spaceUiStore.selectHotbarSlot(index)}>
+        <button
+          type="button"
+          key={slot.value}
+          className={`hotbar-slot ${index === selectedHotbarIndex ? 'active' : ''}`}
+          aria-label={slot.name}
+          aria-pressed={index === selectedHotbarIndex}
+          onClick={() => {
+            if (touchMode && index === selectedHotbarIndex) {
+              spaceUiStore.setMobileToolDrawerOpen();
+            } else {
+              spaceUiStore.selectHotbarSlot(index);
+            }
+          }}
+        >
           <span className="slot-num">{index + 1}</span>
           <span className="slot-icon">{getHotbarToolIcon(slot.value)}</span>
           <span className="slot-name">{slot.name}</span>
-          {slot.value === SpecialTool.SELECTOR ? (
-            <span className={`slot-mode-badge ${selector.micro ? 'micro' : 'std'}`}>{selector.micro ? 'MICRO' : 'STD'}</span>
-          ) : slot.value === SpecialTool.BRUSH ? (
-            <span className={`slot-mode-badge ${brushMicro ? 'micro' : 'std'}`}>{brushMicro ? 'MICRO' : 'STD'}</span>
-          ) : slot.value === SpecialTool.HAMMER ? (
-            <span className={`slot-mode-badge ${hammerMicro ? 'micro' : 'std'}`}>{hammerMicro ? 'MICRO' : 'STD'}</span>
-          ) : null}
         </button>
       ))}
     </div>
@@ -924,96 +1022,193 @@ function HudMetrics() {
 }
 
 export function Hud() {
-  const state = useSpaceUiFields('hotbarSlots', 'selectedHotbarIndex', 'toast', 'tutorialSaving');
+  const state = useSpaceUiFields(
+    'hotbarSlots', 'selectedHotbarIndex', 'toast', 'tutorialSaving',
+    'touchMode', 'mobileToolDrawerOpen', 'paletteEditorOpen', 'mobileMenuOpen', 'mobileNavOpen', 'minimapEnabled',
+  );
   const activeTool = state.hotbarSlots[state.selectedHotbarIndex]?.value;
+  const showToolPanel = !state.touchMode || state.mobileToolDrawerOpen;
+  const statusCard = (
+    <div className="hud-card">
+      <div className="hud-badge"><span className="hud-badge-dot" />EntropyDrop · Space <span className="hud-beta-badge">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_OFFLINE_BUILD ? 'OFFLINE' : 'BETA'}</span></div>
+      <HudMetrics />
+      <NearbyEntities />
+      {!SPACE_LOCAL_SESSION && <HostedEntities />}
+    </div>
+  );
   return (
     <>
       <div id="crosshair" />
+      {state.touchMode && state.mobileMenuOpen ? (
+        <div
+          className="mobile-menu-backdrop"
+          aria-hidden="true"
+          onPointerDown={event => {
+            event.stopPropagation();
+            spaceUiStore.setMobileMenuOpen(false);
+          }}
+        />
+      ) : null}
       <div id="hud-overlay">
         <div className="hud-top">
-          <div className="hud-card">
-            <div className="hud-badge"><span className="hud-badge-dot" />EntropyDrop · Space <span className="hud-beta-badge">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_OFFLINE_BUILD ? 'OFFLINE' : 'BETA'}</span></div>
-            <HudMetrics />
-            <NearbyEntities />
-            {!SPACE_LOCAL_SESSION && <HostedEntities />}
-          </div>
-          <div className={`hud-actions${SPACE_TUTORIAL ? ' tutorial-actions' : ''}`}>
-            {SPACE_TUTORIAL_AUTHORING &&
-              <button id="save-tutorial-btn" type="button" className="icon-btn tutorial-save-btn"
-                title="Save tutorial level"
-                disabled={state.tutorialSaving}
-                onClick={() => void spaceUiStore.saveTutorialLevel()}>{state.tutorialSaving ? 'Saving…' : 'Save Level'}</button>
-            }
-            <button
-              id="agent-build-btn"
-              type="button"
-              className="icon-btn agent-build-hud-btn"
-              title="Agent Build (External Agent Construction)"
-              onClick={() => spaceUiStore.toggleAgentBuild(true)}
-            >
-              <span className="agent-build-pulse-dot" />
-              <LiaRobotSolid size={16} className="agent-build-icon" />
-              <span className="agent-build-label">AGENT BUILD</span>
-            </button>
-            <button
-              id="home-btn"
-              type="button"
-              className="icon-btn"
-              title={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD ? 'Open Space Online' : 'Home'}
-              onClick={() => {
-                if (SPACE_TUTORIAL) void spaceUiStore.navigateTutorial(false);
-                else if (SPACE_OFFLINE_BUILD) window.open(onlineSpaceUrl(), '_blank', 'noopener,noreferrer');
-                else window.location.href = mainSiteUrl('/space/intro');
-              }}
-            >
-              <LiaHomeSolid size={18} />
-            </button>
-            <button
-              id="help-btn"
-              type="button"
-              className="icon-btn"
-              title="Help / Controls"
-              onClick={() => spaceUiStore.toggleHelpModal(true)}
-            >
-              <LiaQuestionCircleSolid size={18} />
-            </button>
-            <button
-              id="discord-btn"
-              type="button"
-              className="icon-btn"
-              title="Discord Community"
-              aria-label="Discord Community"
-              onClick={() => window.open('https://discord.gg/zxd8RjUyYt', '_blank', 'noopener,noreferrer')}
-            >
-              <SiDiscord size={18} />
-            </button>
-            <button
-              id="global-settings-btn"
-              type="button"
-              className="icon-btn"
-              title="Global Settings (O)"
-              onClick={() => spaceUiStore.toggleGlobalSettingsModal(true)}
-            >
-              <LiaCogSolid size={18} />
-            </button>
+          {!state.touchMode ? statusCard : <div className="hud-top-spacer" aria-hidden="true" />}
+          <div className={`hud-actions${SPACE_TUTORIAL ? ' tutorial-actions' : ''}${state.mobileMenuOpen ? ' is-mobile-menu-open' : ''}`}>
+            {state.touchMode ? (
+              <button
+                id="mobile-menu-toggle-btn"
+                type="button"
+                className={`icon-btn mobile-menu-toggle-btn${state.mobileMenuOpen ? ' is-active' : ''}`}
+                aria-label={state.mobileMenuOpen ? 'Close menu' : 'Open menu'}
+                aria-expanded={state.mobileMenuOpen}
+                onClick={() => spaceUiStore.setMobileMenuOpen()}
+              >
+                <LiaBarsSolid size={18} aria-hidden="true" />
+              </button>
+            ) : null}
+            <div className="hud-actions-items">
+              {state.touchMode && state.mobileMenuOpen ? <MobileTopRightControls /> : null}
+              {state.touchMode ? <div className="mobile-menu-section-title">World &amp; App</div> : null}
+              <div className="hud-actions-app-buttons">
+                {SPACE_TUTORIAL_AUTHORING &&
+                  <button id="save-tutorial-btn" type="button" className="icon-btn tutorial-save-btn"
+                    title="Save tutorial level"
+                    disabled={state.tutorialSaving}
+                    onClick={() => void spaceUiStore.saveTutorialLevel()}>{state.tutorialSaving ? 'Saving…' : 'Save Level'}</button>
+                }
+                {state.touchMode ? (
+                  <>
+                    <button
+                      id="mobile-nav-toggle-btn"
+                      type="button"
+                      className={`icon-btn${state.mobileNavOpen ? ' is-active' : ''}`}
+                      title="Navigation"
+                      aria-label="Toggle navigation panel"
+                      aria-pressed={state.mobileNavOpen}
+                      onClick={() => spaceUiStore.setMobileNavOpen()}
+                    >
+                      <LiaCompassSolid size={18} aria-hidden="true" />
+                      <span className="mobile-action-label">Navigate</span>
+                    </button>
+                    <button
+                      id="mobile-minimap-toggle-btn"
+                      type="button"
+                      className={`icon-btn${state.minimapEnabled ? ' is-active' : ''}`}
+                      title="Minimap"
+                      aria-label="Toggle world minimap"
+                      aria-pressed={state.minimapEnabled}
+                      onClick={() => {
+                        spaceUiStore.setMinimapEnabled(!state.minimapEnabled);
+                        spaceUiStore.setMobileMenuOpen(false);
+                      }}
+                    >
+                      <LiaMapSolid size={18} aria-hidden="true" />
+                      <span className="mobile-action-label">Minimap</span>
+                    </button>
+                  </>
+                ) : null}
+                <button
+                  id="agent-build-btn"
+                  type="button"
+                  className="icon-btn agent-build-hud-btn"
+                  title="Agent Build (External Agent Construction)"
+                  aria-label="Agent Build"
+                  onClick={() => spaceUiStore.toggleAgentBuild(true)}
+                >
+                  <span className="agent-build-pulse-dot" aria-hidden="true" />
+                  <LiaRobotSolid size={16} className="agent-build-icon" aria-hidden="true" />
+                  <span className="agent-build-label">AGENT BUILD</span>
+                </button>
+                <button
+                  id="home-btn"
+                  type="button"
+                  className="icon-btn"
+                  title={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD ? 'Open Space Online' : 'Home'}
+                  aria-label={SPACE_TUTORIAL ? 'Leave tutorial' : SPACE_OFFLINE_BUILD ? 'Open Space Online' : 'Home'}
+                  onClick={() => {
+                    if (SPACE_TUTORIAL) void spaceUiStore.navigateTutorial(false);
+                    else if (SPACE_OFFLINE_BUILD) window.open(onlineSpaceUrl(), '_blank', 'noopener,noreferrer');
+                    else window.location.href = mainSiteUrl('/space/intro');
+                  }}
+                >
+                  <LiaHomeSolid size={18} aria-hidden="true" />
+                  <span className="mobile-action-label">{SPACE_TUTORIAL ? 'Leave' : 'Home'}</span>
+                </button>
+                <button
+                  id="help-btn"
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => spaceUiStore.toggleHelpModal(true)}
+                  title="Help / Controls"
+                  aria-label="Help and controls"
+                >
+                  <LiaQuestionCircleSolid size={18} aria-hidden="true" />
+                  <span className="mobile-action-label">Help</span>
+                </button>
+                <button
+                  id="discord-btn"
+                  type="button"
+                  className="icon-btn"
+                  title="Discord Community"
+                  aria-label="Discord Community"
+                  onClick={() => window.open('https://discord.gg/zxd8RjUyYt', '_blank', 'noopener,noreferrer')}
+                >
+                  <SiDiscord size={18} aria-hidden="true" />
+                  <span className="mobile-action-label">Discord</span>
+                </button>
+                <button
+                  id="global-settings-btn"
+                  type="button"
+                  className="icon-btn"
+                  title="Global Settings (O)"
+                  aria-label="Global Settings"
+                  onClick={() => spaceUiStore.toggleGlobalSettingsModal(true)}
+                >
+                  <LiaCogSolid size={18} aria-hidden="true" />
+                  <span className="mobile-action-label">Settings</span>
+                </button>
+              </div>
+              {state.touchMode && state.mobileMenuOpen ? (
+                <div className="mobile-menu-status-section">
+                  <div className="mobile-menu-section-title">World Status</div>
+                  {statusCard}
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
         <div className="hud-bottom">
           <div className="hud-bottom-stack">
             <BulkEditProgressPanel />
-            <div className="builder-toolbar">
+            <div className={`builder-toolbar${state.touchMode && showToolPanel ? ' is-drawer-open' : ''}`}>
               <div className="toolbar-center-panel">
-                {activeTool === SpecialTool.HAMMER ? (
-                  <InventoryBar />
-                ) : activeTool === SpecialTool.SELECTOR ? (
-                  <SelectorPanel />
-                ) : activeTool === SpecialTool.WRENCH ? (
-                  <WrenchPanel />
-                ) : activeTool === SpecialTool.MODELING ? (
-                  <><ModelingToolbar /><PaletteEditor /></>
-                ) : (
-                  <PaletteBar isBrush={activeTool === SpecialTool.BRUSH} />
-                )}
+                {showToolPanel ? (
+                  <div className="tool-subpanel-container">
+                    {state.touchMode ? (
+                      <div className="mobile-drawer-bar">
+                        <span>Tool Options</span>
+                        <button
+                          type="button"
+                          className="palette-editor-close"
+                          aria-label="Close tool options"
+                          onClick={() => spaceUiStore.setMobileToolDrawerOpen(false)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ) : null}
+                    {activeTool === SpecialTool.HAMMER ? (
+                      <InventoryBar />
+                    ) : activeTool === SpecialTool.SELECTOR ? (
+                      <SelectorPanel />
+                    ) : activeTool === SpecialTool.WRENCH ? (
+                      <WrenchPanel />
+                    ) : activeTool === SpecialTool.MODELING ? (
+                      <ModelingToolbar />
+                    ) : (
+                      <PaletteBar isBrush={activeTool === SpecialTool.BRUSH} />
+                    )}
+                  </div>
+                ) : null}
                 <Hotbar />
               </div>
             </div>
@@ -1028,6 +1223,7 @@ export function Hud() {
         {state.toast?.message || ''}
       </div>
       {activeTool === SpecialTool.MODELING && <ModelingPanel />}
+      <PaletteEditor />
       <SelectorContextMenu />
       <EntityNameplates />
       <EntityContextMenu />

@@ -1982,6 +1982,25 @@ export class ContraptionManager {
   // 3. CONTRAPTION DISASSEMBLY / SOLIDIFY (restore to static voxels)
   // =========================================================================
 
+  private computeDisassemblyGridOffset(contraption: Contraption): THREE.Vector3 {
+    const blocks = contraption.blocks;
+    if (!blocks?.length) return new THREE.Vector3();
+    const rootId = contraption.rootComponentId;
+    const anchor = blocks.find(b => (b.entityId || rootId) === rootId && (b.size || 1) >= 1)
+      || blocks.find(b => (b.size || 1) >= 1)
+      || blocks.find(b => (b.entityId || rootId) === rootId)
+      || blocks[0];
+    if (!anchor) return new THREE.Vector3();
+    const center = contraption.getBlockWorldCenter(anchor);
+    const snapScale = (anchor.size || 1) < 1 ? MICRO_DIVISIONS : 1;
+    const snapAxis = (coord: number) => ((Math.floor(coord * snapScale + 1e-6) + 0.5) / snapScale) - coord;
+    return new THREE.Vector3(
+      snapAxis(center.x),
+      snapAxis(center.y),
+      snapAxis(center.z)
+    );
+  }
+
   disassembleContraption(contraption: Contraption, options: { skipRemoteDelete?: boolean } = {}) {
     if (!contraption || !this.world) return false;
 
@@ -1992,25 +2011,26 @@ export class ContraptionManager {
       contraption.resetConstructionPose?.();
     }
 
+    const snapOffset = this.computeDisassemblyGridOffset(contraption);
     const affectedChunks = new Set<Chunk>();
     const standardCells: THREE.Vector3[] = [];
 
     for (const b of contraption.blocks) {
       const blockSize = b.size || 1;
-      const localP = contraption.getBlockWorldCenter(b);
+      const localP = contraption.getBlockWorldCenter(b).add(snapOffset);
 
       if (blockSize < 1) {
-        const targetMx = Math.round((localP.x - blockSize / 2) * MICRO_DIVISIONS);
-        const targetMy = Math.round((localP.y - blockSize / 2) * MICRO_DIVISIONS);
-        const targetMz = Math.round((localP.z - blockSize / 2) * MICRO_DIVISIONS);
+        const targetMx = Math.floor(localP.x * MICRO_DIVISIONS + 1e-6);
+        const targetMy = Math.floor(localP.y * MICRO_DIVISIONS + 1e-6);
+        const targetMz = Math.floor(localP.z * MICRO_DIVISIONS + 1e-6);
         // Solidifying intentionally removes recursive entity motion metadata.
         this.world.setMicroBlock(targetMx, targetMy, targetMz, b.color, null, b.materialId);
         continue;
       }
 
-      const targetX = Math.floor(localP.x);
-      const targetY = Math.floor(localP.y);
-      const targetZ = Math.floor(localP.z);
+      const targetX = Math.floor(localP.x + 1e-6);
+      const targetY = Math.floor(localP.y + 1e-6);
+      const targetZ = Math.floor(localP.z + 1e-6);
 
       if (targetY >= 0 && targetY < CHUNK_SIZE_Y) {
         this.world.setBlock(targetX, targetY, targetZ, BlockTypes.COLOR_BLOCK, false, b.color, b.materialId);
@@ -2034,7 +2054,7 @@ export class ContraptionManager {
       this.particles.emitSteamPuff?.(contraption.position, 35);
     }
 
-    this.lastDisassemblyDecorations = this.bindDecorationsToTerrain(contraption, standardCells);
+    this.lastDisassemblyDecorations = this.bindDecorationsToTerrain(contraption, standardCells, snapOffset);
 
     this.removeContraption(contraption, {
       skipRemoteDelete: options.skipRemoteDelete === true
@@ -2050,7 +2070,7 @@ export class ContraptionManager {
    * the nearest standard voxel just written, preserving its world pose. Values
    * beyond the terrain offset/dimension bound, or without a standard voxel, are skipped.
    */
-  private bindDecorationsToTerrain(contraption: Contraption, cells: THREE.Vector3[]) {
+  private bindDecorationsToTerrain(contraption: Contraption, cells: THREE.Vector3[], snapOffset = new THREE.Vector3()) {
     const world = this.world as unknown as { setTerrainDecoration?: (value: unknown) => unknown };
     const result = { placed: 0, skipped: 0 };
     if (typeof world?.setTerrainDecoration !== 'function') return result;
@@ -2062,7 +2082,7 @@ export class ContraptionManager {
       node.group.updateWorldMatrix(true, false);
       const nodeRotation = node.group.getWorldQuaternion(new THREE.Quaternion());
       for (const value of decorations) {
-        const center = contraption.entityLocalToWorld(nodeId, new THREE.Vector3().fromArray(value.position || [0, 0, 0]));
+        const center = contraption.entityLocalToWorld(nodeId, new THREE.Vector3().fromArray(value.position || [0, 0, 0])).add(snapOffset);
         let anchor: THREE.Vector3 | null = null;
         let nearest = Infinity;
         for (const cell of cells) {

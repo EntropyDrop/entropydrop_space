@@ -77,11 +77,21 @@ export class SoundManager {
       if (running()) disarm();
     };
     for (const type of events) window.addEventListener(type, unlock, { capture: true, passive: true });
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        this.resumeSuspendedContext();
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisible);
+    }
   }
 
   private resumeSuspendedContext(): void {
     const ctx = this.ctx;
-    if (!ctx || ctx.state !== 'suspended') return;
+    if (!ctx) return;
+    const state = ctx.state as AudioContextState | 'interrupted';
+    if (state !== 'suspended' && state !== 'interrupted') return;
     try {
       void ctx.resume()?.catch?.(() => { });
     } catch { }

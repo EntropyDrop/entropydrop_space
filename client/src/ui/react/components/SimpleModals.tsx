@@ -14,6 +14,7 @@ import { spaceUiStore } from '../store/SpaceUiStore.ts';
 import { useSpaceUi, useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { getAltKeyLabel } from '../../../bootstrap/SpaceBootstrap.ts';
 import { THIRD_PERSON_DISTANCE_LIMITS } from '../../../engine/controls/ControlBindings.ts';
+import { requestLandscapeOrientationLock } from '../../../engine/controls/MobileInput.ts';
 
 const DISTANT_LOD_CONTROLS: ReadonlyArray<{
   key: keyof typeof DISTANT_SURFACE_SETTING_LIMITS; label: string; description: string; unit: string;
@@ -254,7 +255,7 @@ function OnlineSpaceApiKeysSettings() {
 
 export function GlobalSettingsModal() {
   const state = useSpaceUiFields(
-    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled'
+    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
   );
   const [tab, setTab] = React.useState<'character' | 'graphics' | 'sound' | 'api'>(() =>
     onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel')) || 'character');
@@ -278,6 +279,13 @@ export function GlobalSettingsModal() {
       onCancel={event => {
         event.preventDefault();
         closeSettings(event.currentTarget);
+      }}
+      onPointerDown={event => {
+        if (event.target !== event.currentTarget) return;
+        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) {
+          closeSettings(event.currentTarget);
+        }
       }}
       onMouseDown={event => {
         if (event.target !== event.currentTarget) return;
@@ -374,6 +382,26 @@ export function GlobalSettingsModal() {
               <div className="settings-row" id="setting-cam-dist-row" style={{ display: state.perspective === 'first_person' ? 'none' : 'flex' }}>
                 <div className="settings-label-group"><span className="settings-label">Third Person Distance</span><span className="settings-desc">On-foot distance; auto-fit the entire vehicle bounding box with margin. Scroll to zoom · Shift+Scroll for tools</span></div>
                 <div className="settings-control-group"><input id="setting-cam-dist-slider" className="settings-slider" type="range" min={THIRD_PERSON_DISTANCE_LIMITS.min} max={THIRD_PERSON_DISTANCE_LIMITS.max} step="0.5" value={state.cameraDistance} onChange={event => spaceUiStore.setCameraDistance(Number(event.target.value))} /><span id="setting-cam-dist-val" className="settings-value-badge">{state.cameraDistance.toFixed(1)} m</span></div>
+              </div>
+              <div className="settings-row">
+                <div className="settings-label-group"><span className="settings-label">Touch Controls</span><span className="settings-desc">Virtual joystick, touch look, pinch zoom, and on-screen tool controls{state.touchMode ? ' · active' : ''}</span></div>
+                <div className="settings-segmented-control" id="setting-touch-controls-group">
+                  {([
+                    ['auto', 'Auto'],
+                    ['on', 'On'],
+                    ['off', 'Off'],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className={`segment-btn ${state.touchControlsPreference === value ? 'active' : ''}`}
+                      aria-pressed={state.touchControlsPreference === value}
+                      onClick={() => spaceUiStore.setTouchControlsPreference(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="settings-row">
                 <div className="settings-label-group"><span className="settings-label">Minimap</span><span className="settings-desc">Continuously updates nearby terrain and entities · may reduce performance while moving</span></div>
@@ -678,9 +706,9 @@ export function GlobalSettingsModal() {
 }
 
 export function PauseScreen() {
-  const hasStarted = useSpaceUi(state => state.hasStarted);
-  const activeModal = useSpaceUi(state => state.activeModal);
-  const isAdmin = useSpaceUi(state => state.isAdmin);
+  const { hasStarted, activeModal, isAdmin, touchMode } = useSpaceUiFields(
+    'hasStarted', 'activeModal', 'isAdmin', 'touchMode',
+  );
   const altLabel = getAltKeyLabel();
   const visible = !hasStarted || activeModal === 'help';
 
@@ -688,6 +716,11 @@ export function PauseScreen() {
     <div
       id="pause-screen"
       className={visible ? '' : 'hidden'}
+      onPointerDown={event => {
+        if (event.target === event.currentTarget && hasStarted) {
+          spaceUiStore.toggleHelpModal(false);
+        }
+      }}
       onMouseDown={event => {
         if (event.target === event.currentTarget && hasStarted) {
           spaceUiStore.toggleHelpModal(false);
@@ -701,42 +734,56 @@ export function PauseScreen() {
             type="button"
             className="icon-btn"
             style={{ position: 'absolute', top: 16, right: 16, width: 28, height: 28, fontSize: 13 }}
+            aria-label="Close help"
             title="Close (ESC)"
             onClick={() => spaceUiStore.toggleHelpModal(false)}
           >
             ✕
           </button>
         ) : null}
-        <div className="hero-block-icon">■</div>
+        {!touchMode ? <div className="hero-block-icon" aria-hidden="true">■</div> : null}
         <h1 className="game-logo">EntropyDrop · Space <span className="game-logo-beta">{SPACE_TUTORIAL ? 'TUTORIAL' : SPACE_LOCAL_SESSION ? 'OFFLINE' : 'BETA'}</span></h1>
-        <ul className="controls-guide" aria-label="Controls">
-          <li><kbd className="key-badge">W</kbd><kbd className="key-badge">A</kbd><kbd className="key-badge">S</kbd><kbd className="key-badge">D</kbd> Move / Drive</li>
-          <li><kbd className="key-badge">Space</kbd> Jump / Ascend</li>
-          <li><kbd className="key-badge">Space ×2</kbd> Toggle flight · Land to stop flying</li>
-          <li><kbd className="key-badge">Shift</kbd> Sneak / Descend · <kbd className="key-badge">Ctrl</kbd> Sprint / Fly faster</li>
-          <li><kbd className="key-badge">{altLabel}+1-9</kbd> Palette color · <kbd className="key-badge">I</kbd> Set color</li>
-          <li><kbd className="key-badge">B</kbd> Backpack / Color sets</li>
-          <li><kbd className="key-badge">1</kbd> Selector: select region · Arrows rotate · Tab standard/micro blocks · R copy · X cut</li>
-          <li><kbd className="key-badge">2</kbd> Hammer: LMB preview · Drag XYZ on the current STD/MICRO grid · Enter build / attach · RMB cancel · Arrows rotate · T text · Tab standard/micro positioning</li>
-          <li><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop code · RMB menu</li>
-          <li><kbd className="key-badge">4</kbd> Shovel: remove / place 1m blocks</li>
-          <li><kbd className="key-badge">5</kbd> Spoon: micro-carve 8x8x8</li>
-          <li><kbd className="key-badge">6</kbd> Brush: paint / right-click 2-point dye · Tab micro/standard</li>
-          <li><kbd className="key-badge">7</kbd> Modeling: LMB select / drag · RMB add / draw size · R copy · Del delete · right panel: properties</li>
-          <li><kbd className="key-badge">Shift+Click</kbd> Multi-select component blocks</li>
-          <li><kbd className="key-badge">C</kbd> Entity editor</li>
-          <li><kbd className="key-badge">G</kbd> Assemble dynamic contraption / sub-contraption · <kbd className="key-badge">H</kbd> Assemble kinematic contraption</li>
-          <li><kbd className="key-badge">V</kbd> Mount / leave entity seat</li>
-          <li><kbd className="key-badge">F</kbd> Fill selection</li>
-          <li><kbd className="key-badge">F3</kbd> Cycle 1st / 3rd Back / 3rd Front</li>
-          <li><kbd className="key-badge">ESC</kbd> Settings / release cursor</li>
-        </ul>
+        {touchMode ? (
+          <ul className="controls-guide" tabIndex={0} aria-label="Touch controls">
+            <li><kbd className="key-badge">Joystick</kbd> Move or drive · push all the way forward to sprint</li>
+            <li><kbd className="key-badge">LMB / RMB</kbd> Primary &amp; secondary tool actions · adapt automatically to the selected tool</li>
+            <li><kbd className="key-badge">SPACE</kbd> Jump / ascend · double-tap SPACE to toggle flight</li>
+            <li><kbd className="key-badge">Tap / Drag World</kbd> Tap screen for LMB · drag to look around · <kbd className="key-badge">2-Finger Pinch</kbd> Zoom 3rd person or Wrench distance</li>
+            <li><kbd className="key-badge">Hotbar</kbd> Switch tools at the bottom · tap the active tool again to open Palette, Backpack strip, or Shapes</li>
+            <li><kbd className="key-badge">3D Arrows</kbd> Drag visible X / Y / Z arrows directly with your finger</li>
+            <li><kbd className="key-badge">Top-Right ≡</kbd> Fly, Descend, Camera View, Drive, Code Editor, Backpack, Tool Actions, Navigation, Minimap, World Status, and Settings</li>
+          </ul>
+        ) : (
+          <ul className="controls-guide" tabIndex={0} aria-label="Controls">
+            <li><kbd className="key-badge">W</kbd><kbd className="key-badge">A</kbd><kbd className="key-badge">S</kbd><kbd className="key-badge">D</kbd> Move / Drive</li>
+            <li><kbd className="key-badge">Space</kbd> Jump / Ascend</li>
+            <li><kbd className="key-badge">Space ×2</kbd> Toggle flight · Land to stop flying</li>
+            <li><kbd className="key-badge">Shift</kbd> Descend (while flying) · <kbd className="key-badge">Ctrl</kbd> Sprint / Fly faster</li>
+            <li><kbd className="key-badge">{altLabel}+1-9</kbd> Palette color · <kbd className="key-badge">I</kbd> Set color</li>
+            <li><kbd className="key-badge">B</kbd> Backpack / Color sets</li>
+            <li><kbd className="key-badge">1</kbd> Selector: select region · Arrows rotate · Tab standard/micro blocks · R copy · X cut</li>
+            <li><kbd className="key-badge">2</kbd> Hammer: LMB preview · Drag XYZ on the current STD/MICRO grid · Enter build / attach · RMB cancel · Arrows rotate · T text · Tab standard/micro positioning</li>
+            <li><kbd className="key-badge">3</kbd> Wrench: drag pivot axes to move · drag arrows to rotate · hold to lift the entity · double LMB start/stop code · RMB menu</li>
+            <li><kbd className="key-badge">4</kbd> Shovel: remove / place 1m blocks</li>
+            <li><kbd className="key-badge">5</kbd> Spoon: micro-carve 8x8x8</li>
+            <li><kbd className="key-badge">6</kbd> Brush: paint / right-click 2-point dye · Tab micro/standard</li>
+            <li><kbd className="key-badge">7</kbd> Modeling: LMB select / drag · RMB add / draw size · R copy · Del delete · right panel: properties</li>
+            <li><kbd className="key-badge">Shift+Click</kbd> Multi-select component blocks</li>
+            <li><kbd className="key-badge">C</kbd> Entity editor</li>
+            <li><kbd className="key-badge">G</kbd> Assemble dynamic contraption / sub-contraption · <kbd className="key-badge">H</kbd> Assemble kinematic contraption · <kbd className="key-badge">J</kbd> Disassemble entity to terrain (nearest grid)</li>
+            <li><kbd className="key-badge">V</kbd> Mount / leave entity seat</li>
+            <li><kbd className="key-badge">F</kbd> Fill selection</li>
+            <li><kbd className="key-badge">F3</kbd> Cycle 1st / 3rd Back / 3rd Front</li>
+            <li><kbd className="key-badge">ESC</kbd> Settings / release cursor</li>
+          </ul>
+        )}
         <div className="hero-actions">
           <button
             id="start-btn"
             type="button"
             className="start-btn"
             onClick={() => {
+              if (touchMode) void requestLandscapeOrientationLock();
               if (!hasStarted) {
                 spaceUiStore.startGame();
               } else {

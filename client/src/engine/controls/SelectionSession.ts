@@ -9,6 +9,7 @@ import type { PlayerController } from './PlayerController.ts';
 import { contraptionBlockOwnerId } from './SelectionGeometry.ts';
 import { componentOutlineColor } from '@entropydrop/space-engine/render/ComponentOutlineColors.ts';
 import type { ComponentBlockSelection, ComponentRange, ComponentSelection, SubtreeSelection, SelectedVoxel, SelectionGizmoDrag } from './SelectionTypes.ts';
+import { TOUCH_GIZMO_PICK_SCALE } from './MobileInput.ts';
 import { computeSelectionCells, type SelectorShape, type StairsOrientation } from './SelectorShapes.ts';
 
 export interface SelectionSessionPort {
@@ -918,7 +919,7 @@ export class SelectionSession {
     }
   }
 
-  updateSelectionGizmoPointerHover(e: MouseEvent) {
+  updateSelectionGizmoPointerHover(e: MouseEvent | PointerEvent) {
     if (this.host.worldPickingSuspended) {
       this.hoveredGizmoHandle = null;
       this.host.sceneRenderer?.highlightSelectionGizmoHandle?.(null);
@@ -939,17 +940,19 @@ export class SelectionSession {
     const directionBent = bendDirection(
       flatOrigin.x, flatOrigin.y, flatOrigin.z, flatDirection, this._forwardBent
     );
+    const pickScale = 'pointerType' in e && e.pointerType === 'touch' ? TOUCH_GIZMO_PICK_SCALE : 1;
     const hit = this.host.sceneRenderer.raycastSelectionGizmoBent
-      ? this.host.sceneRenderer.raycastSelectionGizmoBent(eyeBent, directionBent)
-      : this.host.sceneRenderer.raycastSelectionGizmo(this.selectionGizmoRaycaster);
+      ? this.host.sceneRenderer.raycastSelectionGizmoBent(eyeBent, directionBent, pickScale)
+      : this.host.sceneRenderer.raycastSelectionGizmo(this.selectionGizmoRaycaster, pickScale);
     this.hoveredGizmoHandle = hit ?? null;
     this.host.sceneRenderer.highlightSelectionGizmoHandle(hit ? hit.handleKey : null);
   }
 
-  startGizmoDrag(hit: SelectionGizmoHandle | null, e: MouseEvent | null = null) {
+  startGizmoDrag(hit: SelectionGizmoHandle | null, e: MouseEvent | PointerEvent | null = null) {
     if (!hit) return;
     if (this.host.handleRunningEntityInteraction(this.selectedBlockSelection?.contraption || this.selectedSubtree?.contraption || null)) return;
     const isEntity = !!(this.selectedBlockSelection || this.selectedSubtree);
+    const isTouch = Boolean(e && 'pointerType' in e && e.pointerType === 'touch');
     this.activeGizmoDrag = {
       handleKey: hit.handleKey,
       axis: hit.axis,
@@ -960,12 +963,13 @@ export class SelectionSession {
       startX: e ? e.clientX : 0,
       startY: e ? e.clientY : 0,
       lastX: e ? e.clientX : 0,
-      lastY: e ? e.clientY : 0
+      lastY: e ? e.clientY : 0,
+      useClientDelta: !this.host.isLocked || isTouch,
     };
     this.host.sound?.playWrenchClick?.();
   }
 
-  updateGizmoDrag(e: MouseEvent) {
+  updateGizmoDrag(e: MouseEvent | PointerEvent) {
     if (!this.activeGizmoDrag) return;
     const drag = this.activeGizmoDrag;
     const isMicro = drag.isMicro;
@@ -1053,7 +1057,7 @@ export class SelectionSession {
     }
 
     let dx = 0, dy = 0;
-    if (this.host.isLocked) {
+    if (this.host.isLocked && !drag.useClientDelta) {
       dx = Number(e.movementX) || 0;
       dy = Number(e.movementY) || 0;
     } else {
