@@ -10,7 +10,7 @@ import {
   DISTANT_SURFACE_SETTING_LIMITS,
   type DistantSurfaceLayer,
 } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
-import { spaceUiStore } from '../store/SpaceUiStore.ts';
+import { MOBILE_TUTORIAL_NOTICE, spaceUiStore } from '../store/SpaceUiStore.ts';
 import { useSpaceUi, useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { getAltKeyLabel } from '../../../bootstrap/SpaceBootstrap.ts';
 import { THIRD_PERSON_DISTANCE_LIMITS } from '../../../engine/controls/ControlBindings.ts';
@@ -709,8 +709,12 @@ export function PauseScreen() {
   const { hasStarted, activeModal, isAdmin, touchMode } = useSpaceUiFields(
     'hasStarted', 'activeModal', 'isAdmin', 'touchMode',
   );
+  const [tutorialPcNotice, setTutorialPcNotice] = React.useState(false);
   const altLabel = getAltKeyLabel();
   const visible = !hasStarted || activeModal === 'help';
+  React.useEffect(() => {
+    if (!visible || !touchMode) setTutorialPcNotice(false);
+  }, [visible, touchMode]);
 
   return (
     <div
@@ -751,7 +755,7 @@ export function PauseScreen() {
             <li><kbd className="key-badge">Tap / Drag World</kbd> Tap screen for LMB · drag to look around · <kbd className="key-badge">2-Finger Pinch</kbd> Zoom 3rd person or Wrench distance</li>
             <li><kbd className="key-badge">Hotbar</kbd> Switch tools at the bottom · tap the active tool again to open Palette, Backpack strip, or Shapes</li>
             <li><kbd className="key-badge">3D Arrows</kbd> Drag visible X / Y / Z arrows directly with your finger</li>
-            <li><kbd className="key-badge">Top-Right ≡</kbd> Fly, Descend, Camera View, Drive, Code Editor, Backpack, Tool Actions, Navigation, Minimap, World Status, and Settings</li>
+            <li><kbd className="key-badge">Top-Right ≡</kbd> Fly, Descend, Camera View, Drive, Backpack, Tool Actions, Navigation, Minimap, World Status, and Settings · Entity coding &amp; Tutorial are recommended on PC</li>
           </ul>
         ) : (
           <ul className="controls-guide" tabIndex={0} aria-label="Controls">
@@ -793,11 +797,21 @@ export function PauseScreen() {
           >
             {hasStarted ? 'Resume' : 'Play'}
           </button>
-          <button id="tutorial-btn" type="button" className="tutorial-btn"
-            title={SPACE_TUTORIAL ? 'Leave tutorial' : 'Open tutorial in a new tab'}
-            aria-label={SPACE_TUTORIAL ? 'Leave tutorial' : 'Open tutorial in a new tab'}
-            onClick={() => void spaceUiStore.navigateTutorial(!SPACE_TUTORIAL)}>
-            {SPACE_TUTORIAL ? 'Leave tutorial' : 'Tutorial'}
+          <button
+            id="tutorial-btn"
+            type="button"
+            className={`tutorial-btn${touchMode && !SPACE_TUTORIAL ? ' is-pc-only' : ''}`}
+            title={SPACE_TUTORIAL ? 'Leave tutorial' : touchMode ? MOBILE_TUTORIAL_NOTICE : 'Open tutorial in a new tab'}
+            aria-label={SPACE_TUTORIAL ? 'Leave tutorial' : touchMode ? 'Tutorial (recommended on PC)' : 'Open tutorial in a new tab'}
+            onClick={() => {
+              if (touchMode && !SPACE_TUTORIAL) {
+                setTutorialPcNotice(true);
+                return;
+              }
+              void spaceUiStore.navigateTutorial(!SPACE_TUTORIAL);
+            }}
+          >
+            {SPACE_TUTORIAL ? 'Leave tutorial' : touchMode ? 'Tutorial (PC)' : 'Tutorial'}
           </button>
           {isAdmin ? (
             <button
@@ -818,6 +832,11 @@ export function PauseScreen() {
             </button>
           ) : null}
         </div>
+        {touchMode && (tutorialPcNotice || SPACE_TUTORIAL) ? (
+          <p id="mobile-tutorial-notice" className="hero-pc-notice" role="status">
+            {MOBILE_TUTORIAL_NOTICE}
+          </p>
+        ) : null}
       </div>
     </div>
   );

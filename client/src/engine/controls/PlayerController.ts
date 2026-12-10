@@ -2017,6 +2017,10 @@ export class PlayerController {
   }
 
   openCodeEditorForTarget(target = this.hoveredContraption) {
+    if (this.touchMode) {
+      this.ui?.showToast?.('Entity coding and the component editor are recommended on PC.', { tone: 'warning' });
+      return false;
+    }
     if (!target || !this.contraptions.contraptions.includes(target)) {
       if (this.ui) this.ui.showToast(`Point directly at a contraption to program it.`);
       return false;

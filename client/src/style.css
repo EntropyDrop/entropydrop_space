@@ -9537,3 +9537,53 @@ button.palette-title:hover {
   overflow-wrap: break-word;
   text-wrap: pretty;
 }
+
+.touch-mode .mobile-menu-btn.is-pc-only,
+.touch-mode .entity-context-actions button.is-pc-only,
+.touch-mode .tutorial-btn.is-pc-only {
+  border-style: dashed;
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+}
+
+.hero-pc-notice {
+  margin: 0;
+  padding: 8px 12px;
+  max-inline-size: 100%;
+  background: rgba(69, 45, 8, 0.9);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  border-left: 3px solid #fbbf24;
+  color: #fef3c7;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+.mobile-pc-only-modal {
+  z-index: 2600;
+}
+
+.mobile-pc-only-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(360px, calc(100dvw - 24px)) !important;
+  padding: 20px !important;
+  text-align: center;
+}
+
+.mobile-pc-only-card h2 {
+  margin: 0;
+  font-size: 16px;
+  color: #fde68a;
+}
+
+.mobile-pc-only-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(244, 247, 251, 0.88);
+}

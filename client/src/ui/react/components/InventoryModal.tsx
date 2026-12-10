@@ -1432,7 +1432,8 @@ export function InventoryModal() {
   }, [state.touchMode]);
 
   const [marketOpen, setMarketOpen] = useState<boolean>(() => {
-    if (state.touchMode || typeof window === 'undefined') return false;
+    if (state.touchMode) return false;
+    if (typeof window === 'undefined') return true;
     return window.innerWidth >= 1100;
   });
 

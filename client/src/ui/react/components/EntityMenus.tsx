@@ -8,7 +8,7 @@ import {
 } from 'react-icons/lia';
 import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_TUTORIAL } from '../../../bootstrap/SpaceFeatures.ts';
 import { OnlineSpaceNotice } from './OnlineSpaceNotice.tsx';
-import { spaceUiStore, hostingAvailabilityMessage } from '../store/SpaceUiStore.ts';
+import { MOBILE_CODE_EDITOR_NOTICE, spaceUiStore, hostingAvailabilityMessage } from '../store/SpaceUiStore.ts';
 import { useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { entityDisplayName, entityRunStatus, EntityNameplateProjector, EntityNameplateAimHighlighter } from '../utils/entityNameplate.ts';
 import { HammerPlacementHudProjector } from '../utils/hammerPlacementHud.ts';
@@ -240,8 +240,8 @@ export function EntityNameplates() {
 }
 
 export function EntityContextMenu() {
-  const { entityContextMenu, controller, currentUserName, hostingBusyIds, hosting, entityLabels } = useSpaceUiFields(
-    'entityContextMenu', 'controller', 'currentUserName', 'hostingBusyIds', 'hosting', 'entityLabels');
+  const { entityContextMenu, controller, currentUserName, hostingBusyIds, hosting, entityLabels, touchMode } = useSpaceUiFields(
+    'entityContextMenu', 'controller', 'currentUserName', 'hostingBusyIds', 'hosting', 'entityLabels', 'touchMode');
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: 0, top: 0 });
   const [busy, setBusy] = useState(false);
@@ -370,7 +370,22 @@ export function EntityContextMenu() {
         <EntityActionButton label="Copy entity to backpack" caption="Copy to backpack" icon={LiaCopySolid} disabled={busy || (!canControl && status.running)} onClick={() => void run('copy')} />
         <EntityActionButton label="Cut entity to backpack" caption="Cut to backpack" icon={LiaCutSolid} disabled={busy || !canCut}
           title="Move the stopped entity to the backpack with its code, then install it using Hammer" onClick={() => void run('cut')} />
-        <EntityActionButton label="Open programming interface" caption="Program" icon={LiaCodeSolid} disabled={busy || !canEdit} onClick={() => void run('program')} />
+        <EntityActionButton
+          label="Open programming interface"
+          caption="Program"
+          icon={LiaCodeSolid}
+          className={touchMode ? 'is-pc-only' : undefined}
+          title={touchMode ? MOBILE_CODE_EDITOR_NOTICE : 'Open programming interface'}
+          disabled={touchMode ? busy : (busy || !canEdit)}
+          onClick={() => {
+            if (touchMode) {
+              spaceUiStore.showToast(MOBILE_CODE_EDITOR_NOTICE, { tone: 'warning' });
+              spaceUiStore.closeEntityContextMenu(true);
+              return;
+            }
+            void run('program');
+          }}
+        />
         <EntityActionButton label="Select all root blocks" caption="Select all" icon={LiaVectorSquareSolid} disabled={busy || !canEdit} onClick={() => void run('select-all')} />
         <EntityActionButton label="Copy entity ID" caption="Copy ID" icon={LiaIdCardSolid} disabled={busy} onClick={async () => {
           try { await navigator.clipboard.writeText(String(entity.publicId || entity.id)); spaceUiStore.showToast('Entity ID copied'); }

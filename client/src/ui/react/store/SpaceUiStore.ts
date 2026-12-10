@@ -98,6 +98,8 @@ import { DEFAULT_MUSIC_ENABLED } from '../../../engine/audio/SoundManager.ts';
 
 export type SpaceModal = 'inventory' | 'code' | 'settings' | 'agent-build' | 'monitoring' | 'help' | null;
 export type ResolutionScaleSetting = `${typeof RESOLUTION_SCALE_PRESETS[number]}`;
+export const MOBILE_CODE_EDITOR_NOTICE = 'Entity coding and the component editor are recommended on PC.';
+export const MOBILE_TUTORIAL_NOTICE = 'The interactive tutorial is designed for PC keyboard and mouse. Please try it on PC.';
 
 const MUSIC_ENABLED_SETTING_KEY = 'space_setting_music_enabled';
 const EFFECTS_ENABLED_SETTING_KEY = 'space_setting_effects_enabled';
@@ -985,9 +987,16 @@ export class SpaceUiStore {
     if (nextActive === this.snapshot.touchMode && nextPreference === this.snapshot.touchControlsPreference) {
       return;
     }
+    const closingCodeOnMobile = nextActive && this.snapshot.activeModal === 'code';
+    if (closingCodeOnMobile) this.saveCurrentDraft();
     this.patch({
       touchMode: nextActive,
       touchControlsPreference: nextPreference,
+      ...(closingCodeOnMobile ? {
+        activeModal: null,
+        apiDocsOpen: false,
+        editingContraption: null,
+      } : {}),
       ...(nextActive ? {} : {
         mobileMenuOpen: false,
         mobileToolDrawerOpen: false,
@@ -995,6 +1004,10 @@ export class SpaceUiStore {
         landscapeBlocked: false,
       }),
     });
+    if (closingCodeOnMobile) {
+      this.snapshot.sceneRenderer?.setEntityPreviewTarget?.(null);
+      this.showToast(MOBILE_CODE_EDITOR_NOTICE, { tone: 'warning' });
+    }
   }
 
   setLandscapeBlocked(blocked: boolean): void {
@@ -1158,6 +1171,10 @@ export class SpaceUiStore {
   }
 
   async navigateTutorial(enter: boolean): Promise<void> {
+    if (enter && this.snapshot.touchMode) {
+      this.showToast(MOBILE_TUTORIAL_NOTICE, { tone: 'warning' });
+      return;
+    }
     if (!this.tutorialActions) return;
     try { await this.tutorialActions.navigate(enter); }
     catch {
@@ -1933,6 +1950,10 @@ export class SpaceUiStore {
 
   openCodeEditor(contraption: any): void {
     if (!contraption) return;
+    if (this.snapshot.touchMode) {
+      this.showToast(MOBILE_CODE_EDITOR_NOTICE, { tone: 'warning' });
+      return;
+    }
     if (this.snapshot.activeModal === 'code') this.saveCurrentDraft();
     this.resetCodeEditorSession();
     const selectedComponentNodeId = entityRootId(contraption);

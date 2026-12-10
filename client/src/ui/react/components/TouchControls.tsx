@@ -30,7 +30,7 @@ import {
   requestLandscapeOrientationLock,
 } from '../../../engine/controls/MobileInput.ts';
 import { InventoryThumbnailRenderer } from '../../../engine/render/InventoryThumbnailRenderer.ts';
-import { spaceUiStore } from '../store/SpaceUiStore.ts';
+import { MOBILE_CODE_EDITOR_NOTICE, spaceUiStore } from '../store/SpaceUiStore.ts';
 import { useSpaceUiFields } from '../store/useSpaceUi.ts';
 
 const JOYSTICK_MAX_RADIUS = 44;
@@ -320,17 +320,16 @@ export function MobileTopRightControls() {
         <button
           type="button"
           id="touch-code-btn"
-          className="mobile-menu-btn"
-          disabled={!hasEntityTarget && !state.isDriving}
-          aria-label="Open entity code editor"
+          className="mobile-menu-btn is-pc-only"
+          aria-label="Entity code editor (recommended on PC)"
+          title={MOBILE_CODE_EDITOR_NOTICE}
           onClick={() => {
             closeMenu();
-            if (hasEntityTarget) controller?.openCodeEditorForTarget?.();
-            else if (controller?.drivenContraption) spaceUiStore.openCodeEditor(controller.drivenContraption);
+            spaceUiStore.showToast(MOBILE_CODE_EDITOR_NOTICE, { tone: 'warning' });
           }}
         >
           <LiaCodeSolid size={15} aria-hidden="true" />
-          <span>Code Editor</span>
+          <span>Code (PC)</span>
         </button>
       </div>
 

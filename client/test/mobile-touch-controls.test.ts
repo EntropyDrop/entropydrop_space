@@ -23,7 +23,12 @@ import {
 } from '../src/engine/controls/MobileInput.ts';
 import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
 import { TransformGizmo } from '../src/engine/render/TransformGizmo.ts';
-import { spaceUiStore, SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
+import {
+  MOBILE_CODE_EDITOR_NOTICE,
+  MOBILE_TUTORIAL_NOTICE,
+  spaceUiStore,
+  SpaceUiStore,
+} from '../src/ui/react/store/SpaceUiStore.ts';
 
 const componentsUrl = new URL('../src/ui/react/components/', import.meta.url).href;
 const tsxHook = registerHooks({
@@ -45,6 +50,8 @@ const { TouchControls, MobileTopRightControls, LandscapeOrientationGate } = awai
 const { Hud } = await import(new URL('../src/ui/react/components/Hud.tsx', import.meta.url).href);
 const { PauseScreen } = await import(new URL('../src/ui/react/components/SimpleModals.tsx', import.meta.url).href);
 const { InventoryModal } = await import(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url).href);
+const { CodeEditorModal } = await import(new URL('../src/ui/react/components/EditorModal.tsx', import.meta.url).href);
+const { EntityContextMenu } = await import(new URL('../src/ui/react/components/EntityMenus.tsx', import.meta.url).href);
 tsxHook.deregister();
 
 test('checkSpaceDevice allows WebGPU mobile devices without pointer lock and blocks missing WebGPU', () => {
@@ -908,4 +915,101 @@ test('mobile mode enforces landscape orientation via gate, store input lock, ori
   assert.equal(manifest.orientation, 'landscape');
   const indexHtml = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(indexHtml, /rel="manifest"[^>]*manifest\.webmanifest/);
+});
+
+test('mobile mode disables Code Editor and Tutorial entry with clear PC recommendations', async t => {
+  const prevSnapshot = spaceUiStore.getSnapshot();
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (() => 0) as any;
+  t.after(() => {
+    globalThis.requestAnimationFrame = prevRaf;
+    (spaceUiStore as any).patch({
+      touchMode: prevSnapshot.touchMode,
+      touchControlsPreference: prevSnapshot.touchControlsPreference,
+      hasStarted: prevSnapshot.hasStarted,
+      activeModal: prevSnapshot.activeModal,
+      editingContraption: prevSnapshot.editingContraption,
+      entityContextMenu: prevSnapshot.entityContextMenu,
+      contraptions: prevSnapshot.contraptions,
+      toast: prevSnapshot.toast,
+    });
+  });
+
+  // 1. Store blocks openCodeEditor and navigateTutorial(true) in touchMode, while allowing navigateTutorial(false).
+  const store = new SpaceUiStore();
+  const navCalls: boolean[] = [];
+  store.setTutorialActions({
+    navigate: async enter => { navCalls.push(enter); },
+    save: null,
+  });
+  store.setTouchControlsState(true, 'on');
+  const fakeEntity: any = {
+    id: 42,
+    publicId: 'ent-42',
+    rootComponentId: 'root',
+    blocks: [],
+    entityNodes: new Map(),
+    setNodeScriptDraft() {},
+  };
+  store.openCodeEditor(fakeEntity);
+  assert.notEqual(store.getSnapshot().activeModal, 'code');
+  assert.equal(store.getSnapshot().editingContraption, null);
+  assert.equal(store.getSnapshot().toast?.message, MOBILE_CODE_EDITOR_NOTICE);
+  assert.equal(store.getSnapshot().toast?.tone, 'warning');
+
+  await store.navigateTutorial(true);
+  assert.deepEqual(navCalls, [], 'mobile mode must not navigate into the PC tutorial');
+  assert.equal(store.getSnapshot().toast?.message, MOBILE_TUTORIAL_NOTICE);
+  assert.equal(store.getSnapshot().toast?.tone, 'warning');
+
+  await store.navigateTutorial(false);
+  assert.deepEqual(navCalls, [false], 'leaving tutorial remains allowed on mobile');
+
+  // Switching into touchMode closes an open desktop Code Editor safely.
+  store.setTouchControlsState(false, 'off');
+  store.openCodeEditor(fakeEntity);
+  assert.equal(store.getSnapshot().activeModal, 'code');
+  store.setTouchControlsState(true, 'on');
+  assert.equal(store.getSnapshot().activeModal, null);
+  assert.equal(store.getSnapshot().toast?.message, MOBILE_CODE_EDITOR_NOTICE);
+
+  // 2. PlayerController.openCodeEditorForTarget also blocks in touchMode.
+  const toasts: string[] = [];
+  const ctrl: any = Object.create(PlayerController.prototype);
+  ctrl.touchMode = true;
+  ctrl.hoveredContraption = fakeEntity;
+  ctrl.contraptions = { contraptions: [fakeEntity] };
+  ctrl.ui = {
+    openCodeEditor() { assert.fail('must not open code editor on mobile'); },
+    showToast(message: string) { toasts.push(message); },
+  };
+  assert.equal(ctrl.openCodeEditorForTarget(), false);
+  assert.equal(toasts[0], MOBILE_CODE_EDITOR_NOTICE);
+
+  // 3. UI surfaces label Code (PC) and Tutorial (PC) and CodeEditorModal renders PC-only notice defensively.
+  (spaceUiStore as any).patch({
+    touchMode: true,
+    touchControlsPreference: 'on',
+    hasStarted: false,
+    activeModal: 'code',
+    editingContraption: fakeEntity,
+    contraptions: { contraptions: [fakeEntity] },
+    entityContextMenu: { contraption: fakeEntity, x: 100, y: 100 },
+  });
+
+  const codeModal = renderToStaticMarkup(React.createElement(CodeEditorModal));
+  assert.match(codeModal, /id="mobile-code-editor-notice"/);
+  assert.match(codeModal, /Recommended on PC/);
+  assert.doesNotMatch(codeModal, /id="code-input"/);
+
+  const menuMarkup = renderToStaticMarkup(React.createElement(MobileTopRightControls));
+  assert.match(menuMarkup, /id="touch-code-btn"[^>]*is-pc-only/);
+  assert.match(menuMarkup, />Code \(PC\)</);
+  assert.doesNotMatch(menuMarkup, /id="touch-code-btn"[^>]*disabled=/);
+
+  const entityMenu = renderToStaticMarkup(React.createElement(EntityContextMenu));
+  assert.match(entityMenu, /aria-label="Open programming interface"[^>]*recommended on PC/i);
+
+  const pauseMarkup = renderToStaticMarkup(React.createElement(PauseScreen));
+  assert.match(pauseMarkup, /id="tutorial-btn"[^>]*is-pc-only[^>]*>Tutorial \(PC\)</);
 });

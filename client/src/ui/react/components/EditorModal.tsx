@@ -9,7 +9,7 @@ import {
   DEFAULT_AGENT_MAX_OUTPUT_K_TOKENS
 } from '../../../engine/contraption/AgentConfig.ts';
 import { compareComponentIds } from '@entropydrop/space-engine/contraption/Contraption.ts';
-import { spaceUiStore, type AgentMessage } from '../store/SpaceUiStore.ts';
+import { MOBILE_CODE_EDITOR_NOTICE, spaceUiStore, type AgentMessage } from '../store/SpaceUiStore.ts';
 import { useSpaceUi, useSpaceUiFields } from '../store/useSpaceUi.ts';
 import { AgentApiKeySecurityNotice } from './AgentApiKeySecurityNotice.tsx';
 import { AgentModelField } from './AgentModelField.tsx';
@@ -263,7 +263,7 @@ function OnlineAgentChat() {
 
 export function CodeEditorModal() {
   const state = useSpaceUiFields('sceneRenderer', 'activeModal', 'editingContraption', 'editorDefinitionVersion',
-    'inventoryRevision', 'entityLabels', 'globalPlaybackState', 'selectedComponentNodeId', 'scriptDraft', 'telemetry', 'currentUserName');
+    'inventoryRevision', 'entityLabels', 'globalPlaybackState', 'selectedComponentNodeId', 'scriptDraft', 'telemetry', 'currentUserName', 'touchMode');
   const [mobileTab, setMobileTab] = useState<'code' | 'components' | 'preview' | 'ai'>('code');
   const attachPreviewCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
     if (canvas) state.sceneRenderer?.setEntityPreviewCanvas?.(canvas);
@@ -277,6 +277,28 @@ export function CodeEditorModal() {
     : [];
   const playback = spaceUiStore.getGlobalPlayback();
   if (!open || !contraption) return null;
+  if (state.touchMode) {
+    return (
+      <div
+        id="mobile-code-editor-notice"
+        className="custom-modal open mobile-pc-only-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mobile-code-notice-title"
+        onMouseDown={event => {
+          if (event.target === event.currentTarget) spaceUiStore.closeAllModals(true);
+        }}
+      >
+        <div className="modal-content mobile-pc-only-card">
+          <h2 id="mobile-code-notice-title">Recommended on PC</h2>
+          <p>{MOBILE_CODE_EDITOR_NOTICE}</p>
+          <button type="button" className="start-btn" onClick={() => spaceUiStore.closeAllModals(true)}>
+            Back to Space
+          </button>
+        </div>
+      </div>
+    );
+  }
   const childIds = nodes
     .filter((node: any) => node.parentId !== null)
     .map((node: any) => node.id)

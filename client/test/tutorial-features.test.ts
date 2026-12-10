@@ -115,7 +115,7 @@ test('published tutorial keeps controls and feature notices but has no save butt
   assert.equal(SPACE_TUTORIAL_AUTHORING, false);
   const pause = render(PauseScreen);
   assert.match(pause, /id="tutorial-btn"/);
-  assert.match(pause, /<ul class="controls-guide" aria-label="Controls">/);
+  assert.match(pause, /<ul class="controls-guide"(?:\s+tabindex="0")?\s+aria-label="Controls">/);
   assert.doesNotMatch(pause, /<details/);
   assert.ok(pause.indexOf('class="controls-guide"') < pause.indexOf('class="hero-actions"'));
   const hud = render(Hud);
