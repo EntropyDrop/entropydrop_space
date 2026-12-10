@@ -175,28 +175,21 @@ files in `.local/space-test-accounts/localhost/`, and open
 to the same world, set `SPACE_DEV_MAX_ONLINE_PLAYERS=100` on the development
 Space API and run the updated client. [Server configuration](server/README.md)
 
-## Offline distribution for itch.io
+## Offline build
 
 ```sh
 npm ci
 npm run build:offline
-# Alias: npm run build:itchio
 npm run preview:offline
 ```
 
-The script builds a standalone production client in `dist/itchio/`, runs the
-production bundle and compiler-worker checks, then creates
-`dist/entropydrop-space-itchio.zip`. The ZIP has `index.html` at its root, uses
-relative asset paths, and is verified against the
-[itch.io HTML5 upload limits](https://itch.io/docs/creators/html5).
+The script builds a standalone production client in `dist/offline/`, runs the
+production bundle and compiler-worker checks, and verifies that `index.html`
+uses relative asset paths with the restrictive offline CSP.
 It does not overwrite the online production output in `client/dist/`.
 
-On itch.io, select **HTML Game**, upload the ZIP, and enable **This file will be
-played in the browser**. Use a desktop keyboard/mouse layout and click-to-launch
-fullscreen. The game still requires a browser with WebGPU and GPU acceleration.
-Test the uploaded draft on the target browsers before publishing.
-
-The offline build bypasses login, queues, APIs and multiplayer. All required
+The offline build is served under `/space/offline/` (linked from `/space/intro`)
+and bypasses login, queues, APIs and multiplayer. All required
 assets are included; a restrictive offline CSP prevents external resource requests.
 The default world is Aether Archipelago; `?world=nature` and
 `?world=copper-metropolis` select the other included procedural worlds.
@@ -225,10 +218,9 @@ model import remain available. The bundled entityAPI documentation stays readabl
 and its online spaceAPI links use the production Space origin. Login, admission,
 world API/WebSocket synchronization and administrator monitoring are disabled.
 
-For local testing, use the preview command (or serve `dist/itchio/` over localhost).
+For local testing, use the preview command (or serve `dist/offline/` over localhost).
 Opening `index.html` directly through `file://` is unsupported because the client
-uses ES modules and workers. The ZIP is a static HTML5 distribution, not a native
-desktop executable or a service-worker cache for revisiting itch.io without a network.
+uses ES modules and workers.
 
 ## Contracts
 

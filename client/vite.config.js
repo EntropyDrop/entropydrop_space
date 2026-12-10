@@ -35,7 +35,7 @@ export default defineConfig(({ mode }) => {
     },
   },
   build: {
-    ...(offline ? { outDir: '../dist/itchio', emptyOutDir: true } : {}),
+    ...(offline ? { outDir: '../dist/offline', emptyOutDir: true } : {}),
     // Three's minified ESM core is about 600 kB by itself. Application chunks
     // remain below this vendor-aware ceiling and are split by change cadence.
     chunkSizeWarningLimit: 650,

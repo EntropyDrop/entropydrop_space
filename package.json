@@ -18,7 +18,6 @@
     "dev:local": "python3 tools/local_dev.py",
     "build": "npm run build --workspace @entropydrop/space",
     "build:offline": "node tools/build-offline.mjs",
-    "build:itchio": "npm run build:offline",
     "preview:offline": "npm run preview:offline --workspace @entropydrop/space",
     "check": "npm run check:client && npm run check:server",
     "check:client": "npm run check --workspace @entropydrop/space",
