@@ -4,7 +4,7 @@ import { TORUS_CHUNKS_X, TORUS_CHUNKS_Z, TORUS_SPAWN_X, TORUS_SPAWN_Z } from '..
 import { Chunk, CHUNK_SIZE_Y } from '../src/voxel/Chunk.ts';
 import { VoxelMaterialIds } from '../src/voxel/VoxelMaterials.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE, TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
-import { planSkyweaveRoads, planSkyweaveSpans, rasterizeSkyweave, SPACE_MATERIAL_IDS, WEAVE_DEFAULTS, WEAVE_MODE, type WeaveRoadPoint } from '../src/worldgen/SkyweaveInterchange.ts';
+import { planSkyweaveRoads, planSkyweaveSpans, rasterizeSkyweave, SPACE_MATERIAL_IDS, WEAVE_DEFAULTS, WEAVE_MODE, type WeaveRoadPoint } from '../src/worldgen/skyweave/SkyweaveInterchange.ts';
 
 function detailsByPosition(details: Uint32Array) {
   const cells = new Map<number, number>();

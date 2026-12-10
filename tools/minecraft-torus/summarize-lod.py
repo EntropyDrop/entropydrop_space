@@ -2,7 +2,7 @@
 from pathlib import Path
 import gzip, json, statistics, math
 from PIL import Image, ImageChops, ImageStat
-root=Path(__file__).resolve().parents[2]/'client/src/dev/results/torus-lod-alignment-2026-10-28'
+root=Path(__file__).resolve().parents[2]/'benchmarks/results/torus-lod-alignment-2026-10-28'
 terrains=['nature','copper-metropolis','aether-archipelago']
 def read(path):
  return json.loads(path.read_text()) if path.exists() else json.loads(gzip.decompress(Path(str(path)+'.gz').read_bytes()))

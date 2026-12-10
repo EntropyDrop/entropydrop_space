@@ -3,13 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Chunk } from '../src/voxel/Chunk.ts';
 import { TerrainGenerator, TERRAIN_GENERATOR_MIXED } from '../src/worldgen/TerrainGenerator.ts';
-import { generateMixedRegion, sampleMixedBiomes, sampleMixedGroundHeight, mixedBiomeSite, mixedFeatureFits } from '../src/worldgen/MixedBiomeGenerator.ts';
-import { terrainLabSpawnAnchor } from '../src/worldgen/TerrainLabGenerator.ts';
-import { BRUTALIST_DUSK_DEFAULTS, generateBrutalistDuskRegion } from '../src/worldgen/BrutalistDuskGenerator.ts';
-import { HARBOR_DEFAULTS, generateHarborRegion } from '../src/worldgen/ColossusHarborGenerator.ts';
-import { CANYON_DEFAULTS, generateCanyonRegion } from '../src/worldgen/TitanCanyonGenerator.ts';
-import { FOUNDRY_DEFAULTS, generateFoundryRegion } from '../src/worldgen/AstralFoundryGenerator.ts';
-import { AETHER_DEFAULTS, generateAetherRegion, aetherSpawnAnchor } from '../src/worldgen/AetherArchipelagoGenerator.ts';
+import { generateMixedRegion, sampleMixedBiomes, sampleMixedGroundHeight, mixedBiomeSite, mixedFeatureFits } from '../src/worldgen/terrain-lab/MixedBiomeGenerator.ts';
+import { terrainLabSpawnAnchor } from '../src/worldgen/terrain-lab/TerrainLabGenerator.ts';
+import { BRUTALIST_DUSK_DEFAULTS, generateBrutalistDuskRegion } from '../src/worldgen/terrain-lab/BrutalistDuskGenerator.ts';
+import { HARBOR_DEFAULTS, generateHarborRegion } from '../src/worldgen/terrain-lab/ColossusHarborGenerator.ts';
+import { CANYON_DEFAULTS, generateCanyonRegion } from '../src/worldgen/terrain-lab/TitanCanyonGenerator.ts';
+import { FOUNDRY_DEFAULTS, generateFoundryRegion } from '../src/worldgen/terrain-lab/AstralFoundryGenerator.ts';
+import { AETHER_DEFAULTS, generateAetherRegion, aetherSpawnAnchor } from '../src/worldgen/aether/AetherArchipelagoGenerator.ts';
 
 const config = { seed: 42, sizeX: 32, sizeZ: 32, sizeY: 256, yCutoff: 256, offsetX: 0, offsetZ: 0 };
 const microMap = (details: Uint32Array) => {

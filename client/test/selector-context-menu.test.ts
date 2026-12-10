@@ -2,6 +2,7 @@ import { worldStub } from './fixtures.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import * as THREE from 'three';
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
@@ -223,7 +224,7 @@ test('Selector overlay isolates outside clicks and measures the panel before its
   assert.match(menu, /onMouseDown=\{event => \{\s*event\.stopPropagation\(\);\s*if \(event\.target === event\.currentTarget\) close\(\);/);
   assert.match(menu, /onMouseUp=\{event => event\.stopPropagation\(\)\}/);
   assert.match(menu, /onClick=\{event => event\.stopPropagation\(\)\}/);
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   const panel = css.match(/\.selector-context-menu \{[^}]+\}/)?.[0] || '';
   assert.doesNotMatch(panel, /transform:/, 'measured positioning must not apply centering a second time');
 });

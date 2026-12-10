@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import { registerHooks } from 'node:module';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -533,7 +534,7 @@ test('TouchControls renders contextual radio groups for Selector, Hammer, Brush,
 });
 
 test('Touch button CSS enforces uniform invariant action button dimensions and clear hotbar spacing', () => {
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   const hudTsx = readFileSync(new URL('../src/ui/react/components/Hud.tsx', import.meta.url), 'utf8');
   assert.match(css, /\.touch-primary-pad\s*\{[\s\S]*grid-template-columns:\s*repeat\(2,\s*var\(--touch-btn-w\)\)/);
   assert.match(css, /\.touch-action-primary,\s*\.touch-action-secondary\s*\{[\s\S]*inline-size:\s*var\(--touch-btn-w\)[\s\S]*min-block-size:\s*var\(--touch-btn-h\)/);
@@ -711,7 +712,7 @@ test('PauseScreen hides the green pulsing hero icon on mobile and keeps controls
   assert.match(desktopPause, /hero-block-icon/);
   assert.match(desktopPause, /class="controls-guide"[^>]*tabindex="0"/);
 
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   assert.match(css, /\.hero-box\s*\{[\s\S]*overflow:\s*hidden;/);
   assert.match(css, /\.hero-box\s*>\s*\.controls-guide\s*\{[\s\S]*flex:\s*0 1 auto;[\s\S]*min-height:\s*0;/);
   assert.match(css, /\.controls-guide\s*\{[\s\S]*overflow-y:\s*auto;/);
@@ -768,7 +769,7 @@ test('Palette and material editor renders as a top-level mobile modal outside to
   assert.equal(lockCalls, 1);
 
   // Selector color preview button has explicit dark pixel styling (not browser default button look).
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   assert.match(css, /\.selector-context-color\s*\{[\s\S]*border:\s*1px solid var\(--border-subtle\)[\s\S]*background:\s*rgba\(255, 255, 255, 0\.06\)/);
   assert.match(css, /\.palette-editor-layer\s*\{[\s\S]*position:\s*fixed;[\s\S]*z-index:\s*2600;/);
   assert.match(css, /\.touch-mode \.palette-editor\s*\{[\s\S]*position:\s*relative;/);
@@ -812,7 +813,7 @@ test('InventoryModal adapts for touch mobile with collapsed market, non-hover ca
   assert.match(mobileBackpack, /Swipe Slots 1–9/);
   assert.doesNotMatch(mobileBackpack, /backpack-slot-edge-actions/);
 
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   assert.match(css, /#inventory-modal \.backpack-slots-row\.hotbar-grid\s*\{[\s\S]*overflow-x:\s*auto/);
   assert.match(css, /#inventory-modal \.backpack-tab-panel\.backpack-split-layout\.market-open\s*>\s*\.backpack-main-col\s*\{\s*display:\s*none;/);
   assert.match(css, /#inventory-modal \.colorset-grid\s*\{\s*grid-template-columns:\s*1fr\s*!important;/);

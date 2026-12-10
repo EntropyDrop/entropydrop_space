@@ -3,8 +3,8 @@ import { readFileSync, writeFileSync, openSync, readSync, closeSync, statSync } 
 import { resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { Chunk } from '../../engine/src/voxel/Chunk.ts';
-import { generateCopperMetropolisChunk } from '../../engine/src/worldgen/CopperMetropolisGenerator.ts';
-import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/AetherArchipelagoGenerator.ts';
+import { generateCopperMetropolisChunk } from '../../engine/src/worldgen/copper/CopperMetropolisGenerator.ts';
+import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts';
 import { bendPoint, bendDirection } from '../../engine/src/torus/TorusWorld.ts';
 
 const project = resolve(import.meta.dirname, '..'), root = resolve(project, 'world-data');

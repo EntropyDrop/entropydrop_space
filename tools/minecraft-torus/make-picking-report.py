@@ -8,7 +8,7 @@ import statistics
 from PIL import Image
 
 base = Path(__file__).resolve().parents[2]
-root = base / 'client/src/dev/results/archipelago-picking-2026-10-29'
+root = base / 'benchmarks/results/archipelago-picking-2026-10-29'
 folder = root / 'firefox/aether-archipelago/paired'
 data = json.loads(gzip.decompress((folder / 'result.json.gz').read_bytes()))
 assert json.loads((folder / 'status.json').read_text())['state'] == 'complete'
@@ -60,7 +60,7 @@ for variant, modes in summary.items():
     for mode, s in modes.items():
         rows.append(f'<tr><td>{variant}<small>{mode}</small></td><td>{s["fps"]:.1f}<small>{" / ".join(f"{v:.1f}" for v in s["blockFps"])}</small></td><td>{s["cpu"]:.2f}</td><td>{s["picking"]:.3f}</td><td>{s["gpu"]:.2f}</td><td>{s["p95"]:.1f}</td><td>{s["readyPercent"]:.3f}%</td></tr>')
 before, after = summary['reference']['move'], summary['discovery']['move']
-assets = '../src/dev/results/archipelago-picking-2026-10-29/'
+assets = '../../../benchmarks/results/archipelago-picking-2026-10-29/'
 page = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Exact terrain picking: skip overlapping discovery</title><style>body{{margin:0;background:#101923;color:#e8eff6;font:16px/1.65 system-ui}}main{{max-width:1160px;margin:auto;padding:40px 28px}}h1{{font-size:42px;line-height:1.2}}h2{{margin-top:36px}}p,li{{color:#bacbda}}a{{color:#8bcaff}}.note{{background:#1d3345;border-left:3px solid #79dcc5;padding:18px}}.scroll{{overflow:auto}}table{{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}}th,td{{padding:12px;border-bottom:1px solid #34495c;text-align:right}}th:first-child,td:first-child{{text-align:left}}small{{display:block;color:#9db8cd;font-size:12px}}img{{width:100%;height:auto}}.tag{{font-size:12px;letter-spacing:2px;color:#79dcc5}}</style><main><div class="tag">FIREFOX · AETHER ARCHIPELAGO · 29 OCTOBER 2026</div><h1>Exact picking,<br>less repeated discovery.</h1>
 <p class="note">Moving picking CPU time changes from {before['picking']:.3f} to {after['picking']:.3f} ms ({(after['picking']/before['picking']-1)*100:+.1f}%). Whole-frame CPU changes from {before['cpu']:.2f} to {after['cpu']:.2f} ms; FPS from {before['fps']:.1f} to {after['fps']:.1f} ({(after['fps']/before['fps']-1)*100:+.1f}%). FPS block ranges overlap, so this session supports lower picking CPU cost, not a stable FPS gain. These are paired measurements on this machine, not a cross-device guarantee.</p>
 <h2>What changed</h2><p>The inverse-bent ray still takes every original sample and intersects the same exposed triangles. Adjacent samples cover overlapping 3 × 3 × 3 neighborhoods. Skip a neighborhood when its center has not changed, skip cells covered by the immediately previous neighborhood, and remember empty cells as already classified. Preserve first-visit ordering so coplanar tie handling is unchanged. Periodic seam jumps conservatively reduce reuse rather than guessing continuity.</p>
@@ -71,5 +71,5 @@ page = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 <p>The browser's settled reference and optimized picking queries agree. After streaming and ownership fades settle, map-upload and near-command reference captures differ at zero of 3,686,400 RGBA pixels. These checks do not establish equivalence at every possible camera; the algorithm's unchanged discovery set and regression comparisons provide the broader correctness argument.</p>
 <a href="{assets}firefox/aether-archipelago/paired/stress-6-move.png"><img loading="lazy" width="2560" height="1440" src="{assets}firefox/aether-archipelago/paired/stress-6-move.png" alt="Aether Archipelago with exact optimized picking"></a>
 <h2>Evidence</h2><p><a href="{assets}summary.json">Summary</a> · <a href="{assets}validation.json">Validation</a> · <a href="{assets}source-hashes.json">Source hashes</a> · <a href="{assets}firefox/aether-archipelago/paired/result.json.gz">Raw frames</a> · <a href="../../tools/minecraft-torus/README.md">Reproduction</a></p></main></html>'''
-(base / 'client/docs/performance-archipelago-picking-2026-10-29.html').write_text(page)
+(base / 'client/docs/reports/performance-archipelago-picking-2026-10-29.html').write_text(page)
 print(json.dumps(summary, indent=2))

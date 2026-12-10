@@ -6,12 +6,12 @@ import {
 } from '../src/voxel/VoxelMaterials.ts';
 import { TORUS_CHUNKS_X, TORUS_CHUNKS_Z } from '../src/torus/TorusWorld.ts';
 import { TerrainGenerator, TERRAIN_GENERATOR_ATOMIC } from '../src/worldgen/TerrainGenerator.ts';
-import { buildAtomicConfig } from '../src/worldgen/AtomicGenerator.ts';
-import { rasterizeAtomic } from '../src/worldgen/AtomicRaster.ts';
+import { buildAtomicConfig } from '../src/worldgen/atomic/AtomicGenerator.ts';
+import { rasterizeAtomic } from '../src/worldgen/atomic/AtomicRaster.ts';
 import {
   ATOMIC_D, ATOMIC_W, ATOMIC_WATER, BUILD, LANDMARK, MODE_TUNNEL, getAtomicWorld, wrapAtomicX, wrapAtomicZ,
-} from '../src/worldgen/AtomicPlan.ts';
-import { planDeckTraffic, planSpanTrains } from '../src/worldgen/AtomicVehicles.ts';
+} from '../src/worldgen/atomic/AtomicPlan.ts';
+import { planDeckTraffic, planSpanTrains } from '../src/worldgen/atomic/AtomicVehicles.ts';
 
 const SEED = 42;
 type Raster = ReturnType<typeof rasterizeAtomic>;

@@ -6,7 +6,7 @@ import { wrapChunkX, wrapChunkZ, TORUS_SPAWN_X, TORUS_SPAWN_Z, TORUS_SIZE_X, TOR
   bendTorusPoint } from '../../engine/src/torus/TorusWorld.ts';
 import { TerrainGenerator } from '../../engine/src/worldgen/TerrainGenerator.ts';
 import { getTerrainKernels } from '../../engine/src/wasm/TerrainKernels.ts';
-import { skyweaveTerrainHeight, WEAVE_CONSTANTS, WEAVE_DEFAULTS } from '../../engine/src/worldgen/SkyweaveInterchange.ts';
+import { skyweaveTerrainHeight, WEAVE_CONSTANTS, WEAVE_DEFAULTS } from '../../engine/src/worldgen/skyweave/SkyweaveInterchange.ts';
 
 type Cluster = { first: number; count: number; flat: number[]; bent: number[] };
 type Scene = { name: string; origin: number[]; faces: Uint8Array[]; clusters: Cluster[] };

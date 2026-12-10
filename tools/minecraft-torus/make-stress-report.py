@@ -1,7 +1,7 @@
 from pathlib import Path
 import json
-base=Path(__file__).resolve().parents[2];root=base/'client/src/dev/results/torus-firefox-stress-2026-10-28'
-data=json.loads((root/'summary.json').read_text());assets='../src/dev/results/torus-firefox-stress-2026-10-28/'
+base=Path(__file__).resolve().parents[2];root=base/'benchmarks/results/torus-firefox-stress-2026-10-28'
+data=json.loads((root/'summary.json').read_text());assets='../../../benchmarks/results/torus-firefox-stress-2026-10-28/'
 labels={'nature':'Nature','copper-metropolis':'Copper Metropolis','aether-archipelago':'Aether Archipelago'}
 names={'control':'Ordinary view','dense':'Dense wide view','turn':'Rapid turning','move':'Translation'}
 rows=[];costs=[];pictures=[];links=[];moving=[]
@@ -30,4 +30,4 @@ html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewpo
 <h2 id="images">Inspect common detail and coverage</h2><p>Motion captures freeze the camera at the shared phase 0 outside timed samples. They compare framing and detail at that pose; they do not establish pixel identity through the moving sequence. Lighting and fine edge reconstruction still differ. Open either image at full resolution.</p><label>Terrain <select id="world">{''.join(f'<option value="{k}" {"selected" if k=="nature" else ""}>{v}</option>'for k,v in labels.items())}</select></label> <label>Case <select id="case">{''.join(f'<option value="{k}" {"selected" if k=="dense" else ""}>{v}</option>'for k,v in names.items())}</select></label>{''.join(pictures)}
 <h2>Audit and reproduction</h2><p>{data['nativeFrames']:,} native intervals, {data['firefoxFrames']:,} Firefox intervals and {data['gpuSamples']:,} Firefox GPU samples. <a href="{assets}summary.json">Summary</a> · <a href="{assets}method.json">Method and trajectory equations</a> · <a href="{assets}provenance.json">Source provenance</a> · <a href="{assets}validation.json">Validation and exclusions</a> · <a href="../../tools/minecraft-torus/README.md">Reproduction</a></p><ul>{''.join(links)}</ul></main>
 <script>function show(){{document.querySelectorAll('.pair').forEach(p=>p.hidden=p.dataset.world!==document.querySelector('#world').value||p.dataset.case!==document.querySelector('#case').value)}}document.querySelectorAll('select').forEach(s=>s.addEventListener('change',show));</script></html>'''
-(base/'client/docs/performance-torus-firefox-stress-2026-10-28.html').write_text(html)
+(base/'client/docs/reports/performance-torus-firefox-stress-2026-10-28.html').write_text(html)

@@ -1,8 +1,8 @@
 from pathlib import Path
 import json
 base=Path(__file__).resolve().parents[2]
-root=base/'client/src/dev/results/torus-lod-alignment-2026-10-28'
-s=json.loads((root/'summary.json').read_text());asset='../src/dev/results/torus-lod-alignment-2026-10-28/'
+root=base/'benchmarks/results/torus-lod-alignment-2026-10-28'
+s=json.loads((root/'summary.json').read_text());asset='../../../benchmarks/results/torus-lod-alignment-2026-10-28/'
 labels={'nature':'Nature','copper-metropolis':'Copper Metropolis','aether-archipelago':'Aether Archipelago'}
 common=[];changes=[];cpu_rows=[];images=[];links=[]
 for w in s['worlds']:
@@ -39,4 +39,4 @@ html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewpo
 <h2 id="images">Inspect detail and reconstruction</h2><p>The first two columns share the one-metre reference; the third shows Space’s normal adaptive policy at the same camera. Full-size images reveal remaining shading and edge-reconstruction differences. Space still shows more fine stippling on island sides, while the native capture has smoother-looking surfaces; matching source detail does not eliminate this visual difference. Within each Space A/B pair, all static captures are compared pixel for pixel; turning captures are not pixel-compared because capture phases differ.</p><select id="terrain" aria-label="Terrain">{''.join(f'<option value="{k}" {"selected" if k=="copper-metropolis" else ""}>{v}</option>'for k,v in labels.items())}</select>{''.join(images)}
 <h2>Evidence and reproduction</h2><p><a href="{asset}summary.json">Summary and block results</a> · <a href="{asset}method.json">Method</a> · <a href="{asset}exclusions.json">Excluded attempts</a> · <a href="../../tools/minecraft-torus/README.md">Source and reproduction</a> · <a href="{asset}provenance.json">Provenance</a> · <a href="{asset}validation.json">Final validation and production decision</a></p><ul>{''.join(links)}</ul>
 <p>Native runs and browser runs are sequential. Framebuffer mismatches, startup JVM crashes and runs overlapping automated validation are excluded. Source hashes and the prior full-cell validation are reused only for the unchanged disposable saves. The runner verifies complete PNG chunks before archiving screenshots.</p></main><script>document.querySelector('#terrain').addEventListener('change',e=>document.querySelectorAll('.terrain').forEach(s=>s.hidden=s.dataset.terrain!==e.target.value));</script></html>'''
-(base/'client/docs/performance-torus-lod-alignment-2026-10-28.html').write_text(html)
+(base/'client/docs/reports/performance-torus-lod-alignment-2026-10-28.html').write_text(html)

@@ -2,12 +2,12 @@ import { TORUS_SIZE_X, TORUS_SIZE_Z, TORUS_SPAWN_X, TORUS_SPAWN_Z } from '@entro
 import { CHUNK_SIZE_X, CHUNK_SIZE_Y } from '@entropydrop/space-engine/voxel/Chunk.ts';
 import { MICRO_DIVISIONS } from '@entropydrop/space-engine/voxel/MicroGrid.ts';
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
-import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/AtomsGenerator.ts';
-import { ATOMS_WATER, sampleAtomsTerrain } from '@entropydrop/space-engine/worldgen/AtomsWorld.ts';
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/AtomicGenerator.ts';
-import { ATOMIC_SNOW, ATOMIC_WATER, getAtomicWorld } from '@entropydrop/space-engine/worldgen/AtomicPlan.ts';
-import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/SkyweaveGenerator.ts';
-import { skyweaveTerrainHeight, WEAVE_CONSTANTS, WEAVE_DEFAULTS } from '@entropydrop/space-engine/worldgen/SkyweaveInterchange.ts';
+import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
+import { ATOMS_WATER, sampleAtomsTerrain } from '@entropydrop/space-engine/worldgen/atoms/AtomsWorld.ts';
+import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
+import { ATOMIC_SNOW, ATOMIC_WATER, getAtomicWorld } from '@entropydrop/space-engine/worldgen/atomic/AtomicPlan.ts';
+import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveGenerator.ts';
+import { skyweaveTerrainHeight, WEAVE_CONSTANTS, WEAVE_DEFAULTS } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveInterchange.ts';
 import { SURFACE_ZONE_SIZE_CHUNKS } from './SpaceSurfaceSnapshot.ts';
 
 const SAMPLE_SIZE = 32;

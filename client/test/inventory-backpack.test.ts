@@ -2,6 +2,7 @@ import { worldStub, requireValue } from './fixtures.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import * as THREE from 'three';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
@@ -272,7 +273,7 @@ test('the backpack workbench no longer renders tool cards', () => {
   const inventorySource = readFileSync(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url), 'utf8');
   const hudSource = readFileSync(new URL('../src/ui/react/components/Hud.tsx', import.meta.url), 'utf8');
   const editorSource = readFileSync(new URL('../src/ui/react/components/EditorModal.tsx', import.meta.url), 'utf8');
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
   const indexSource = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.doesNotMatch(inventorySource, /inventory-card tool-card/);
   assert.doesNotMatch(inventorySource, /const tools = \[/);
@@ -1297,7 +1298,7 @@ test('SpaceUiStore copyInventoryItem clones colorset, blockset, and entity into 
 
 test('ColorSetCard renders 9 swatches in 1 row, places Protobuf import in footer, and omits activate text', () => {
   const inventorySource = readFileSync(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url), 'utf8');
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
   assert.match(inventorySource, /colorset-colors-row/);
   assert.match(inventorySource, /backpack-panel-footer/);
   assert.doesNotMatch(inventorySource, /Click to activate/);
@@ -1365,7 +1366,7 @@ test('Color set tab does not display slot labels, # numbers, or import json on e
 });
 
 test('backpack bar title in HUD has transparent background and clean button styling', () => {
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
   assert.match(styleSource, /#backpack-bar-title[^}]*background:\s*transparent/);
   assert.match(styleSource, /#backpack-bar-title[^}]*border:\s*none/);
   assert.match(styleSource, /#backpack-bar-title[^}]*cursor:\s*pointer/);
@@ -1382,7 +1383,7 @@ test('InventoryModal has market toggle button and supports collapsing sidebar on
   assert.doesNotMatch(inventorySource, /Admin delete market resource/);
   assert.match(inventorySource, /window\.innerWidth\s*<\s*1100/);
 
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
   assert.match(styleSource, /\.backpack-market-toggle-btn/);
   assert.match(styleSource, /\.backpack-split-layout\.market-collapsed/);
   assert.match(styleSource, /\.market-close-btn/);
@@ -1390,7 +1391,7 @@ test('InventoryModal has market toggle button and supports collapsing sidebar on
 
 test('Market redesign streamlines cards, eliminates redundant license badges, hashes, category tags, and summary noise', () => {
   const inventorySource = readFileSync(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url), 'utf8');
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
 
   // Verify MarketResourceCard omits redundant clutter
   const cardStart = inventorySource.indexOf('function MarketResourceCard(');
@@ -1419,7 +1420,7 @@ test('Market redesign streamlines cards, eliminates redundant license badges, ha
 
 test('Market cards display download count in metadata and keep clean download action button', () => {
   const inventorySource = readFileSync(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url), 'utf8');
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
 
   const cardStart = inventorySource.indexOf('function MarketResourceCard(');
   const cardEnd = inventorySource.indexOf('function MarketSection(');
@@ -1440,7 +1441,7 @@ test('Market cards display download count in metadata and keep clean download ac
 
 test('Publishing to community market checks quota, displays AGPL confirmation with do-not-remind checkbox, and alerts on quota limit', () => {
   const inventorySource = readFileSync(new URL('../src/ui/react/components/InventoryModal.tsx', import.meta.url), 'utf8');
-  const styleSource = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const styleSource = readClientStyleCss();
 
   // Verify AGPL storage key
   assert.match(inventorySource, /const AGPL_STORAGE_KEY = 'space_market_agpl_acknowledged'/);

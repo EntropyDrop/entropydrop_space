@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
-import { terrainLabSpawnAnchor } from '../src/worldgen/TerrainLabGenerator.ts';
-import { HARBOR_DEFAULTS, generateHarborRegion } from '../src/worldgen/ColossusHarborGenerator.ts';
-import { CANYON_DEFAULTS, generateCanyonRegion } from '../src/worldgen/TitanCanyonGenerator.ts';
-import { FOUNDRY_DEFAULTS, generateFoundryRegion } from '../src/worldgen/AstralFoundryGenerator.ts';
-import { BRUTALIST_DUSK_DEFAULTS, generateBrutalistDuskRegion } from '../src/worldgen/BrutalistDuskGenerator.ts';
+import { terrainLabSpawnAnchor } from '../src/worldgen/terrain-lab/TerrainLabGenerator.ts';
+import { HARBOR_DEFAULTS, generateHarborRegion } from '../src/worldgen/terrain-lab/ColossusHarborGenerator.ts';
+import { CANYON_DEFAULTS, generateCanyonRegion } from '../src/worldgen/terrain-lab/TitanCanyonGenerator.ts';
+import { FOUNDRY_DEFAULTS, generateFoundryRegion } from '../src/worldgen/terrain-lab/AstralFoundryGenerator.ts';
+import { BRUTALIST_DUSK_DEFAULTS, generateBrutalistDuskRegion } from '../src/worldgen/terrain-lab/BrutalistDuskGenerator.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
 
 const worlds = [

@@ -6,18 +6,18 @@ import {
   TORUS_SIZE_X, TORUS_SIZE_Z, TORUS_R, TORUS_RHO, TORUS_GREF,
   TORUS_SPAWN_X, TORUS_SPAWN_Z
 } from '../torus/TorusWorld.ts';
-import { generateCopperMetropolisChunk } from './CopperMetropolisGenerator.ts';
+import { generateCopperMetropolisChunk } from './copper/CopperMetropolisGenerator.ts';
 import { generateMatchedChunk } from './MatchedTerrainGenerator.ts';
 import { TERRAIN_GENERATOR_MATCHED, matchedHeight, MATCHED_ORIGIN_X, MATCHED_ORIGIN_Z } from './MatchedTerrainSpec.ts';
-import { generateAetherArchipelagoChunk } from './AetherArchipelagoGenerator.ts';
-import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './MixedBiomeGenerator.ts';
-import { AtomsGenerator, TERRAIN_GENERATOR_ATOMS } from './AtomsGenerator.ts';
-import { AtomicGenerator, TERRAIN_GENERATOR_ATOMIC } from './AtomicGenerator.ts';
-import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './SkyweaveGenerator.ts';
+import { generateAetherArchipelagoChunk } from './aether/AetherArchipelagoGenerator.ts';
+import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './terrain-lab/MixedBiomeGenerator.ts';
+import { AtomsGenerator, TERRAIN_GENERATOR_ATOMS } from './atoms/AtomsGenerator.ts';
+import { AtomicGenerator, TERRAIN_GENERATOR_ATOMIC } from './atomic/AtomicGenerator.ts';
+import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './skyweave/SkyweaveGenerator.ts';
 import { generateTutorialChunk, TERRAIN_GENERATOR_TUTORIAL, TUTORIAL_GROUND_HEIGHT } from './TutorialGenerator.ts';
 export { TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
 import { generateTerrainLabChunk, TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON,
-  TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './TerrainLabGenerator.ts';
+  TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './terrain-lab/TerrainLabGenerator.ts';
 export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
   TERRAIN_GENERATOR_BRUTALIST_DUSK };
 

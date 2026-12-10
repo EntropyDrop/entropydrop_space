@@ -1,25 +1,25 @@
 # Local rendering fixture
 
-See the [Aether Firefox tilt-shift benchmark](../../docs/performance-aether-firefox-tilt-shift-2026-11-16.md) for the bounded and full-world captures.
+See the [Aether Firefox tilt-shift benchmark](../../docs/reports/performance-aether-firefox-tilt-shift-2026-11-16.md) for the bounded and full-world captures.
 
-The [native hierarchy port](../../docs/performance-native-port-2026-11-02.md)
+The [native hierarchy port](../../docs/reports/performance-native-port-2026-11-02.md)
 adds ordered sphere/cone traversal and lazy position caches to the packed arena.
 Use `tools/visibility-browser.html?trial=native` for Ultra A/B captures, moving
 repeats and identical-code controls against the previous linear cache.
 
-The [production visibility integration](../../docs/performance-visibility-integration-2026-10-27.md)
+The [production visibility integration](../../docs/reports/performance-visibility-integration-2026-10-27.md)
 now enables Fast CPU plus wider conservative reuse by default. Boundary, camera,
 projection and publication regression tests pass. The follow-up upload trial
 reduces marked update ranges without a repeatable FPS gain and remains DEV-only.
-[The integration report](../../docs/performance-visibility-integration-2026-10-27.html)
+[The integration report](../../docs/reports/performance-visibility-integration-2026-10-27.html)
 retains 144 accepted moving blocks, repeats, controls and images. Historical
 reports below describe production state at their original capture time.
 
-The [2026-10-27 community and paper follow-up](../../docs/performance-visibility-research-2026-10-27.md)
+The [2026-10-27 community and paper follow-up](../../docs/reports/performance-visibility-research-2026-10-27.md)
 keeps packed PBR geometry and compares cheaper CPU distance/cone tests, wider
 conservative visibility reuse, and stable WebGPU compaction with indirect draws.
 Three-world ordinary-frame measurements, independent moving repeats, identical-code
-controls and [image comparisons](../../docs/performance-visibility-research-2026-10-27.html)
+controls and [image comparisons](../../docs/reports/performance-visibility-research-2026-10-27.html)
 are retained. The optional offline hooks leave production rendering unchanged.
 
 The [native-browser visibility launcher](../../tools/visibility-browser.html)
@@ -29,47 +29,47 @@ captures plus PNGs in one ZIP. Keep the complete fixture visible and select
 **Run all three worlds**. Only `autorun=1` starts automatically; `probe=1` limits
 that run to image/GPU-map checks. Initialization has a separate 300-second guard.
 An optional loopback receiver saves results directly: run
-`node client/tools/visibility-result-receiver.mjs client/src/dev/results/visibility-browser-captures`
+`node client/tools/visibility-result-receiver.mjs benchmarks/results/visibility-browser-captures`
 from the repository root before opening the launcher, then stop it after capture.
 Without the receiver, the launcher offers a ZIP download.
 
-The [Firefox follow-up](../../docs/performance-visibility-firefox-2026-10-27.md)
+The [Firefox follow-up](../../docs/reports/performance-visibility-firefox-2026-10-27.md)
 retains 192 blocks, 39,113 frames, identical-code controls and
-[image comparisons](../../docs/performance-visibility-firefox-2026-10-27.html).
+[image comparisons](../../docs/reports/performance-visibility-firefox-2026-10-27.html).
 Copper benefits from the CPU variants; small gains in the other worlds are less
 conclusive. GPU indirect remains slower. Automatic memory budgets differ from
 the preceding Chromium session, so this is not a matched browser-speed ranking.
 The first startup-timeout archive contains no performance frames and is excluded.
 
-The [2026-10-27 opaque point-cloud experiment](../../docs/performance-point-cloud-2026-10-27.md)
+The [2026-10-27 opaque point-cloud experiment](../../docs/reports/performance-point-cloud-2026-10-27.md)
 compares native one-pixel points, opaque surfels and compute point rasterization
 with original PBR and matching simple-light rectangles. Ordinary frames include
 compute depth reduction and composition. Frozen and tiny-turn coverage probes,
-raw captures and an [interactive comparison](../../docs/performance-point-cloud-2026-10-27.html)
+raw captures and an [interactive comparison](../../docs/reports/performance-point-cloud-2026-10-27.html)
 are retained. Across 140 blocks, surfels preserve coverage but do not convincingly
 outperform matching rectangles; native and compute points leave substantial holes.
 Keep packed geometry. The explicit offline harness does not change production rendering.
 
-The [2026-10-26 Gaussian far-LOD experiment](../../docs/performance-gaussian-far-2026-10-26.md)
+The [2026-10-26 Gaussian far-LOD experiment](../../docs/reports/performance-gaussian-far-2026-10-26.md)
 tests procedural 160k/80k Gaussian budgets beyond 768 m in all three worlds.
 Across 108 ordinary-frame blocks, visible-far Aether loses 12–13% FPS and Copper
 28–29%, with blurred silhouettes. Nature stays near the refresh cap but uses more
 GPU time. Keep packed geometry; the optional offline harness and
-[image comparison](../../docs/performance-gaussian-far-2026-10-26.html) do not change production.
+[image comparison](../../docs/reports/performance-gaussian-far-2026-10-26.html) do not change production.
 
-The [2026-10-26 half-triangle experiment](../../docs/performance-half-triangle-2026-10-26.md)
+The [2026-10-26 half-triangle experiment](../../docs/reports/performance-half-triangle-2026-10-26.md)
 keeps one deterministic random triangle per distant quad in three worlds.
 It records turning and moving game frames, isolated far GPU replay, exact
-triangle-count checks and [image comparisons](../../docs/performance-half-triangle-2026-10-26.html).
+triangle-count checks and [image comparisons](../../docs/reports/performance-half-triangle-2026-10-26.html).
 The offline trial is optional and does not change production rendering.
 
-The [2026-10-26 color palette experiment](../../docs/performance-color-palette-2026-10-26.md)
+The [2026-10-26 color palette experiment](../../docs/reports/performance-color-palette-2026-10-26.md)
 compares original, 256-color, compact 8-bit-index and monochrome far terrain in
 three worlds plus 4K Copper. Compact records save about 25% of face-record bytes,
 without a consistent GPU speedup. Separate greedy-meshing counts and
-[image comparisons](../../docs/performance-color-palette-2026-10-26.html) are retained.
+[image comparisons](../../docs/reports/performance-color-palette-2026-10-26.html) are retained.
 
-The [2026-10-26 character rendering probe](../../docs/performance-character-rendering-2026-10-26.md)
+The [2026-10-26 character rendering probe](../../docs/reports/performance-character-rendering-2026-10-26.md)
 finds no meaningful first-person FPS gain from removing the local character, but
 third-person moving FPS rises from 84.4 to 96.7 when its draw is hidden. The frozen
 avatar adds 283 draws for 2,052 triangles; merging skin overlay geometry is the
@@ -82,37 +82,37 @@ and transition fallbacks remain intact. Switching off restores visibility and
 releases the optional coefficient cache. The benchmark records below predate
 this native integration; turn the setting off before running the dev A/B hooks.
 
-The [2026-10-26 torus surface backface experiment](../../docs/performance-torus-backface-2026-10-26.md)
+The [2026-10-26 torus surface backface experiment](../../docs/reports/performance-torus-backface-2026-10-26.md)
 tests camera-relative surface filtering in all three terrains. Moving Aether and
 Copper gain about 4.2% and 3.2% FPS in this run; Nature has no demonstrated gain.
 The picture loses background islands and some exposed edges. The dev-only trial
 remains off by default; exported raw results and an interactive comparison are retained.
 
-The [2026-10-26 three-world far-lighting experiment](../../docs/performance-far-lighting-2026-10-26.md)
+The [2026-10-26 three-world far-lighting experiment](../../docs/reports/performance-far-lighting-2026-10-26.md)
 compares production PBR, Lambert and unlit face brightness on unchanged packed
 geometry. Across 162 full-frame comparison blocks, cheaper shading lowers some
 GPU spans but gives no convincing FPS gain. Keep PBR as the default. Exported
 raw captures, 27 full-resolution PNGs and an interactive comparison are retained.
 
-The [2026-10-25 full-scene low-poly trial](../../docs/performance-far-lowpoly-full-scene-2026-10-25.md)
+The [2026-10-25 full-scene low-poly trial](../../docs/reports/performance-far-lowpoly-full-scene-2026-10-25.md)
 tests actual game frames with PBR/emission, near terrain, HUD and moving LOD
 publication in all three worlds. The current integration fails acceptance:
 Aether and Copper lose FPS, while Nature has no clear improvement. Additional
 CPU work and coarser visibility selection outweigh isolated GPU savings.
 
-The [2026-10-25 far low-poly experiment](../../docs/performance-far-lowpoly-2026-10-25.md)
+The [2026-10-25 far low-poly experiment](../../docs/reports/performance-far-lowpoly-2026-10-25.md)
 compares packed greedy quads, indexed/prepared controls and three simplification
 targets in Aether, Nature and Copper. Isolated terrain-heavy GPU medians improve,
 but buffer memory and construction cost increase. The offline lab remains
 experimental; production rendering is unchanged.
 
-The [2026-10-25 software ray experiments](../../docs/performance-software-rays-2026-10-25.md)
+The [2026-10-25 software ray experiments](../../docs/reports/performance-software-rays-2026-10-25.md)
 compare a software SAH BVH, sparse curved brick traversal and nonlinear distance
 bounds against a matched raster control. All three regress in the tested far-only
 visibility workload. The explicit offline lab is not imported by production;
 the report includes correctness limits, memory/build costs and reproduction steps.
 
-The [2026-10-23 current-environment rebaseline](../../docs/performance-gpu-rebaseline-2026-10-23.md)
+The [2026-10-23 current-environment rebaseline](../../docs/reports/performance-gpu-rebaseline-2026-10-23.md)
 adds ordinary-frame ABBA/BAAB variants, seeded order randomization, failure cleanup
 and complete Chromium GPU/Viz traces. The color-only attachment candidate showed
 promising samples but failed final integration/control repeatability. Its production
@@ -120,7 +120,7 @@ integration was removed; default rendering remains unchanged. Use explicit
 `sampleTurn.variant.orderSeed` values and identical-code controls when comparing
 synchronous renderer changes. Keep trace capture separate from acceptance timing.
 
-The [2026-10-23 hardware isolation follow-up](../../docs/performance-gpu-hardware-2026-10-23.md)
+The [2026-10-23 hardware isolation follow-up](../../docs/reports/performance-gpu-hardware-2026-10-23.md)
 adds a native Metal/IOKit probe, complete-scene command replay, interleaved A/A and
 ABBA controls, and computed-visibility guards against HMR reopening the start
 screen. It separates browser UI composition from scene execution, retains a
@@ -129,7 +129,7 @@ optimizations unchanged pending native Xcode profiling. `sampleGpuSceneReplay`
 suppresses UI only during its paused offscreen diagnostic; ordinary `sampleTurn`
 measurements keep the gameplay HUD.
 
-The [2026-10-23 turning GPU follow-up](../../docs/performance-gpu-turn-regression-2026-10-23.md)
+The [2026-10-23 turning GPU follow-up](../../docs/reports/performance-gpu-turn-regression-2026-10-23.md)
 adds independent per-pass GPU timelines, deterministic complete-scene replay,
 hardware frequency/temperature collection and cached timestamp-write cleanup.
 Compact maps still regress in ordinary frames; three shader trials and an
@@ -138,27 +138,27 @@ rendering is unchanged by this follow-up. Use `sampleTurn` with `timeline: true`
 for raw render/compute intervals and submission/upload attribution. The reversible
 `sampleGpuAttachments` experiment is development-only and never persists.
 
-The [2026-10-23 GPU execution batch](../../docs/performance-gpu-execution-2026-10-23.md)
+The [2026-10-23 GPU execution batch](../../docs/reports/performance-gpu-execution-2026-10-23.md)
 implements an experimental 16-byte far visibility map, **disabled by default**.
 Native Medium across-ring replay improves 4.3%, but ordinary turning GPU spans
 regress 6-8% in forward/reverse comparisons, so it fails the acceptance gate.
 The report retains all samples, six directional replays, rejected experiments,
 and unchanged pixel/picking results. Normal rendering keeps the original map.
 
-The [2026-10-23 distant GPU batch](../../docs/performance-gpu-drawing-2026-10-23.md)
+The [2026-10-23 distant GPU batch](../../docs/reports/performance-gpu-drawing-2026-10-23.md)
 reuses 32-face indexed instances, reducing the fixture's Arena buffer capacity
 from 94.50 to 40.51 MiB. It includes final whole-frame and saturated far-only
 GPU comparisons, rejected experiments, and two complete warmed pixel/picking
 passes. The measurements do not establish a stable GPU-time or FPS improvement.
 
-The [2026-10-23 turning batch](../../docs/performance-turning-2026-10-23.md)
+The [2026-10-23 turning batch](../../docs/reports/performance-turning-2026-10-23.md)
 profiles view-refresh tails, caches position/coverage-dependent block tests,
 and adds conservative whole-source plane tests. It includes CPU/GPU reference
 comparisons and 16 warmed pixel/picking comparisons. GPU diagnostics now report
 the span from the first pass start to the last pass end; older reports below
 used a sum of pass durations, which can overlap on the tested backend.
 
-The [2026-10-23 maintenance batch](../../docs/performance-maintenance-2026-10-23.md)
+The [2026-10-23 maintenance batch](../../docs/reports/performance-maintenance-2026-10-23.md)
 implements static far matrices, incremental Arena maintenance, and exact terrain
 picking reuse. It includes reproducible reference switches, nine final browser
 measurements, and six warmed pixel comparisons. Earlier audit entries below
@@ -273,7 +273,7 @@ Wait for 153 near chunks and all 128 repeated districts to settle; the fixture
 contains 2,089,207 resident far faces. This is a deterministic stress scene, not
 an online-world FPS claim. `dev_dpr` is an optional local-fixture override only.
 
-The [original isolation samples](results/webgpu-profile-before-2026-10-03.json)
+The [original isolation samples](../../../benchmarks/results/webgpu-profile-before-2026-10-03.json)
 identify distant terrain as the first priority. With Ultra and shadows enabled:
 
 | Rendering case | Average FPS | CPU p50, ms | GPU sample p50, ms |
@@ -297,7 +297,7 @@ Both active generations are reclassified as coverage changes. Materials remain
 shared and are disposed with their ownership texture. Geometry, LOD threshold,
 view distance, resolution and shadow settings are unchanged.
 
-[Final A/B measurements](results/webgpu-opaque-terrain-2026-10-03.json) use
+[Final A/B measurements](../../../benchmarks/results/webgpu-opaque-terrain-2026-10-03.json) use
 OFF / ON / OFF with identical geometry and camera, 1.5 seconds warm-up and
 4 seconds sampling per case. The following FPS runs **disable GPU timestamp
 queries** to check the improvement without their overhead; shadows are on:
@@ -328,7 +328,7 @@ near view differs in 43 of 3,686,400 pixels in Medium (max RGB delta 101), and
 580 pixels in Ultra (max delta 33); reference repeats differ in zero pixels.
 Thus the result is **not bit-identical**, although the inspected capture shows
 no missing terrain. Initial across-ring/skyline checks differed in 27/49 pixels.
-The [optimized capture](results/webgpu-opaque-terrain-2026-10-03.png) retains the
+The [optimized capture](../../../benchmarks/results/webgpu-opaque-terrain-2026-10-03.png) retains the
 same geometry and viewing distance. Tests cover incoming/outgoing near coverage,
 both geometry generations, authored ownership, culling, streaming and disposal.
 
@@ -381,11 +381,11 @@ skipped passes retain valid texture bindings after target resizing.
 It collects runtime exceptions and uncaptured main-device GPU errors. The fixture is local, ephemeral,
 and excluded from production bundles. Reload before repeating the checks.
 
-The retained [production smoke report](results/webgpu-production-2026-10-03.json)
+The retained [production smoke report](../../../benchmarks/results/webgpu-production-2026-10-03.json)
 passed on an Apple M1 Pro with no captured GPU errors. Shadow targets were
 1024/2048/4096 pixels at Medium/High/Ultra; Low releases their allocation to 1x1
-after use. The [near scene](results/webgpu-production-2026-10-03.png) and
-[cross-ring scene](results/webgpu-production-across-2026-10-03.png) were inspected.
+after use. The [near scene](../../../benchmarks/results/webgpu-production-2026-10-03.png) and
+[cross-ring scene](../../../benchmarks/results/webgpu-production-across-2026-10-03.png) were inspected.
 This eight-district offline fixture verifies rendering paths, not full online
 performance or pixel-identical output to the previous renderer.
 
@@ -406,7 +406,7 @@ Run the standalone Space Vite server, then open
 development and has no imports from the application entry. **Check pixels**
 compares three fixed views; **Run comparison** runs two reversed-order rounds of
 each view and then captures pixels. **Download results** saves the complete JSON.
-The raw [October 3 measurement](results/webgpu-terrain-2026-10-03.json) is retained.
+The raw [October 3 measurement](../../../benchmarks/results/webgpu-terrain-2026-10-03.json) is retained.
 **Run extended comparison** adds the frame, upload and completed-work measurements
 below. Open the tool with `?saved=validated` to inspect the retained extended
 results without repeating the measurements.
@@ -475,7 +475,7 @@ while the across-ring view remains slower with this implementation.
 
 ### Extended frame and GPU completion measurements
 
-The [validated extended results](results/webgpu-extended-validated-2026-10-03.json)
+The [validated extended results](../../../benchmarks/results/webgpu-extended-validated-2026-10-03.json)
 contain 40 frame-loop cases (19,320 measured renders, 3,220 asynchronous GPU
 samples), followed by a separate completion validation. Hardware and renderer
 versions are the same as above. There are no recorded GPU errors or main-thread
@@ -700,7 +700,7 @@ override passes invalidate only their own camera. Array cameras and override
 materials use ordinary submission. The adapter is guarded to revision 183;
 upgrading Three requires revalidating it before enabling command caching again.
 
-[Final raw measurements](results/webgpu-far-commands-2026-10-03.json) contain
+[Final raw measurements](../../../benchmarks/results/webgpu-far-commands-2026-10-03.json) contain
 OFF / ON / OFF comparisons at 2560 x 1440, with 2,089,207 resident far faces,
 153 near chunks and 128 repeated districts. Settings match the fixture above.
 GPU timestamp queries are **off** in this table. Each case warms for 1.5 seconds
@@ -741,7 +741,7 @@ test fixture; the corrected results are included later in the same JSON.
 
 After movement, all 153 near chunks were ready in 3.4 seconds and the far worker
 settled at 2,304,489 faces, with no browser error logs. The
-[final Ultra skyline capture](results/webgpu-far-commands-2026-10-03.png) shows the
+[final Ultra skyline capture](../../../benchmarks/results/webgpu-far-commands-2026-10-03.png) shows the
 retained far terrain. This is a local synthetic stress test on M1 Pro, not an
 online-world performance guarantee.
 
@@ -763,7 +763,7 @@ their whole-frame results did not justify enabling them. The previous opaque
 material path and far command reuse remain unchanged. This investigation does
 not claim another FPS improvement.
 
-[All 27 raw records](results/webgpu-vertex-investigation-2026-10-03.json) include
+[All 27 raw records](../../../benchmarks/results/webgpu-vertex-investigation-2026-10-03.json) include
 the rejected cases, reference repeats, GPU timestamps, ordinary RAF cadence,
 CPU timings, pixel comparisons and a queue-completed probe. Measurements used
 the same local M1 Pro fixture at Medium, 2560 x 1440, with 153 near chunks,
@@ -804,7 +804,7 @@ At identical settings, lookup / specialization / sorting changed respectively
 These prototypes were therefore not pixel-identical either. No quality
 tradeoff was accepted. All experimental production and profiler changes were
 restored byte-for-byte from the snapshots taken before this investigation.
-The [restored scene capture](results/webgpu-vertex-investigation-2026-10-03.png)
+The [restored scene capture](../../../benchmarks/results/webgpu-vertex-investigation-2026-10-03.png)
 shows the retained full far terrain.
 
 This evidence downgrades torus arithmetic as the next optimization priority
@@ -836,7 +836,7 @@ geometry reduction benchmark. Masked/fading or changed generations retain
 ordinary submission. New, edited, removed or relocated sources cannot silently
 reuse stale arena records. Oversized sources also use ordinary submission.
 
-[Raw measurements](results/webgpu-merged-buffers-2026-10-03.json) preserve all
+[Raw measurements](../../../benchmarks/results/webgpu-merged-buffers-2026-10-03.json) preserve all
 prototype stages, including preliminary runs. The final stage uses explicit
 attribute versions rather than Three r183's unconditional DynamicDrawUsage
 uploads. Sources are sorted by their original object IDs to preserve ordering
@@ -897,7 +897,7 @@ ready in 2.1 seconds and the far worker settled at 2,304,489 faces without
 browser error logs. The retained arena versus ordinary submission differed by
 289 pixels (maximum delta 86), and versus a fresh arena by 272 pixels. These
 remaining differences are recorded, not treated as pixel-equivalence passes.
-The [Ultra scene capture](results/webgpu-merged-buffers-2026-10-03.png) shows the
+The [Ultra scene capture](../../../benchmarks/results/webgpu-merged-buffers-2026-10-03.png) shows the
 full far terrain with the experiment enabled after that movement.
 
 Validation: 61 engine and 70 client tests passed, including buffer packing,
@@ -943,7 +943,7 @@ The attribute is confined to far terrain; see the
 [WGSL invariant definition](https://www.w3.org/TR/WGSL/#invariant-attr).
 Native UNORM decoding preserves the original color values.
 
-[Raw final measurements](results/webgpu-merged-production-2026-10-04.json)
+[Raw final measurements](../../../benchmarks/results/webgpu-merged-production-2026-10-04.json)
 contain 21 records, including the movement and capture diagnostics. On the local
 M1 Pro, 2560 x 1440, 153 near chunks and 128 repeated far districts, each RAF
 comparison uses OFF / ON / OFF repeat, waits for migration to finish, then warms
@@ -991,7 +991,7 @@ After movement, 153 near chunks became ready in 3.4 seconds and the far layer
 settled at 2,304,489 faces. The retained arena grew to 26.8 MiB while replacing
 45.9 MiB of source attributes, with no browser error logs. Its pixel comparison
 also matches freshly rebuilt storage exactly. The
-[final Ultra skyline capture](results/webgpu-merged-production-2026-10-04.png)
+[final Ultra skyline capture](../../../benchmarks/results/webgpu-merged-production-2026-10-04.png)
 shows the complete near and distant scene with merging enabled.
 
 Validation: 29 engine and 60 client tests pass, including lossless restoration,
@@ -1005,7 +1005,7 @@ build pass. The production build excludes the development diagnostic entry.
 An exploratory audit found more CPU headroom while retaining the entire far
 world. This audit adds measurements and recommendations only. Runtime prototypes
 were restored in `finally`; no production renderer change is enabled by this
-audit. The [measurement record](results/render-opportunities-2026-10-04.json)
+audit. The [measurement record](../../../benchmarks/results/render-opportunities-2026-10-04.json)
 includes reference repeats, cadence, CPU samples, geometry counters and pixel
 checks. The baseline was commit `d4748e9` with a clean checkout. Separate near
 material changes appeared after measurement and reloaded the fixture; those

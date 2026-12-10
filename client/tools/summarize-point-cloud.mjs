@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
-const root = new URL('../src/dev/results/points-2026-10-27/', import.meta.url);
+const root = new URL('../../benchmarks/results/points-2026-10-27/', import.meta.url);
 const modes = ['original', 'rect', 'points', 'surfel', 'compute'];
 function stats(values) {
   if (!values.length || values.some(v => !Number.isFinite(v))) throw Error('Invalid point samples.');

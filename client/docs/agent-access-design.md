@@ -82,7 +82,6 @@ The main site should describe the entry points, intended uses, and implemented c
 
 - `src/engine/contraption/AgentChat.ts`: existing component-code generation prompt and model call.
 - `src/ui/react/components/AgentBuildModal.tsx` and `SpaceAgentInstructions.tsx`: Agent Build onboarding, API links, and copyable prompt.
-- `src/engine/building/BuildAgent.ts`: retired BuildPlan generation contract, retained for reference and tests only.
 - `src/ui/react/store/SpaceUiStore.ts`: current code-application and Agent Build modal entry points.
 - Backend `routers/space_entities.py`, `routers/space_agent.py`, and `routers/space_external.py`: current entity, position, and construction interfaces.
 - Shared-engine `docs/generated/agent-api-v2.md`: entityAPI, including `ctx.selection`.

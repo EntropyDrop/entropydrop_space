@@ -71,4 +71,4 @@ for (const [world, seed, version] of [['aether-archipelago',42,3], ['nature',42,
   result.worlds.push({ world, seed, version, rows });
   console.log(world, JSON.stringify(rows));
 }
-writeFileSync(new URL('../src/dev/results/color-2026-10-26/meshing.json', import.meta.url), JSON.stringify(result, null, 2)+'\n');
+writeFileSync(new URL('../../benchmarks/results/color-2026-10-26/meshing.json', import.meta.url), JSON.stringify(result, null, 2)+'\n');

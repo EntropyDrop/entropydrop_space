@@ -48,7 +48,7 @@ entropydrop_website/
 | `src/engine/inventory/Backpack.ts` | Backpack collections, legacy category aliases, selection, item mutations and default palettes. |
 | `src/engine/inventory/BackpackPersistence.ts` | Injected storage, Protobuf save/load, v8/v9 migration and retention of malformed original storage. |
 | `src/engine/inventory/InventoryRotation.ts`, `InventoryPlacementGeometry.ts` | Grid rotations, cached placement footprints, support probes and oriented-box overlap. |
-| `src/engine/building/` | Retired `SpaceBuilder` and `BuildAgent` BuildPlan libraries; reference/tests only, not connected to application startup. |
+| `src/styles/` & `src/style.css` | Modular CSS stylesheets (`tokens`, `base`, `hud`, `toolbar`, `selector`, `widgets`, `modals`, `inventory`, `market`, `editor`, `agent-build`, `overlays`, `responsive`, `mobile-touch`) ordered via `style.css`. |
 | `src/engine/contraption/` | `AgentChat` (model calls + prompts), `AgentConfig`, `BehaviorAgent`, entity script generation. |
 | `src/engine/network/` | `MultiplayerSync` (`space-relay-v1` client) and `SpaceEntitySync` (AOI entity polling, checkpoint cadence, execution-lease coordination). |
 | `src/engine/render/InventoryPreviewMesh.ts`, `PreviewTypes.ts` | Inventory surface meshing and typed preview/remote-player state. |

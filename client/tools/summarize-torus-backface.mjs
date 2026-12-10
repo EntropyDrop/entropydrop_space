@@ -3,7 +3,7 @@ import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-const root = fileURLToPath(new URL('../src/dev/results/backface-2026-10-26/', import.meta.url));
+const root = fileURLToPath(new URL('../../benchmarks/results/backface-2026-10-26/', import.meta.url));
 const worlds = ['aether-archipelago', 'nature', 'copper-metropolis'];
 const modes = ['reference', 'culled'];
 const motions = ['fixed', 'sweep', 'move', 'across'];

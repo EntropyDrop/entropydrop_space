@@ -45,7 +45,7 @@ first and repeated samples peaked at 64.54 and 64.84 ms, averaged 37.1 and
 The first case created one cursor-highlight pipeline; the repeat created none.
 There were still seven frames above 50 ms across both fixed samples, so this
 fix removes the multi-second compilation stalls without claiming every frame
-meets 60 FPS. The [raw rapid-turn comparison](../src/dev/results/firefox-rapid-turns-2026-10-05.json)
+meets 60 FPS. The [raw rapid-turn comparison](../../benchmarks/results/firefox-rapid-turns-2026-10-05.json)
 records the automatic resolution/effects state and frame statistics. These are
 callback timings on one Mac, not compositor presentation measurements.
 
@@ -74,7 +74,7 @@ ownership fix but bypassing pipeline warmup, recorded a 925 ms maximum gap;
 the repeated turn peaked at 34 ms. After a fresh reload of the fixed build,
 complete 8-second first and repeated turns averaged 68.4 and 68.6 callback FPS.
 Their maximum gaps were 25.86 and 25.82 ms, with no frames above 33.33 ms.
-The [raw comparison](../src/dev/results/firefox-rotation-2026-10-05.json)
+The [raw comparison](../../benchmarks/results/firefox-rotation-2026-10-05.json)
 preserves both diagnostic and final samples. These measurements use Ultra, shadows off,
 1912 x 957 pixels, 1,511,059 resident LOD faces, and a fixed test resolution
 selected from the existing Auto scale. Callback FPS does not measure compositor
@@ -191,7 +191,7 @@ The development Frame Profiler adds **Compare near materials**, **Compare near
 drawing**, pixel checks and completed-work probes. Temporary switches restore
 after each comparison and do not write preferences.
 
-The [raw measurements](../src/dev/results/near-rendering-2026-10-04.json) use
+The [raw measurements](../../benchmarks/results/near-rendering-2026-10-04.json) use
 local Aether and Nature fixtures, 153 ready near chunks, a 2560 x 1440 drawing
 buffer and fixed 100% resolution. There are no far snapshots, entities or live
 server traffic. Timed comparisons use OFF / ON / OFF, 1.5 seconds of warm-up
@@ -236,7 +236,7 @@ checks and the production build passed.
 
 ### Copper Metropolis follow-up
 
-The [Copper measurements](../src/dev/results/copper-near-rendering-2026-10-04.json)
+The [Copper measurements](../../benchmarks/results/copper-near-rendering-2026-10-04.json)
 use generator version 2, seed 20260922, the same 2560 x 1440 buffer and 153
 ready near chunks. Copper contains 7,347 micro partitions batched into 153
 micro draw meshes. The aerial eye position is (8200, 129.62, 1032), with the
@@ -288,11 +288,11 @@ shadows; disabling Ultra post-processing reduces maximum delta to 5. This
 isolates an amplification by post-processing, without establishing the exact
 shader-level cause. The aerial reference repeat remains identical. Visual
 inspection found no missing terrain, but Ultra is not pixel-identical.
-The raw [reference](../src/dev/results/copper-ultra-reference-2026-10-04.png)
-and [optimized](../src/dev/results/copper-ultra-optimized-2026-10-04.png)
+The raw [reference](../../benchmarks/results/copper-ultra-reference-2026-10-04.png)
+and [optimized](../../benchmarks/results/copper-ultra-optimized-2026-10-04.png)
 aerial renders preserve that evidence, alongside the
-[street render](../src/dev/results/copper-street-ultra-2026-10-04.png) and
-[street screenshot](../src/dev/results/copper-near-rendering-2026-10-04.png).
+[street render](../../benchmarks/results/copper-street-ultra-2026-10-04.png) and
+[street screenshot](../../benchmarks/results/copper-near-rendering-2026-10-04.png).
 The UI screenshot closes the profiler for visibility, so its reset draw
 counters are not authoritative; use the timed JSON reports for draw counts.
 

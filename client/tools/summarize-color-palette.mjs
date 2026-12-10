@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
-const root = new URL('../src/dev/results/color-2026-10-26/', import.meta.url);
+const root = new URL('../../benchmarks/results/color-2026-10-26/', import.meta.url);
 const stats = values => {
   if (!values.length || values.some(v => !Number.isFinite(v))) throw new Error('Invalid color samples.');
   const sorted = [...values].sort((a,b) => a-b);

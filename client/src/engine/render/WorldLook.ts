@@ -1,4 +1,4 @@
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/AtomicGenerator.ts';
+import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
 
 /** Per-world atmosphere: sky, clouds, distance haze, sun and a light colour grade. */
 export interface WorldLook {

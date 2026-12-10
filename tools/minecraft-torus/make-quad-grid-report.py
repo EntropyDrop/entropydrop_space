@@ -8,7 +8,7 @@ import statistics as st
 from PIL import Image
 
 base = Path(__file__).resolve().parents[2]
-root = base / 'client/src/dev/results/quad-grid-2026-11-08'
+root = base / 'benchmarks/results/quad-grid-2026-11-08'
 folder = root / 'accepted-moving/firefox/aether-archipelago/paired'
 data = json.loads(gzip.decompress((folder / 'result.json.gz').read_bytes()))
 static = json.loads(gzip.decompress((root / 'partial-export-limit/firefox/aether-archipelago/paired/result.json.gz').read_bytes()))
@@ -80,7 +80,7 @@ for motion, modes in summary.items():
         overlap = max(min(a['blockFps']), min(b['blockFps'])) <= min(max(a['blockFps']), max(b['blockFps']))
         notes.append(f'<li>{motion}, {labels[variant]}: pooled FPS {(b["fps"]/a["fps"]-1)*100:+.1f}%; GPU span {(b["gpu"]/a["gpu"]-1)*100:+.1f}%. '
                      + ('FPS block ranges overlap; this is not evidence of a stable frame-rate gain.' if overlap else 'FPS block ranges do not overlap in this session; this is still one machine and one session.') + '</li>')
-assets = '../src/dev/results/quad-grid-2026-11-08/'
+assets = '../../../benchmarks/results/quad-grid-2026-11-08/'
 images = assets + 'accepted-moving/firefox/aether-archipelago/paired/'
 checks = ''.join(f'<li>{view}: original restoration {c["restoration"]["exact"]:,} changed pixels; depth restoration {c["depthRestoration"]["exact"]:,}; disabling depth changes {c["occlusionEffect"]["visible"]:,} pixels (RGB/A difference &gt; 2).</li>' for view,c in data['checks'].items())
 geometry = ''.join(f'<tr><td>{view}</td><td>{c["variants"]["original"]["terrainTriangles"]:,}</td><td>{c["variants"]["grid"]["lineSegments"]:,}</td><td>{c["variants"]["original"]["terrainDraws"]}</td></tr>' for view,c in data['checks'].items())
@@ -107,5 +107,5 @@ page = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 <div class="scroll"><table><tr><th>Frozen view</th><th>Terrain triangles, all modes</th><th>Additional grid segments</th><th>Original terrain draws</th></tr>{geometry}</table></div>
 <h2>Evidence and reproduction</h2><p><a href="{assets}summary.json">Summary</a> · <a href="{assets}partial-export-limit/firefox/aether-archipelago/paired/result.json.gz">First session: accepted stationary blocks 0–17</a> · <a href="{assets}accepted-moving/firefox/aether-archipelago/paired/result.json.gz">Accepted moving frames and GPU timelines</a> · <a href="{assets}excluded-wasm-memory/exclusion.json">Excluded memory-failure session</a> · <a href="{assets}static-source-hashes.json">Stationary rendering source hashes</a> · <a href="{assets}source-hashes.json">Final source hashes</a> · <a href="{assets}validation.json">Validation</a> · <a href="../../tools/minecraft-torus/README.md">Reproduction</a></p></main>
 <script>const names={{original:'Current PBR',unlit:'Unlit solid',grid:'Depth-hidden quad grid','no-depth':'Grid without depth (diagnostic)'}};let mode='original';const buttons=document.getElementById('modes');for(const [key,label]of Object.entries(names)){{const b=document.createElement('button');b.textContent=label;b.dataset.mode=key;b.onclick=()=>{{mode=key;update()}};buttons.append(b)}}function update(){{const view=document.getElementById('view').value,url='{images}grid-'+view+'-'+mode+'.png';document.getElementById('compare').src=url;document.getElementById('full').href=url;document.getElementById('caption').textContent=names[mode]+' · '+view;for(const b of buttons.children)b.classList.toggle('active',b.dataset.mode===mode)}}document.getElementById('view').onchange=update;update();</script></html>'''
-(base / 'client/docs/performance-quad-grid-2026-11-08.html').write_text(page)
+(base / 'client/docs/reports/performance-quad-grid-2026-11-08.html').write_text(page)
 print(json.dumps(summary, indent=2))

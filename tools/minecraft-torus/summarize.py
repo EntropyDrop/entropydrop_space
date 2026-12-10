@@ -1,7 +1,7 @@
 """Summarize accepted raw samples; reject incomplete or interrupted captures."""
 from pathlib import Path
 import json,statistics,gzip
-root=Path(__file__).resolve().parents[2]/'client/src/dev/results/torus-minecraft-2026-10-27'
+root=Path(__file__).resolve().parents[2]/'benchmarks/results/torus-minecraft-2026-10-27'
 def read(p):
  if p.exists():return json.loads(p.read_text())
  return json.loads(gzip.decompress(Path(str(p)+'.gz').read_bytes()))

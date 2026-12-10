@@ -12,7 +12,7 @@ const seed = 20260922, version = 2;
 const root = resolve(import.meta.dirname, '../../.local/godot-web-surfaces/copper-metropolis');
 mkdirSync(root, { recursive: true });
 const hash = createHash('sha256');
-for (const file of ['worldgen/CopperMetropolisGenerator.ts','worldgen/VoxelSurfaceGenerator.ts',
+for (const file of ['worldgen/copper/CopperMetropolisGenerator.ts','worldgen/VoxelSurfaceGenerator.ts',
   'wasm/TerrainKernels.ts','wasm/TerrainKernelBinary.ts','wasm/VoxelSurfaceKernels.ts'])
   hash.update(readFileSync(resolve(import.meta.dirname, '../../engine/src', file)));
 const sourceSha256 = hash.digest('hex');

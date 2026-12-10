@@ -2,6 +2,7 @@ import { uiStub } from './fixtures.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
 
 const source = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
@@ -109,7 +110,7 @@ test('opening and closing Agent Build leaves existing API-key clients untouched'
 test('application startup, render loop and styles no longer activate the old BuildPlan flow', () => {
   const main = source('main.ts');
   const store = source('ui/react/store/SpaceUiStore.ts');
-  const css = source('style.css');
+  const css = readClientStyleCss();
   assert.doesNotMatch(main, /SpaceBuilder|spaceBuilder|getRenderPreview\(\)/);
   assert.match(main, /inventoryPlacementPreview/);
   assert.doesNotMatch(store, /SpaceBuilder|runSpaceBuildAgentTurn|buildSourcePlan|buildValidation|builderJob/);

@@ -3,7 +3,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/AetherArchipelagoGenerator.ts';
+import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const size = Number(process.argv.find(a => a.startsWith('--size='))?.split('=')[1] ?? 512);
@@ -70,10 +70,10 @@ for (const [k, points] of groups) {
   }
   save(`micro_${gx}_${gy}_${gz}`, 'micro', [bx / 8 - half, by / 8, bz / 8 - half], .125, 64, raw, points.length);
 }
-const source = resolve(root, '../engine/src/worldgen/AetherArchipelagoGenerator.ts');
+const source = resolve(root, '../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts');
 const manifest = {
   schema: 1, world: 'aether-archipelago', generatorVersion: 3, seed, config, anchor,
-  source: 'engine/src/worldgen/AetherArchipelagoGenerator.ts', sourceSha256: createHash('sha256').update(readFileSync(source)).digest('hex'),
+  source: 'engine/src/worldgen/aether/AetherArchipelagoGenerator.ts', sourceSha256: createHash('sha256').update(readFileSync(source)).digest('hex'),
   bounds: { min: [-half, 0, -half], max: [half, height, half] },
   counts: { solid: solidCount, micro: region.details.length / 4, solidEmission, microEmission, chunks: records.length },
   projection: 'flat crop around the canonical spawn; no torus bending',

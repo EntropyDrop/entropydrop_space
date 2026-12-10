@@ -9,7 +9,7 @@ import statistics
 from PIL import Image
 
 base = Path(__file__).resolve().parents[2]
-root = base / 'client/src/dev/results/archipelago-near-streaming-2026-10-28'
+root = base / 'benchmarks/results/archipelago-near-streaming-2026-10-28'
 folder = root / 'firefox/aether-archipelago'
 labels = {
     'baseline': 'Reference: no cache, one worker, ordinary draws',
@@ -93,7 +93,7 @@ source_paths = ['engine/src/voxel/World.ts', 'engine/src/render/NearTerrainBatch
 (root / 'final-source-hashes.json').write_text(json.dumps({p: hashlib.sha256((base / p).read_bytes()).hexdigest()
                                                         for p in source_paths}, indent=2) + '\n')
 
-assets = '../src/dev/results/archipelago-near-streaming-2026-10-28/'
+assets = '../../../benchmarks/results/archipelago-near-streaming-2026-10-28/'
 
 
 def table(entries):
@@ -138,5 +138,5 @@ page = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="view
 <p>Regression coverage includes hidden prefetch ownership, cached-mesh activation, wrap seams, cache bounds, authority windows, out-of-order worker results, queue pressure, worker failure, transparency and command invalidation. See the linked validation record for final test and build results.</p>
 <h2 id="images">Identical pose and pixels</h2>{shots}
 <h2>Audit and reproduction</h2><p><a href="{assets}summary.json">Computed summary</a> · <a href="{assets}validation.json">Validation</a> · <a href="{assets}exclusions.json">Excluded attempts</a> · <a href="{assets}final-source-hashes.json">Final source hashes</a> · <a href="../../tools/minecraft-torus/README.md">Reproduction steps</a></p><ul>{links}</ul></main></html>'''
-(base / 'client/docs/performance-archipelago-near-streaming-2026-10-29.html').write_text(page)
+(base / 'client/docs/reports/performance-archipelago-near-streaming-2026-10-29.html').write_text(page)
 print(json.dumps({'staged': runs, 'paired': paired}, indent=2))

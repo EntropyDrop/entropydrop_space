@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import { registerHooks } from 'node:module';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -291,7 +292,7 @@ test('pointer-locked crosshair LMB clicks on Hammer placement HUD buttons confir
 });
 
 test('Hammer placement HUD CSS preserves entity nameplate rules, 24px targets, focus-visible, and aimed states', () => {
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   assert.ok(css.includes('.entity-nameplate.hammer-placement-hud {'));
   const btnRule = css.match(/\.hammer-placement-btn \{([^}]+)\}/)![1];
   assert.match(btnRule, /min-block-size:\s*24px;/);

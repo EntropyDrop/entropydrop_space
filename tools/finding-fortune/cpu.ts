@@ -7,7 +7,7 @@ import { Chunk } from '../../engine/src/voxel/Chunk.ts';
 import { LowPolyMesher } from '../../engine/src/mesher/LowPolyMesher.ts';
 import { TerrainGenerator } from '../../engine/src/worldgen/TerrainGenerator.ts';
 import { aetherPlanBounds, aetherBridgeShore, generateAetherArchipelagoChunk, planAetherWorld,
-  type AetherConfig } from '../../engine/src/worldgen/AetherArchipelagoGenerator.ts';
+  type AetherConfig } from '../../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts';
 import { testCaves } from './caves.ts';
 
 const output = process.argv[2] ?? '.local/finding-fortune';

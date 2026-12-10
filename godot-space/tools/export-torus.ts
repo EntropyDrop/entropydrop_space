@@ -4,8 +4,8 @@ import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { Chunk } from '../../engine/src/voxel/Chunk.ts';
-import { generateCopperMetropolisChunk } from '../../engine/src/worldgen/CopperMetropolisGenerator.ts';
-import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/AetherArchipelagoGenerator.ts';
+import { generateCopperMetropolisChunk } from '../../engine/src/worldgen/copper/CopperMetropolisGenerator.ts';
+import { AETHER_DEFAULTS, aetherSpawnAnchor, generateAetherRegion } from '../../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts';
 
 const project = resolve(import.meta.dirname, '..');
 const root = resolve(project, 'world-data');
@@ -14,8 +14,8 @@ if (!['copper-metropolis', 'aether-archipelago'].includes(world)) throw new Erro
 const seed = world === 'copper-metropolis' ? 20260922 : 42;
 const tileSize = 512, sectorSize = 128, height = 256;
 const anchor = world === 'aether-archipelago' ? aetherSpawnAnchor(seed) : { x: 0, z: 0 };
-const dependencies = world === 'aether-archipelago' ? ['worldgen/AetherArchipelagoGenerator.ts']
-  : ['worldgen/CopperMetropolisGenerator.ts', 'voxel/Chunk.ts', 'wasm/TerrainKernels.ts', 'wasm/TerrainKernelBinary.ts', 'torus/TorusWorld.ts'];
+const dependencies = world === 'aether-archipelago' ? ['worldgen/aether/AetherArchipelagoGenerator.ts']
+  : ['worldgen/copper/CopperMetropolisGenerator.ts', 'voxel/Chunk.ts', 'wasm/TerrainKernels.ts', 'wasm/TerrainKernelBinary.ts', 'torus/TorusWorld.ts'];
 const hash = createHash('sha256');
 for (const file of dependencies) hash.update(readFileSync(resolve(project, '../engine/src', file)));
 const sourceSha256 = hash.digest('hex');

@@ -1,10 +1,10 @@
 from pathlib import Path
 import json
 base=Path(__file__).resolve().parents[2]
-root=base/'client/src/dev/results/torus-minecraft-2026-10-27'
+root=base/'benchmarks/results/torus-minecraft-2026-10-27'
 s=json.loads((root/'summary.json').read_text());manifest=json.loads((root/'terrain-manifest.json').read_text())
 labels={'nature':'Nature','copper-metropolis':'Copper Metropolis','aether-archipelago':'Aether Archipelago'}
-asset='../src/dev/results/torus-minecraft-2026-10-27/'
+asset='../../../benchmarks/results/torus-minecraft-2026-10-27/'
 rows=[];controls=[];images=[];links=[]
 for w in s['worlds']:
  name=w['terrain'];m=w['modes'];label=labels[name]
@@ -19,7 +19,7 @@ for w in s['worlds']:
   pairs.append(f'<h3>{"Torus near view" if mode=="torus" else "Across the hole" if mode=="across" else "Flat control"}</h3><div class="images"><figure><a href="{asset}minecraft/{name}/torus-{index}-{mode}.png"><img src="{asset}minecraft/{name}/torus-{index}-{mode}.png" alt="Minecraft {label} {mode}" loading="lazy"></a><figcaption>Sodium + Distant Horizons + torus adapter</figcaption></figure><figure><a href="{asset}space/{name}/{mode}.png"><img src="{asset}space/{name}/{mode}.png" alt="Space {label} {mode}" loading="lazy"></a><figcaption>Space, existing renderer</figcaption></figure></div>')
  images.append(f'<section class="terrain" data-terrain="{name}" {"" if name=="copper-metropolis" else "hidden"}>{"".join(pairs)}</section>')
  links.append(f'<li>{label}: <a href="{asset}minecraft/{name}/torus-minecraft.json.gz">native raw</a>, <a href="{asset}space/{name}/result.json.gz">Space raw</a>, <a href="{asset}minecraft/{name}/torus-validation.json">full-cell validation</a></li>')
-style=(base/'client/docs/performance-matched-terrain-2026-10-27.html').read_text().split('<style>')[1].split('</style>')[0]
+style=(base/'client/docs/reports/performance-matched-terrain-2026-10-27.html').read_text().split('<style>')[1].split('</style>')[0]
 html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Torus mod: three-terrain rendering comparison</title><style>{style}select{{font:inherit;background:#243247;color:white;padding:10px;border:1px solid #53687f;border-radius:8px}}.terrain[hidden]{{display:none}}.metric{{font-variant-numeric:tabular-nums}}</style>
 <main><div class="tag">NATIVE TORUS EXPERIMENT · 27 OCTOBER 2026</div><h1>Space's three terrains,<br>rendered inside Minecraft.</h1>
 <p>A new experimental Fabric mod bends Sodium's near geometry and Distant Horizons' far geometry with Space's actual torus mapping, tangent camera and local correction. This is a rendering adapter; Minecraft gameplay physics and entities remain flat. Nature, Copper Metropolis and Aether Archipelago were imported from the original generators and measured against Space.</p>
@@ -39,4 +39,4 @@ html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewpo
 <h2>Reproduce and audit</h2><p><a href="../../tools/minecraft-torus/README.md">Mod source, dataset contract and build instructions</a> · <a href="../tools/torus-browser.html">Space benchmark launcher</a> · <a href="{asset}summary.json">Summary with p95 and per-block results</a> · <a href="{asset}terrain-manifest.json">Generator seeds and source hashes</a> · <a href="{asset}provenance.json">Configuration and binary provenance</a> · <a href="{asset}projection-validation.json">Projection validation</a> · <a href="{asset}dh-cache-coverage.json">DH cache coverage</a> · <a href="{asset}exclusions.json">Excluded attempts</a></p><ul>{''.join(links)}</ul>
 <p>The functional nature probe overlapped automated tests and is excluded. Initial shader-injection errors, a JVM compiler crash and Retina window-size failures are excluded; mismatched dimensions abort before accepted sampling. The final adapter recalibrates the disposable window before warmup. Full terrain validation is reused only for an unchanged, previously validated test save. Existing Minecraft installations and user saves were not modified.</p>
 </main><script>document.querySelector('#terrain').addEventListener('change',e=>document.querySelectorAll('.terrain').forEach(section=>section.hidden=section.dataset.terrain!==e.target.value));</script></html>'''
-(base/'client/docs/performance-torus-minecraft-2026-10-27.html').write_text(html)
+(base/'client/docs/reports/performance-torus-minecraft-2026-10-27.html').write_text(html)

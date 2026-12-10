@@ -1,0 +1,74 @@
+/* =========================================================================
+   EntropyDrop Space — Design System & Theme
+   Aligned with entropydrop_frontend (Dark Pixel + Minecraft Tech aesthetic)
+   ========================================================================= */
+
+/* The full face (35k CJK pixel glyphs, ~1 MB) downloads only when text needs a
+   character outside the 27 KB Latin/symbol subset below, e.g. a CJK player
+   or entity name. Overlapping faces are matched last-declared first. */
+@font-face {
+  font-family: 'FusionPixel';
+  src: url('../assets/fonts/fusion-pixel-12px-proportional.woff2') format('woff2');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Generated with: pyftsubset fusion-pixel-12px-proportional.woff2 --flavor=woff2
+   --layout-features='*' --unicodes=<the unicode-range below> */
+@font-face {
+  font-family: 'FusionPixel';
+  src: url('../assets/fonts/fusion-pixel-12px-proportional-latin.woff2') format('woff2');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-024F, U+0370-03FF, U+2000-206F, U+20A0-20CF, U+2100-27BF;
+}
+
+:root {
+  /* EntropyDrop Signature Colors */
+  --accent-base: #3c8527;
+  --accent-hover: #4ea632;
+  --accent-active: #5cff5c;
+  --accent-glow: rgba(92, 255, 92, 0.4);
+  --accent-light: #a6df7a;
+  --accent-bg: #1f3d14;
+  --accent-bg-subtle: rgba(60, 133, 39, 0.18);
+  --accent-border: rgba(60, 133, 39, 0.5);
+
+  /* Neutrals & Surfaces */
+  --bg-dark: #111111;
+  --bg-surface: #18181b;
+  --bg-surface-elevated: #1a1a1a;
+  --bg-surface-panel: rgba(24, 24, 27, 0.92);
+  --bg-surface-card: #202024;
+  --bg-surface-glass: rgba(18, 18, 20, 0.85);
+  --bg-input: #09090b;
+
+  /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border-medium: rgba(255, 255, 255, 0.2);
+  --border-strong: rgba(255, 255, 255, 0.35);
+
+  /* Typography Colors */
+  --text-main: #ffffff;
+  --text-muted: rgba(255, 255, 255, 0.65);
+  --text-dim: rgba(255, 255, 255, 0.4);
+
+  /* Status Colors */
+  --color-danger: #991b1b;
+  --color-danger-hover: #dc2626;
+  --color-warning: #d97706;
+  --color-warning-hover: #f59e0b;
+  --color-info: #2563eb;
+  --color-info-hover: #3b82f6;
+
+  /* Dynamic Active Build Color */
+  --build-color: #f2a93b;
+
+  /* Panel & Shadow rules */
+  --panel-radius: 0px;
+  --card-shadow: 4px 4px 0px rgba(0, 0, 0, 0.8);
+  --btn-shadow: 2px 2px 0px rgba(0, 0, 0, 0.9);
+}
+

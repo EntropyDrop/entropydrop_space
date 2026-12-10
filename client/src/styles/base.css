@@ -1,0 +1,148 @@
+/* =========================================================================
+   GLOBAL RESET & BASE TYPOGRAPHY
+   ========================================================================= */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+  border-radius: 0 !important;
+}
+
+body, html {
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  font-family: 'FusionPixel', sans-serif;
+  background-color: var(--bg-dark);
+  color: var(--text-main);
+  overscroll-behavior: none;
+  -webkit-touch-callout: none;
+}
+
+button, input, select, textarea, label,
+.editor-btn, .mini-toggle-btn, .small-btn, .small-action-btn, .icon-btn,
+.code-tab, .component-tree-node, .inspector-input,
+.agent-chat-input, .agent-send-btn, .agent-apply-btn, .config-input,
+.hotbar-slot, .color-chip, .inventory-card,
+.panel-title, .tele-label, .banner-title,
+.start-btn, .key-badge, .settings-panel {
+  font-family: 'FusionPixel', sans-serif !important;
+}
+
+button, [role="button"] {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+
+:where(button, [role="button"], summary, a[href]):focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 3px;
+}
+
+.code-textarea, .tele-val, .log-line, .config-input, .inspector-val.mono,
+.slot-num, .palette-hotkey-hint, .exec-time, .status-badge {
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, Monaco, monospace !important;
+}
+
+/* Custom Scrollbars matching EntropyDrop */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 2px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Dot Grid Background */
+.dot-grid-pattern {
+  background-image: radial-gradient(circle at center, rgba(255, 255, 255, 0.15) 1px, transparent 1.5px);
+  background-size: 32px 32px;
+}
+
+/* Animations */
+@keyframes pixel-glow {
+  0%, 100% {
+    border-color: rgba(60, 133, 39, 0.4);
+    box-shadow: 0 0 0 1px rgba(60, 133, 39, 0.3);
+  }
+  50% {
+    border-color: rgba(92, 255, 92, 0.8);
+    box-shadow: 0 0 12px rgba(92, 255, 92, 0.45);
+  }
+}
+
+@keyframes pixel-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+
+/* Canvas Container */
+#canvas-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  touch-action: none;
+}
+
+#canvas-container canvas,
+#entity-preview-canvas,
+canvas {
+  image-rendering: pixelated;
+}
+
+/* Center Crosshair */
+#crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+  z-index: 130;
+}
+
+#crosshair::before,
+#crosshair::after {
+  content: '';
+  position: absolute;
+  background-color: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.9);
+}
+
+#crosshair::before {
+  top: 7px;
+  left: 0;
+  width: 16px;
+  height: 2px;
+}
+
+#crosshair::after {
+  top: 0;
+  left: 7px;
+  width: 2px;
+  height: 16px;
+}
+

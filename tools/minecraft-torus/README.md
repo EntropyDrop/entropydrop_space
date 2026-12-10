@@ -65,7 +65,7 @@ For a timing rerun of the same unchanged disposable save, `-Dspace_torus.reuseVa
 
 ## Archived evidence
 
-`client/src/dev/results/torus-minecraft-2026-10-27/` retains accepted compressed frame samples, one valid screenshot per view, validation records, configuration and binary hashes, and compressed native launch logs. `exclusions.json` explains unsuccessful attempts and capture substitutions. Duplicate screenshots, live status files, probe captures and the report preview remain local. The mod's generated terrain, Gradle cache, JARs and distribution archives are reproducible build outputs and are not tracked. Minecraft writes screenshots asynchronously; wait for complete PNG files before archiving them.
+`benchmarks/results/torus-minecraft-2026-10-27/` retains accepted compressed frame samples, one valid screenshot per view, validation records, configuration and binary hashes, and compressed native launch logs. `exclusions.json` explains unsuccessful attempts and capture substitutions. Duplicate screenshots, live status files, probe captures and the report preview remain local. The mod's generated terrain, Gradle cache, JARs and distribution archives are reproducible build outputs and are not tracked. Minecraft writes screenshots asynchronously; wait for complete PNG files before archiving them.
 
 ## Common one-metre detail reference
 
@@ -95,7 +95,7 @@ The runner archives complete PNGs and compressed frame records, refuses to overw
 
 ```sh
 node client/tools/torus-stress-receiver.mjs \
-  client/src/dev/results/torus-firefox-stress-2026-10-28
+  benchmarks/results/torus-firefox-stress-2026-10-28
 ```
 
 In native Firefox open `client/tools/torus-stress.html?autorun=1` through the Vite server. The page requires a visible 1280 x 720 CSS iframe, fixes render DPR to 2, and rejects another browser. The archived comparison above included all three terrains. Current follow-up work intentionally runs only Aether Archipelago in native Firefox; the stress host now defaults to that terrain and rejects other world names. Archive any previous run before rerunning the same browser terrain. Do not build or run other benchmarks during sampling.
@@ -119,13 +119,13 @@ For the same-page follow-up, use `autorun=1&focus=1&run=paired&near=scheduled&pa
 
 All captures include ready/required near-chunk counts, cache estimates, worker queue depth and bundle counters. After timing, the harness renders ordinary and bundled near geometry at one frozen pose and saves both PNGs plus a strict RGBA equality result. The report generator independently compares these images. Early regional bundle attempts failed this check and are documented separately; they are not the production implementation.
 
-Run `python3 tools/minecraft-torus/make-near-streaming-report.py` to validate accepted samples, update the summary and generate `client/docs/performance-archipelago-near-streaming-2026-10-29.html`. The archived results are under `client/src/dev/results/archipelago-near-streaming-2026-10-28/`. Separate reference runs varied substantially, so report readiness and CPU changes independently of any FPS claim. Cache estimates exclude active terrain, worker/runtime memory, reusable arrays and driver overhead.
+Run `python3 tools/minecraft-torus/make-near-streaming-report.py` to validate accepted samples, update the summary and generate `client/docs/reports/performance-archipelago-near-streaming-2026-10-29.html`. The archived results are under `benchmarks/results/archipelago-near-streaming-2026-10-28/`. Separate reference runs varied substantially, so report readiness and CPU changes independently of any FPS claim. Cache estimates exclude active terrain, worker/runtime memory, reusable arrays and driver overhead.
 
 ### Exact picking discovery follow-up
 
 The next CPU experiment uses the same native Firefox/Aether fixture and keeps all production near-streaming optimizations enabled. Start the stress receiver against a fresh folder and open `client/tools/torus-stress.html?autorun=1&focus=1&run=paired&near=scheduled&paired=1&experiment=picking` through the absolute Vite `/@fs/` URL. Only `World.aimRaycastDiscoveryOptimized` changes between the reference/discovery/discovery/reference blocks. The first-visit cell order, sampling interval, reach and exact face intersections remain identical; the optimized path skips overlapping sample neighborhoods and repeated empty-cell classification.
 
-After timing, the harness waits for near readiness and ownership fades to settle, then checks the reference and optimized picking results, full/incremental upload pixels and ordinary/bundled near pixels. Keep the tab visible throughout timing and stop other builds or benchmarks. `python3 tools/minecraft-torus/make-picking-report.py` validates the archived `archipelago-picking-2026-10-29` results and writes `client/docs/performance-archipelago-picking-2026-10-29.html`. The test shows reduced picking CPU cost; FPS block ranges overlap, so do not describe the average FPS difference as a proven stable gain.
+After timing, the harness waits for near readiness and ownership fades to settle, then checks the reference and optimized picking results, full/incremental upload pixels and ordinary/bundled near pixels. Keep the tab visible throughout timing and stop other builds or benchmarks. `python3 tools/minecraft-torus/make-picking-report.py` validates the archived `archipelago-picking-2026-10-29` results and writes `client/docs/reports/performance-archipelago-picking-2026-10-29.html`. The test shows reduced picking CPU cost; FPS block ranges overlap, so do not describe the average FPS difference as a proven stable gain.
 
 `client/tools/terrain-coverage-probe.html` is a native Firefox GPU regression check for the production coverage shader. It renders known ownership masks and compares every pixel against independent flat-coordinate chunk ownership, including both periodic seams and side-face offsets. The legacy shader is kept only inside this DEV probe to reproduce the failure. It must fail at least one case while the production shader must pass all cases. The output is `firefox/aether-archipelago/coverage-probe.json` under the active receiver root.
 
@@ -141,7 +141,7 @@ edges from adjacent faces are not globally deduplicated.
 Start Vite in `client` (`npm run dev -- --host 127.0.0.1`) and the loopback receiver:
 
 ```sh
-node client/tools/torus-stress-receiver.mjs client/src/dev/results/quad-grid-2026-11-08/accepted
+node client/tools/torus-stress-receiver.mjs benchmarks/results/quad-grid-2026-11-08/accepted
 ```
 
 Open this repository's `client/tools/torus-stress.html` through Vite's
@@ -176,7 +176,7 @@ setting or default change.
 After successful capture, run `python3 tools/minecraft-torus/make-quad-grid-report.py`
 to audit the complete permutation order, source zones, frame settings, streaming,
 near/far participation, pixel restoration and occlusion checks, then generate
-`client/docs/performance-quad-grid-2026-11-08.html` and the machine-readable summary.
+`client/docs/reports/performance-quad-grid-2026-11-08.html` and the machine-readable summary.
 
 The retained report uses the complete stationary blocks 0–17 from
 `partial-export-limit` and a fresh complete moving-only session in

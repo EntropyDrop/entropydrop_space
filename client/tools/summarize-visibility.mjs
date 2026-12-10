@@ -3,7 +3,7 @@ import { gunzipSync } from 'node:zlib';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const root = process.argv[2] ? pathToFileURL(resolve(process.argv[2]) + sep)
-  : new URL('../src/dev/results/visibility-2026-10-27/', import.meta.url);
+  : new URL('../../benchmarks/results/visibility-2026-10-27/', import.meta.url);
 const knownWorlds = ['aether-archipelago', 'nature', 'copper-metropolis'];
 const worlds = process.argv.length > 3 ? process.argv.slice(3) : knownWorlds;
 if (worlds.some(w => !knownWorlds.includes(w)) || new Set(worlds).size !== worlds.length) throw Error('Invalid world selection.');

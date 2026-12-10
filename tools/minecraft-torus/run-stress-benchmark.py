@@ -3,7 +3,7 @@ from pathlib import Path
 import json, subprocess, shutil, time, hashlib, argparse, struct, zlib, gzip
 parser=argparse.ArgumentParser()
 parser.add_argument('--game', default='/tmp/space-torus-comparison')
-parser.add_argument('--output', default='client/src/dev/results/torus-firefox-stress-2026-10-28/minecraft')
+parser.add_argument('--output', default='benchmarks/results/torus-firefox-stress-2026-10-28/minecraft')
 parser.add_argument('--terrains', nargs='+', default=['nature','copper-metropolis','aether-archipelago'])
 args=parser.parse_args();root=Path.cwd();game=Path(args.game);out=Path(args.output)
 assert game.name=='space-torus-comparison', 'Use the disposable fixture directory'
@@ -26,7 +26,7 @@ for name in args.terrains:
   path=game/filename
   if path.exists():path.rename(game/(filename+'.previous'))
  for path in (game/'screenshots').glob('stress-*.png'):path.unlink()
- shutil.copy2(root/'client/src/dev/results/torus-minecraft-2026-10-27/minecraft'/name/'torus-validation.json',game/'torus-validation.json')
+ shutil.copy2(root/'benchmarks/results/torus-minecraft-2026-10-27/minecraft'/name/'torus-validation.json',game/'torus-validation.json')
  command=json.loads((game/(name+'-launch-args.json')).read_text())
  command=[a for a in command if not a.startswith(('-Dspace_torus.reuseValidation=', '-Dspace_torus.refreshMissing=', '-Dspace_torus.fixedDetail=', '-Dspace_torus.order=', '-Dspace_torus.stress='))]
  i=command.index('net.fabricmc.loader.impl.launch.knot.KnotClient')

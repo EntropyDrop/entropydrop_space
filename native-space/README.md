@@ -148,7 +148,7 @@ native-space/target/release/space-native --profile-leaves --world=aether-archipe
 In paired samples, turning CPU encode time falls 2.6–3.4% and moving with UI
 3.5–5.5%. Ordinary movement is essentially unchanged; no GPU improvement is
 established. Seven image pairs are pixel-identical. See `RENDERING.md` and the
-Web port report at `../client/docs/performance-native-port-2026-11-02.md`.
+Web port report at `../client/docs/reports/performance-native-port-2026-11-02.md`.
 
 GPU bandwidth and actual-window comparisons (Ultra remains unchanged):
 
@@ -160,7 +160,7 @@ native-space/target/release/space-native --profile-gpu --world=aether-archipelag
 The window diagnostic does not save player state. Keep the window focused and visible;
 focus loss, occlusion or resizing during sampling fails the comparison. It prewarms a moving
 path, then interleaves candidate and identical-code controls. See
-[GPU measurements and limits](../client/docs/performance-gpu-port-2026-11-02.md).
+[GPU measurements and limits](../client/docs/reports/performance-gpu-port-2026-11-02.md).
 
 Window submission comparison (same Ultra shaders and quality):
 
@@ -173,7 +173,7 @@ The default Ultra path submits offscreen scene work before acquiring a drawable
 and merges FXAA with UI rendering. The diagnostic compares the previous frame
 submission with these defaults; it also fails if a drawable is unavailable
 during a measured block. See the
-[frame submission report](../client/docs/performance-frameflow-2026-11-02.md).
+[frame submission report](../client/docs/reports/performance-frameflow-2026-11-02.md).
 
 
 ## Web interaction and local LOD sync (2026-11-02)
@@ -210,7 +210,7 @@ saves. The startup reference uses `SPACE_NATIVE_LEGACY_LOD=1` and
 main-thread scheduling paths with identical-code controls. Keep its window
 focused and unoccluded. Normal gameplay does not change VSync defaults.
 
-Results and limitations: [native sync report](../client/docs/performance-native-sync-2026-11-02.md).
+Results and limitations: [native sync report](../client/docs/reports/performance-native-sync-2026-11-02.md).
 
 
 ## Native offline UI

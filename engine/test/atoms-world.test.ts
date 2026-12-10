@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { TORUS_CHUNKS_X, TORUS_CHUNKS_Z, TORUS_SPAWN_X, TORUS_SPAWN_Z } from '../src/torus/TorusWorld.ts';
 import { Chunk, CHUNK_SIZE_Y } from '../src/voxel/Chunk.ts';
 import { VoxelMaterialIds } from '../src/voxel/VoxelMaterials.ts';
-import { buildAtomsConfig, TERRAIN_GENERATOR_ATOMS } from '../src/worldgen/AtomsGenerator.ts';
-import { ATOMS_C, ATOMS_WATER, HERO_ANCHORS, rasterizeAtoms, sampleAtomsTerrain } from '../src/worldgen/AtomsWorld.ts';
-import { SPACE_MATERIAL_IDS } from '../src/worldgen/SkyweaveInterchange.ts';
+import { buildAtomsConfig, TERRAIN_GENERATOR_ATOMS } from '../src/worldgen/atoms/AtomsGenerator.ts';
+import { ATOMS_C, ATOMS_WATER, HERO_ANCHORS, rasterizeAtoms, sampleAtomsTerrain } from '../src/worldgen/atoms/AtomsWorld.ts';
+import { SPACE_MATERIAL_IDS } from '../src/worldgen/skyweave/SkyweaveInterchange.ts';
 import { TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
 
 function detailsByPosition(details: Uint32Array) {

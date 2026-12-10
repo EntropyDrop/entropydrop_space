@@ -120,7 +120,7 @@ for (const height of [16, 128, 255]) for (const edge of [8, 16, 32, 64]) {
   }
   curvature.push({ height, edge, sampledMaxErrorMeters: maxError });
 }
-const output = resolve(process.argv[2] ?? 'client/src/dev/results/texture-proxy-study-2026-11-05/meshing.json');
+const output = resolve(process.argv[2] ?? 'benchmarks/results/texture-proxy-study-2026-11-05/meshing.json');
 mkdirSync(dirname(output), { recursive: true });
 writeFileSync(output, JSON.stringify({ date: '2026-11-05', samples, worlds, curvature,
   limitations: [

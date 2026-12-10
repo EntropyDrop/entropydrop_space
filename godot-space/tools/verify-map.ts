@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { generateAetherRegion } from '../../engine/src/worldgen/AetherArchipelagoGenerator.ts';
+import { generateAetherRegion } from '../../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts';
 
 const root = resolve(import.meta.dirname, '..');
 const read = (path: string) => readFileSync(resolve(root, path));
 const manifest = JSON.parse(read('data/manifest.json').toString());
-assert.equal(createHash('sha256').update(read('../engine/src/worldgen/AetherArchipelagoGenerator.ts')).digest('hex'), manifest.sourceSha256);
+assert.equal(createHash('sha256').update(read('../engine/src/worldgen/aether/AetherArchipelagoGenerator.ts')).digest('hex'), manifest.sourceSha256);
 const source = generateAetherRegion(manifest.config, true);
 const { sizeX: sx, sizeZ: sz, sizeY: sy } = manifest.config;
 const rgba = (color: number, emission: number) => ((color << 8) | (emission ? 254 : 255)) >>> 0;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
-import { AETHER_DEFAULTS, generateAetherRegion, aetherSpawnAnchor } from '../src/worldgen/AetherArchipelagoGenerator.ts';
+import { AETHER_DEFAULTS, generateAetherRegion, aetherSpawnAnchor } from '../src/worldgen/aether/AetherArchipelagoGenerator.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
 
 const config = { ...AETHER_DEFAULTS, seed: 42, sizeX: 64, sizeZ: 64,

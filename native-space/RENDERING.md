@@ -362,7 +362,7 @@ quality settings remain unchanged.
 `--profile-window-gpu` measures the normal window loop with interleaved noise
 controls and an ephemeral save session. Full results, numerical image differences
 and measurement limits are documented in
-[the GPU report](../client/docs/performance-gpu-port-2026-11-02.md).
+[the GPU report](../client/docs/reports/performance-gpu-port-2026-11-02.md).
 
 ## 2026-11-02: Window submission overlap
 
@@ -377,4 +377,4 @@ the existing readable copy path. No shader or quality setting changes remain.
 `--profile-window-frameflow` records actual window cadence and separates drawable
 acquisition, CPU encoding, submission and in-flight waiting. GPU measurements
 span the first scene command through the final command and can include scheduling
-gaps. See the [results and controls](../client/docs/performance-frameflow-2026-11-02.md).
+gaps. See the [results and controls](../client/docs/reports/performance-frameflow-2026-11-02.md).

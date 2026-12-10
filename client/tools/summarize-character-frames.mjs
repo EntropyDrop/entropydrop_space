@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('../src/dev/results/', import.meta.url));
+const root = fileURLToPath(new URL('../../benchmarks/results/', import.meta.url));
 const run = JSON.parse(gunzipSync(readFileSync(`${root}character-2026-10-26.json.gz`))).comparison;
 const roles = ['reference', 'hidden', 'disabled'];
 function stats(values) {

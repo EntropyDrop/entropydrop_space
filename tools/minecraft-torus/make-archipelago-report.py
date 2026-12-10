@@ -4,7 +4,7 @@ import gzip,json,statistics,math
 from PIL import Image
 import numpy as np
 base=Path(__file__).resolve().parents[2]
-root=base/'client/src/dev/results/archipelago-seam-optimization-2026-10-28'
+root=base/'benchmarks/results/archipelago-seam-optimization-2026-10-28'
 folder=root/'firefox/aether-archipelago'
 labels={'baseline':'Original coverage / full maps','seam':'Corrected coverage / full maps','optimized':'Corrected coverage / incremental maps','repeat':'Full-map reference repeated'}
 def mean(v):return statistics.mean(v)
@@ -41,7 +41,7 @@ sky=before[0,0];filled=np.all(before==sky,axis=2)&np.any(after!=sky,axis=2)
 visual={'changedPixels':int(changed.sum()),'previousBackgroundNowGeometry':int(filled.sum()),'totalPixels':2560*1440,'note':'Background-color difference is a screen-space indicator, not a complete hole detector.'}
 summary={'runs':results,'coverageProbe':probe,'visual':visual}
 (root/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
-assets='../src/dev/results/archipelago-seam-optimization-2026-10-28/'
+assets='../../../benchmarks/results/archipelago-seam-optimization-2026-10-28/'
 rows=[]
 for run,label in labels.items():
  for mode,s in results[run].items():
@@ -53,7 +53,7 @@ html=f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewpo
 <h2 id="correctness">Correctness evidence</h2><p>The original shader rounded world coordinates to chunk IDs at vertices, then interpolated those IDs. This can advance ownership halfway across a face and interpolate across the entire texture at a periodic seam. The repaired shader interpolates continuous coordinates before wrapping and rounding in the fragment stage.</p><p>All six GPU ownership probes match independent expected pixels after repair. The old shader fails five of them. The settled terrain captures differ at {visual['changedPixels']:,} pixels; {visual['previousBackgroundNowGeometry']:,} previously background-colored pixels now contain geometry. That count is an indicator, not a complete hole detector.</p><p>Incremental uploads retain a revision for the actual visible block list, plus its immediately previous page placement. Unchanged spans keep their GPU contents. Hidden/reappearing entries, shifted spans, changed storage and pending uploads are explicitly covered by regression tests. The optimized and full-upload paths produce identical RGBA pixels at the settled dense pose in both final runs.</p><p class="note">This fixes the demonstrated coverage-mask defect. It does not establish pixel-identical reconstruction with Minecraft or prove that every possible LOD transition is artifact-free. Moving streaming readiness remains a separate performance and completeness issue.</p>
 <h2 id="images">Same pose, before and after</h2><p>Open full-resolution images to inspect fine boundaries. Lighting and source data are unchanged; screenshots are captured outside timed samples.</p>{shots}
 <h2>Audit and reproduction</h2><p><a href="{assets}summary.json">Summary and GPU probe</a> · <a href="{assets}validation.json">Validation</a> · <a href="../../tools/minecraft-torus/README.md">Reproduction</a></p><ul>{''.join(f'<li>{label}: <a href="{assets}firefox/aether-archipelago/{run}/result.json.gz">raw frames</a></li>'for run,label in labels.items())}</ul></main></html>'''
-(base/'client/docs/performance-archipelago-seam-2026-10-28.html').write_text(html)
+(base/'client/docs/reports/performance-archipelago-seam-2026-10-28.html').write_text(html)
 for run,modes in results.items():
  print(run)
  for mode,s in modes.items():print(mode,{k:round(s[k],2)for k in ['fps','p95','cpu','gpu','mapKiB']})

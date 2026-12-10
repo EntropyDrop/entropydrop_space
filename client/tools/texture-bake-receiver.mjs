@@ -2,7 +2,7 @@
 import {createServer} from 'node:http';
 import {mkdir, writeFile, rename} from 'node:fs/promises';
 import {resolve, dirname} from 'node:path';
-const root = resolve(process.argv[2] ?? 'client/src/dev/results/texture-bake-2026-11-05');
+const root = resolve(process.argv[2] ?? 'benchmarks/results/texture-bake-2026-11-05');
 createServer(async (req,res) => {
   if (req.headers.host !== '127.0.0.1:54389' || !['http://localhost:5173','http://127.0.0.1:5173'].includes(req.headers.origin)) {res.writeHead(403);res.end();return;}
   res.setHeader('Access-Control-Allow-Origin',req.headers.origin);res.setHeader('Cache-Control','no-store');

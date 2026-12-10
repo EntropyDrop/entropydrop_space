@@ -2,7 +2,7 @@
 from pathlib import Path
 import gzip,json,math,statistics
 from PIL import Image
-root=Path(__file__).resolve().parents[2]/'client/src/dev/results/torus-firefox-stress-2026-10-28'
+root=Path(__file__).resolve().parents[2]/'benchmarks/results/torus-firefox-stress-2026-10-28'
 worlds=['nature','copper-metropolis','aether-archipelago']
 order=['control','dense','turn','move','move','turn','dense','control']
 zones={(15,1),(15,2),(16,1),(16,2),(0,1),(0,2),(31,1),(31,2)}

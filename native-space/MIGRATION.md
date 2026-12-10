@@ -91,4 +91,4 @@ retains last-good geometry on adapter failures, and treats corrupt/missing
 coverage as optional cache misses. Edited zones skip base coverage. The original
 quality budgets and final LOD planner are unchanged. Near requests reuse demand
 ordering; full-source loading no longer waits 500 ms between completed batches.
-Details and measured limits: [native sync report](../client/docs/performance-native-sync-2026-11-02.md).
+Details and measured limits: [native sync report](../client/docs/reports/performance-native-sync-2026-11-02.md).

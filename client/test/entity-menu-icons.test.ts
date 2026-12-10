@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { readClientStyleCss } from './style-css.ts';
 import { registerHooks } from 'node:module';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -189,7 +190,7 @@ test('the smaller second nameplate line uses the actual remote executor, while m
 });
 
 test('nameplate ellipsis and playback use the same height and stay vertically centered beside two-line labels', () => {
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   const row = css.match(/\.entity-nameplate \{([^}]+)\}/)![1];
   const playback = css.match(/\.entity-playback-icon \{([^}]+)\}/)![1];
   const trigger = css.match(/\.entity-menu-trigger \{([^}]+)\}/)![1];
@@ -202,7 +203,7 @@ test('nameplate ellipsis and playback use the same height and stay vertically ce
 });
 
 test('playback and ellipsis highlight both cursor hover and crosshair aim without stale pointer-lock hover', () => {
-  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+  const css = readClientStyleCss();
   for (const control of ['entity-playback-icon', 'entity-menu-trigger']) {
     assert.ok(css.includes(`.entity-nameplates:not(.is-pointer-locked) .${control}:hover,`));
     assert.ok(css.includes(`.entity-nameplates .${control}.is-aimed {`));

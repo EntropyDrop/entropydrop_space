@@ -1,6 +1,6 @@
 import {readFileSync,writeFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
-const root=new URL('../src/dev/results/gaussian-2026-10-26/',import.meta.url);
+const root=new URL('../../benchmarks/results/gaussian-2026-10-26/',import.meta.url);
 const stats=values=>{if(!values.length||values.some(v=>!Number.isFinite(v)))throw Error('Invalid Gaussian samples.');
   const sorted=[...values].sort((a,b)=>a-b);return {count:values.length,mean:values.reduce((a,b)=>a+b,0)/values.length,
     p50:sorted[Math.floor(sorted.length*.5)],p95:sorted[Math.floor(sorted.length*.95)],min:sorted[0],max:sorted.at(-1)};};

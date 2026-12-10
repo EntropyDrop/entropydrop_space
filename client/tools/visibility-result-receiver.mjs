@@ -2,7 +2,7 @@
 import { createServer } from 'node:http';
 import { mkdir, writeFile, rename } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
-const root = resolve(process.argv[2] ?? 'client/src/dev/results/visibility-browser-captures');
+const root = resolve(process.argv[2] ?? 'benchmarks/results/visibility-browser-captures');
 const port = 54379;
 const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
 const filePattern = /^(?:browser\.json|status\.json|failure\.txt|(?:aether-archipelago|nature|copper-metropolis)\/(?:diagnostics\.json|(?:raw|repeat|control|probe)\.json\.gz|(?:near|across)-(?:original|fast|wide|gpu|upload|cluster16|cluster32|cluster64|linear|hierarchy|varyings|packed)\.png))$/;

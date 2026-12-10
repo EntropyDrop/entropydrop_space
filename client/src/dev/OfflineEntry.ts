@@ -5,9 +5,9 @@ import { readResponseBytes } from '../bootstrap/NetworkSafety.ts';
 import { networkTraffic } from '../bootstrap/NetworkTraffic.ts';
 import { installFrameDiagnostics } from './FrameDiagnostics.ts';
 import { MATCHED_SEED, TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/MatchedTerrainSpec.ts';
-import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/AtomsGenerator.ts';
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/AtomicGenerator.ts';
-import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/SkyweaveGenerator.ts';
+import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
+import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
+import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveGenerator.ts';
 import type { PhysicsTrialGame } from './PhysicsVehicleTrial.ts';
 
 interface OfflineGame extends PhysicsTrialGame {
