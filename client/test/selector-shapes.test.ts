@@ -209,20 +209,23 @@ test('PlayerController: switching shapes updates connectedSelection and preserve
 test('PlayerController: fillSelectionBlocks and paintSelectionBlocks respect active shape', () => {
   const { controller, manager, world } = createController();
 
-  // Selection from (0, 30, 0) to (4, 30, 4) (5x1x5 in air)
-  manager.setCornerA({ x: 0, y: 30, z: 0 });
-  manager.setCornerB({ x: 4, y: 30, z: 4 });
-  controller.selectionShapeAnchor = {
-    cornerA: { x: 0, y: 30, z: 0 },
-    cornerB: { x: 4, y: 30, z: 4 },
-    micro: false
+  const selectCylinder = () => {
+    manager.setCornerA({ x: 0, y: 30, z: 0 });
+    manager.setCornerB({ x: 4, y: 30, z: 4 });
+    controller.selectionShapeAnchor = {
+      cornerA: { x: 0, y: 30, z: 0 },
+      cornerB: { x: 4, y: 30, z: 4 },
+      micro: false
+    };
+    controller.setSelectorShape('cylinder');
   };
 
-  // Switch to cylinder
-  controller.setSelectorShape('cylinder');
+  // Selection from (0, 30, 0) to (4, 30, 4) (5x1x5 in air) with cylinder shape
+  selectCylinder();
 
   // Fill with 0x48dbfb
   controller.fillSelectionBlocks(0x48dbfb);
+  assert.equal(controller.hasActiveSelection(), false, 'fill clears active selection');
 
   // Center (2, 30, 2) must be filled
   assert.equal(world.getBlock(2, 30, 2), BlockTypes.COLOR_BLOCK);
@@ -232,16 +235,20 @@ test('PlayerController: fillSelectionBlocks and paintSelectionBlocks respect act
   assert.equal(world.getBlock(0, 30, 0), BlockTypes.AIR);
   assert.equal(world.getBlock(4, 30, 4), BlockTypes.AIR);
 
-  // Now recolor/paint with 0xff5500
+  // Re-select and recolor/paint with 0xff5500
+  selectCylinder();
   controller.paintSelectionBlocks(0xff5500);
+  assert.equal(controller.hasActiveSelection(), false, 'paint clears active selection');
 
   // Center should be recolored
   assert.equal(world.getBlockColor(2, 30, 2), 0xff5500);
   // Corner remains AIR
   assert.equal(world.getBlock(0, 30, 0), BlockTypes.AIR);
 
-  // Now delete selection
+  // Re-select and delete selection
+  selectCylinder();
   controller.deleteSelectionBlocks();
+  assert.equal(controller.hasActiveSelection(), false, 'delete clears active selection');
   assert.equal(world.getBlock(2, 30, 2), BlockTypes.AIR);
 });
 
@@ -298,22 +305,25 @@ test('PlayerController: micro mode shape switching sets microSelection and clear
 test('PlayerController: micro mode fill, paint, delete respect active shape', () => {
   const { controller, manager, world } = createController({ selectorMicroMode: true });
 
-  manager.setCornerA({ x: 10 / 8, y: 80 / 8, z: 10 / 8 }, { micro: true });
-  manager.setCornerB({ x: 14 / 8, y: 80 / 8, z: 14 / 8 }, { micro: true });
-
-  // 5x1x5 microcells at y=80: (10, 80, 10) to (14, 80, 14)
-  controller.selectionShapeAnchor = {
-    cornerA: { x: 10, y: 80, z: 10 },
-    cornerB: { x: 14, y: 80, z: 14 },
-    micro: true
+  const selectMicroCylinder = () => {
+    manager.setCornerA({ x: 10 / 8, y: 80 / 8, z: 10 / 8 }, { micro: true });
+    manager.setCornerB({ x: 14 / 8, y: 80 / 8, z: 14 / 8 }, { micro: true });
+    // 5x1x5 microcells at y=80: (10, 80, 10) to (14, 80, 14)
+    controller.selectionShapeAnchor = {
+      cornerA: { x: 10, y: 80, z: 10 },
+      cornerB: { x: 14, y: 80, z: 14 },
+      micro: true
+    };
+    controller.setSelectorShape('cylinder');
   };
 
   // Switch to cylinder in micro mode
-  controller.setSelectorShape('cylinder');
+  selectMicroCylinder();
   assert.equal(manager.microBounds, null);
 
   // Fill with color 0x48dbfb
   controller.fillSelectionBlocks(0x48dbfb);
+  assert.equal(controller.hasActiveSelection(), false, 'micro fill clears active selection');
 
   // Center microcell (12, 80, 12) must exist and have color 0x48dbfb
   const centerMicro = world.getMicroBlock(12, 80, 12);
@@ -324,15 +334,19 @@ test('PlayerController: micro mode fill, paint, delete respect active shape', ()
   assert.equal(world.getMicroBlock(10, 80, 10), null, 'corner microcell should not be placed');
   assert.equal(world.getMicroBlock(14, 80, 14), null, 'corner microcell should not be placed');
 
-  // Recolor with 0xff9f43
+  // Re-select and recolor with 0xff9f43
+  selectMicroCylinder();
   controller.paintSelectionBlocks(0xff9f43);
+  assert.equal(controller.hasActiveSelection(), false, 'micro paint clears active selection');
   const recoloredMicro = world.getMicroBlock(12, 80, 12);
   assert.notEqual(recoloredMicro, null);
   assert.equal(recoloredMicro.color, 0xff9f43);
   assert.equal(world.getMicroBlock(10, 80, 10), null);
 
-  // Delete micro selection
+  // Re-select and delete micro selection
+  selectMicroCylinder();
   controller.deleteSelectionBlocks();
+  assert.equal(controller.hasActiveSelection(), false, 'micro delete clears active selection');
   assert.equal(world.getMicroBlock(12, 80, 12), null, 'center microcell should be deleted');
 });
 

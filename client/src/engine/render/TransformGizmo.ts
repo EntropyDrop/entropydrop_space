@@ -27,7 +27,16 @@ export class TransformGizmo {
       for (const kind of ['move', 'rotate', 'scale'] as const) {
         if (kind === 'scale' && !includeScale) continue;
         if (kind === 'rotate' && !includeRotate) continue;
-        const material = new THREE.MeshBasicNodeMaterial({ color: colors[axis], depthTest: false, depthWrite: false, fog: false, toneMapped: false });
+        // Route through the transparent overlay pass (renderOrder 100 > SkyDome -1000)
+        // so gizmo arms extending beyond opaque geometry are never overwritten by the sky dome or terrain batches.
+        const material = new THREE.MeshBasicNodeMaterial({
+          color: colors[axis],
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+          toneMapped: false,
+        });
         const handle: Handle = { key: `${kind}-${axis}`, kind, axis, material, color: colors[axis], segments: [], radius: kind === 'scale' ? 0.09 : 0.055 };
         const mesh = (geometry: THREE.BufferGeometry, position: THREE.Vector3, direction?: THREE.Vector3) => {
           const object = new THREE.Mesh(geometry, material);

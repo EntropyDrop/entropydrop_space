@@ -449,6 +449,7 @@ export function executeSelectionAction(context: BasicActionContext, command: any
           }
         }
 
+        manager.clearSelection?.();
         const totalPainted = paintedStandard + paintedMicro;
         return actionResult(command.action, totalPainted, totalPainted ? 'painted' : 'not_found', {
           painted: totalPainted,
@@ -502,6 +503,7 @@ export function executeSelectionAction(context: BasicActionContext, command: any
           }
         }
       }
+      manager.clearSelection?.();
       return actionResult(command.action, totalPainted, totalPainted ? 'painted' : 'not_found', {
         painted: totalPainted,
         color
@@ -566,6 +568,7 @@ export function executeSelectionAction(context: BasicActionContext, command: any
           }
         }
 
+        manager.clearSelection?.();
         const totalPlaced = placedStandard + placedMicro;
         return actionResult(command.action, totalPlaced, totalPlaced ? 'placed' : 'out_of_bounds', {
           placed: totalPlaced,
@@ -595,6 +598,7 @@ export function executeSelectionAction(context: BasicActionContext, command: any
         const res = executeWorldAction(context, { action: 'place-standard', cell, color, options, replace: true });
         if (res.placed) totalPlaced++;
       }
+      manager.clearSelection?.();
       return actionResult(command.action, totalPlaced, totalPlaced ? 'placed' : 'out_of_bounds', {
         placed: totalPlaced,
         standard: totalPlaced,

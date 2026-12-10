@@ -34,8 +34,7 @@ const DRAG_THRESHOLD = 4;
 const IDENTITY = new THREE.Quaternion();
 const localTerrainValue = ({ x: _x, y: _y, z: _z, ...value }: TerrainDecoration): DecorationDefinition => value;
 const anchorCenter = (anchor: TerrainAnchor) => new THREE.Vector3(anchor.x + 0.5, anchor.y + 0.5, anchor.z + 0.5);
-import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
-export const MODELING_DIMENSIONS_STORAGE_KEY = 'space_modeling_dimensions';
+export const DEFAULT_MODELING_DIMENSIONS: readonly [number, number, number] = [0.5, 0.5, 0.5];
 
 /** Editor-only state. Persisted decorations remain owned by their components. */
 export class ModelingTool {
@@ -59,22 +58,8 @@ export class ModelingTool {
   get canUndo() { return this.undoStack.length > 0; }
   get canRedo() { return this.redoStack.length > 0; }
   private controller: PlayerController;
-  private creationSize: [number, number, number] = [0.5, 0.5, 0.5];
   constructor(controller: PlayerController) {
     this.controller = controller;
-    try {
-      const stored = localStorage.getItem(spacePreferenceKey(MODELING_DIMENSIONS_STORAGE_KEY));
-      if (stored !== null) {
-        const scale = JSON.parse(stored);
-        if (!Array.isArray(scale)) return;
-        this.creationSize = normalizeDecoration({ id: 'size', color: 0, scale }).scale || [1, 1, 1];
-      }
-    } catch { /* Missing, blocked or invalid browser storage keeps the default size. */ }
-  }
-
-  private rememberSize(value: DecorationDefinition) {
-    this.creationSize = [...(value.scale || [1, 1, 1])];
-    try { localStorage.setItem(spacePreferenceKey(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(this.creationSize)); } catch { }
   }
 
   getSelection() {
@@ -309,7 +294,7 @@ export class ModelingTool {
       if (node) {
         const inverse = node.group.getWorldQuaternion(new THREE.Quaternion()).invert();
         const normal = hit.worldNormal.clone().applyQuaternion(inverse).normalize();
-        const scale: [number, number, number] = [...this.creationSize];
+        const scale: [number, number, number] = [...DEFAULT_MODELING_DIMENSIONS];
         const position = entity.worldToEntityLocal(componentId, hit.point.clone().addScaledVector(hit.worldNormal, scale[1] / 2));
         const rotation = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
         try { this.placement = { target: { contraption: entity, componentId }, value: normalizeDecoration({
@@ -333,7 +318,7 @@ export class ModelingTool {
 
   private placeAt(target: Target, point: THREE.Vector3, worldNormal: THREE.Vector3) {
     const normal = worldNormal.clone().applyQuaternion(this.ownerQuaternion(target).invert()).normalize();
-    const scale: [number, number, number] = [...this.creationSize];
+    const scale: [number, number, number] = [...DEFAULT_MODELING_DIMENSIONS];
     if (target.terrain) for (let axis = 0; axis < 3; axis++) scale[axis] = Math.min(scale[axis], MAX_TERRAIN_DECORATION_EXTENT);
     const position = this.ownerWorldToLocal(target, point.clone().addScaledVector(worldNormal, scale[1] / 2));
     const rotation = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
@@ -714,8 +699,6 @@ export class ModelingTool {
     this.undoStack.push({ target: { ...target, decorationId: edited?.id || target.decorationId }, before, after: committed });
     if (this.undoStack.length > 100) this.undoStack.shift();
     this.redoStack = [];
-    const value = edited && committed.find((value: DecorationDefinition) => value.id === edited.id);
-    if (value) this.rememberSize(value);
     this.save(target);
     return true;
   }
@@ -893,8 +876,6 @@ export class ModelingTool {
     }
     source.pop();
     (redo ? this.undoStack : this.redoStack).push(edit);
-    const restored = this.decorationsOf(edit.target).find(value => value.id === edit.target.decorationId);
-    if (restored) this.rememberSize(restored);
     this.getSelection();
     this.save(edit.target);
     return true;

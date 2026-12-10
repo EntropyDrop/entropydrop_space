@@ -56,8 +56,10 @@ test('hundreds of decorations use two draws while preserving colors, bounds, fla
     const start = bendPointForView(4, 1, 4), end = bendPointForView(4, 1, 0);
     assert.equal(entity.raycastDecorations(start, end.sub(start).normalize(), 8, true)?.decorationId, 'd000');
     entity.setDecorationSelection({ componentId: 'base', decorationId: 'd000' });
-    const outline = entity.decorationGroups.get('base')!.getObjectByName('DecorationSelection')!;
+    const outline = entity.decorationGroups.get('base')!.getObjectByName('DecorationSelection') as THREE.LineSegments;
     assert.ok(outline.position.equals(entity.decorationGroups.get('base')!.children[0].position));
+    assert.equal((outline.material as THREE.LineBasicNodeMaterial).transparent, true, 'selection outline renders after the sky dome');
+    assert.equal((outline.material as THREE.LineBasicNodeMaterial).depthTest, false);
     const resources = batches(entity).map(batch => [batch, batch.geometry, batch.material, batch.instanceMatrix]);
     entity.editRuntimeDecoration('base', 'd005', { color: 0x00ff88, scale: [2, 3, 4], position: [20, 2, 1] });
     assert.deepEqual(batches(entity).map(batch => [batch, batch.geometry, batch.material, batch.instanceMatrix]), resources);

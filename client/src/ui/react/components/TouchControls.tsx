@@ -622,12 +622,83 @@ export function MobileTopRightControls() {
 }
 
 /** Compact contextual radio-group & selection-morph toolbar for special tools. */
+function TouchGridRadioGroup({
+  activeTool,
+  controller,
+  selectorMicro,
+  brushMicro,
+  hammerMicro,
+  hammerPlacementActive,
+}: {
+  activeTool: string;
+  controller: any;
+  selectorMicro: boolean;
+  brushMicro: boolean;
+  hammerMicro: boolean;
+  hammerPlacementActive: boolean;
+}) {
+  let groupLabel = '';
+  let isMicro = false;
+  let disabled = false;
+  let onSelectMicro: ((nextMicro: boolean) => void) | null = null;
+
+  if (activeTool === SpecialTool.SELECTOR) {
+    groupLabel = 'Selector voxel grid';
+    isMicro = selectorMicro;
+    onSelectMicro = () => { controller?.toggleSelectorMicroMode?.(); };
+  } else if (activeTool === SpecialTool.HAMMER) {
+    groupLabel = 'Hammer voxel grid';
+    isMicro = hammerMicro;
+    disabled = hammerPlacementActive;
+    onSelectMicro = () => { controller?.toggleHammerMicroMode?.(); };
+  } else if (activeTool === SpecialTool.BRUSH) {
+    groupLabel = 'Brush voxel grid';
+    isMicro = brushMicro;
+    onSelectMicro = () => { controller?.toggleBrushMicroMode?.(); };
+  } else {
+    return null;
+  }
+
+  return (
+    <div id="touch-grid-radio-group" className="touch-radio-group touch-grid-radio touch-right-grid-radio" role="group" aria-label={groupLabel}>
+      <button
+        type="button"
+        id="touch-grid-std"
+        className="touch-radio-btn"
+        aria-label="STD voxel grid"
+        title="Standard 1m voxel grid"
+        aria-pressed={!isMicro}
+        aria-disabled={disabled || undefined}
+        onClick={() => {
+          if (disabled || !isMicro) return;
+          onSelectMicro?.(false);
+        }}
+      >
+        STD
+      </button>
+      <button
+        type="button"
+        id="touch-grid-micro"
+        className="touch-radio-btn"
+        aria-label="MICRO voxel grid"
+        title="Micro 1/8m voxel grid"
+        aria-pressed={isMicro}
+        aria-disabled={disabled || undefined}
+        onClick={() => {
+          if (disabled || isMicro) return;
+          onSelectMicro?.(true);
+        }}
+      >
+        MICRO
+      </button>
+    </div>
+  );
+}
+
 function ToolContextToolbar({
   activeTool,
   controller,
   selector,
-  brushMicro,
-  hammerMicro,
   hammerPlacementActive,
   modelingView,
   mobileModelingPropsOpen,
@@ -646,8 +717,6 @@ function ToolContextToolbar({
     hasSelection: boolean;
     canModify: boolean;
   };
-  brushMicro: boolean;
-  hammerMicro: boolean;
   hammerPlacementActive: boolean;
   modelingView: {
     selection: any;
@@ -670,7 +739,7 @@ function ToolContextToolbar({
   const showsActiveColor = activeTool === SpecialTool.SHOVEL
     || activeTool === SpecialTool.SPOON
     || activeTool === SpecialTool.BRUSH;
-  const hasContent = activeTool === SpecialTool.SELECTOR
+  const hasContent = (activeTool === SpecialTool.SELECTOR && selector.hasSelection)
     || activeTool === SpecialTool.HAMMER
     || showsActiveColor
     || (activeTool === SpecialTool.MODELING && hasModelingSelection);
@@ -781,46 +850,6 @@ function ToolContextToolbar({
   const canSelectAll = Boolean(controller?.getSelectorSelectAllTarget?.());
   const activeShape: SelectorShape = selector.shape || 'box';
 
-  const renderGridRadioGroup = (
-    groupLabel: string,
-    isMicro: boolean,
-    onSelectMicro: (nextMicro: boolean) => void,
-    disabled = false,
-  ) => (
-    <div id="touch-grid-radio-group" className="touch-radio-group touch-grid-radio" role="group" aria-label={groupLabel}>
-      <button
-        type="button"
-        id="touch-grid-std"
-        className="touch-radio-btn"
-        aria-label="STD voxel grid"
-        title="Standard 1m voxel grid"
-        aria-pressed={!isMicro}
-        aria-disabled={disabled || undefined}
-        onClick={() => {
-          if (disabled || !isMicro) return;
-          onSelectMicro(false);
-        }}
-      >
-        STD
-      </button>
-      <button
-        type="button"
-        id="touch-grid-micro"
-        className="touch-radio-btn"
-        aria-label="MICRO voxel grid"
-        title="Micro 1/8m voxel grid"
-        aria-pressed={isMicro}
-        aria-disabled={disabled || undefined}
-        onClick={() => {
-          if (disabled || isMicro) return;
-          onSelectMicro(true);
-        }}
-      >
-        MICRO
-      </button>
-    </div>
-  );
-
   const activeHammerSlotIndex = Number.isInteger(selectedInventoryIndex) && selectedInventoryIndex >= 0
     ? selectedInventoryIndex
     : 0;
@@ -897,118 +926,101 @@ function ToolContextToolbar({
         aria-label={toolbarLabel}
         {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
       >
-        {activeTool === SpecialTool.SELECTOR ? (
+        {activeTool === SpecialTool.SELECTOR && selector.hasSelection ? (
           <>
-            {renderGridRadioGroup(
-              'Selector voxel grid',
-              selector.micro,
-              () => { controller?.toggleSelectorMicroMode?.(); },
-            )}
-            {selector.hasSelection ? (
-              <>
-                <span role="separator" aria-orientation="vertical" className="touch-toolbar-sep" />
-                <div
-                  id="touch-selector-shape-group"
-                  className="touch-radio-group touch-shape-radio"
-                  role="group"
-                  aria-label="Selection shape"
-                >
-                  {SELECTOR_SHAPE_OPTIONS.map(item => {
-                    const Icon = item.icon;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        id={`touch-selector-shape-${item.id}`}
-                        className="touch-radio-btn touch-radio-icon-btn"
-                        aria-label={item.label}
-                        title={item.label}
-                        aria-pressed={activeShape === item.id}
-                        onClick={() => spaceUiStore.setSelectorShape(item.id)}
-                      >
-                        <Icon size={17} aria-hidden={true} />
-                      </button>
-                    );
-                  })}
-                </div>
-                <span role="separator" aria-orientation="vertical" className="touch-toolbar-sep" />
-                <div
-                  id="touch-selector-morph-group"
-                  className="touch-toolbar-group"
-                  role="group"
-                  aria-label="Selection transform"
-                >
+            <div
+              id="touch-selector-shape-group"
+              className="touch-radio-group touch-shape-radio"
+              role="group"
+              aria-label="Selection shape"
+            >
+              {SELECTOR_SHAPE_OPTIONS.map(item => {
+                const Icon = item.icon;
+                return (
                   <button
+                    key={item.id}
                     type="button"
-                    id="touch-selector-rotate-y"
-                    className="touch-toolbar-action-btn"
-                    aria-label="Rotate Y"
-                    title="Rotate selection around Y axis"
-                    aria-disabled={!canRotateSelection || undefined}
-                    onClick={() => {
-                      if (!canRotateSelection) return;
-                      controller?.rotateActiveToolSelection?.(1, 'y');
-                    }}
+                    id={`touch-selector-shape-${item.id}`}
+                    className="touch-radio-btn touch-radio-icon-btn"
+                    aria-label={item.label}
+                    title={item.label}
+                    aria-pressed={activeShape === item.id}
+                    onClick={() => spaceUiStore.setSelectorShape(item.id)}
                   >
-                    <span aria-hidden="true">↻</span>Y
+                    <Icon size={17} aria-hidden={true} />
                   </button>
-                  <button
-                    type="button"
-                    id="touch-selector-rotate-x"
-                    className="touch-toolbar-action-btn"
-                    aria-label="Rotate X"
-                    title="Rotate selection around X axis"
-                    aria-disabled={!canRotateSelection || undefined}
-                    onClick={() => {
-                      if (!canRotateSelection) return;
-                      controller?.rotateActiveToolSelection?.(1, 'x');
-                    }}
-                  >
-                    <span aria-hidden="true">↻</span>X
-                  </button>
-                  <button
-                    type="button"
-                    id="touch-selector-confirm"
-                    className="touch-toolbar-action-btn is-confirm"
-                    aria-label={selector.canModify ? 'Confirm selection actions' : 'Confirm selection'}
-                    title={selector.canModify ? 'Confirm selection and open actions' : 'Confirm selection'}
-                    onClick={() => {
-                      if (selector.canModify) {
-                        spaceUiStore.showSelectorContextMenu({ actionsOnly: true });
-                      } else if (canSelectAll) {
-                        controller?.selectAllSelectionBlocks?.();
-                      } else {
-                        controller?.performPrimaryAction?.();
-                      }
-                    }}
-                  >
-                    <LiaCheckSolid size={16} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    id="touch-selector-clear"
-                    className="touch-toolbar-action-btn is-danger"
-                    aria-label="Clear selection"
-                    title="Clear selection"
-                    onClick={() => controller?.clearSelection?.()}
-                  >
-                    <LiaTimesSolid size={16} aria-hidden="true" />
-                  </button>
-                </div>
-              </>
-            ) : null}
+                );
+              })}
+            </div>
+            <span role="separator" aria-orientation="vertical" className="touch-toolbar-sep" />
+            <div
+              id="touch-selector-morph-group"
+              className="touch-toolbar-group"
+              role="group"
+              aria-label="Selection transform"
+            >
+              <button
+                type="button"
+                id="touch-selector-rotate-y"
+                className="touch-toolbar-action-btn"
+                aria-label="Rotate Y"
+                title="Rotate selection around Y axis"
+                aria-disabled={!canRotateSelection || undefined}
+                onClick={() => {
+                  if (!canRotateSelection) return;
+                  controller?.rotateActiveToolSelection?.(1, 'y');
+                }}
+              >
+                <span aria-hidden="true">↻</span>Y
+              </button>
+              <button
+                type="button"
+                id="touch-selector-rotate-x"
+                className="touch-toolbar-action-btn"
+                aria-label="Rotate X"
+                title="Rotate selection around X axis"
+                aria-disabled={!canRotateSelection || undefined}
+                onClick={() => {
+                  if (!canRotateSelection) return;
+                  controller?.rotateActiveToolSelection?.(1, 'x');
+                }}
+              >
+                <span aria-hidden="true">↻</span>X
+              </button>
+              <button
+                type="button"
+                id="touch-selector-confirm"
+                className="touch-toolbar-action-btn is-confirm"
+                aria-label={selector.canModify ? 'Confirm selection actions' : 'Confirm selection'}
+                title={selector.canModify ? 'Confirm selection and open actions' : 'Confirm selection'}
+                onClick={() => {
+                  if (selector.canModify) {
+                    spaceUiStore.showSelectorContextMenu({ actionsOnly: true });
+                  } else if (canSelectAll) {
+                    controller?.selectAllSelectionBlocks?.();
+                  } else {
+                    controller?.performPrimaryAction?.();
+                  }
+                }}
+              >
+                <LiaCheckSolid size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                id="touch-selector-clear"
+                className="touch-toolbar-action-btn is-danger"
+                aria-label="Clear selection"
+                title="Clear selection"
+                onClick={() => controller?.clearSelection?.()}
+              >
+                <LiaTimesSolid size={16} aria-hidden="true" />
+              </button>
+            </div>
           </>
         ) : null}
 
         {activeTool === SpecialTool.HAMMER ? (
           <>
-            {renderGridRadioGroup(
-              'Hammer voxel grid',
-              hammerMicro,
-              () => { controller?.toggleHammerMicroMode?.(); },
-              hammerPlacementActive,
-            )}
-            <span role="separator" aria-orientation="vertical" className="touch-toolbar-sep" />
             {renderActiveHammerItemControl()}
             {!hammerPlacementActive ? (
               <>
@@ -1045,21 +1057,7 @@ function ToolContextToolbar({
           </>
         ) : null}
 
-        {activeTool === SpecialTool.BRUSH ? (
-          <>
-            {renderGridRadioGroup(
-              'Brush voxel grid',
-              brushMicro,
-              () => { controller?.toggleBrushMicroMode?.(); },
-            )}
-            <span role="separator" aria-orientation="vertical" className="touch-toolbar-sep" />
-            {renderActiveColorControl()}
-          </>
-        ) : null}
-
-        {(activeTool === SpecialTool.SHOVEL || activeTool === SpecialTool.SPOON)
-          ? renderActiveColorControl()
-          : null}
+        {showsActiveColor ? renderActiveColorControl() : null}
 
         {activeTool === SpecialTool.MODELING && hasModelingSelection ? (
           <div
@@ -1247,8 +1245,6 @@ export function TouchControls() {
           activeTool={activeTool}
           controller={controller}
           selector={state.selector}
-          brushMicro={state.brushMicro}
-          hammerMicro={state.hammerMicro}
           hammerPlacementActive={state.hammerPlacementActive}
           modelingView={state.modelingView}
           mobileModelingPropsOpen={state.mobileModelingPropsOpen}
@@ -1266,6 +1262,16 @@ export function TouchControls() {
       </div>
 
       <div className="touch-right-cluster">
+        {showContextToolbar ? (
+          <TouchGridRadioGroup
+            activeTool={activeTool}
+            controller={controller}
+            selectorMicro={state.selector.micro}
+            brushMicro={state.brushMicro}
+            hammerMicro={state.hammerMicro}
+            hammerPlacementActive={state.hammerPlacementActive}
+          />
+        ) : null}
         <div className="touch-primary-pad">
           <button
             type="button"

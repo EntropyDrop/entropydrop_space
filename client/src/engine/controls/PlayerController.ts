@@ -2869,11 +2869,7 @@ export class PlayerController {
 
     if (blocks.length > BULK_EDIT_THRESHOLD) {
       const started = this.startLargeChildCreation(contraption, nodeId, blocks);
-      if (started) {
-        contraption.clearSubtreeHighlight?.();
-        this.selectedBlockSelection = null;
-        this.selectorRange = null;
-      }
+      if (started) this.clearSelection();
       return started;
     }
     const result = this.performBasicAction({
@@ -2883,8 +2879,7 @@ export class PlayerController {
     });
     const child = result.child;
     if (child) {
-      contraption.clearSubtreeHighlight();
-      this.selectedBlockSelection = null;
+      this.clearSelection();
       this.selectorLevel = { contraption, nodeId }; // Keep level active so another region can be box-selected immediately.
       this.sound?.playAssemblyClack?.();
       if (this.ui) {
@@ -3387,7 +3382,7 @@ export class PlayerController {
         ? this.finishWorldSelectionCopy(rawBlocks, itemCapture, cut)
         : this.finishBlockSetCopy(rawBlocks, `world selection (${rawBlocks.length} voxels)`)
     });
-    if (started && !itemCapture) manager.clearSelection?.();
+    if (started && !itemCapture) this.clearSelection();
     return started;
   }
 
@@ -3410,11 +3405,7 @@ export class PlayerController {
       }
       if (blocks.length > BULK_EDIT_THRESHOLD) {
         const started = this.startLargeEntityBlockSetCopy(blocks, `${blocks.length} blocks of [${nodeId}]`);
-        if (started) {
-          contraption.clearSubtreeHighlight?.();
-          this.selectedBlockSelection = null;
-          this.selectorRange = null;
-        }
+        if (started) this.clearSelection();
         return started;
       }
       const minX = Math.min(...blocks.map(b => b.localX));
@@ -3446,10 +3437,7 @@ export class PlayerController {
       if (blocks.length > 0) {
         if (blocks.length > BULK_EDIT_THRESHOLD) {
           const started = this.startLargeEntityBlockSetCopy(blocks, `subtree [${rootId}] (${blocks.length} blocks)`);
-          if (started) {
-            contraption.clearSubtreeHighlight?.();
-            this.selectedSubtree = null;
-          }
+          if (started) this.clearSelection();
           return started;
         }
         const minX = Math.min(...blocks.map(b => b.localX));
@@ -4081,7 +4069,7 @@ export class PlayerController {
         },
         finish: () => this.finishWorldSelectionDelete(removedStandard, removedMicro)
       });
-      if (started) manager.clearSelection?.();
+      if (started) this.clearSelection();
       return started;
     }
 
@@ -4139,7 +4127,7 @@ export class PlayerController {
         },
         finish: () => this.finishWorldSelectionDelete(0, removedMicro)
       });
-      if (started) manager.clearSelection?.();
+      if (started) this.clearSelection();
       return started;
     }
 
@@ -4185,7 +4173,7 @@ export class PlayerController {
       },
       finish: () => this.finishWorldSelectionDelete(removedStandard, removedMicro)
     });
-    if (started) manager.clearSelection?.();
+    if (started) this.clearSelection();
     return started;
   }
 
@@ -4308,7 +4296,7 @@ export class PlayerController {
           this.ui?.showToast?.(`Filled ${parts.join(' + ') || '0 voxels'} with ${colorToHex(color)}`);
         }
       });
-      if (started) manager.clearSelection?.();
+      if (started) this.clearSelection();
       return started;
     }
 
@@ -4352,7 +4340,7 @@ export class PlayerController {
         this.ui?.showToast?.(`Filled ${placedStandard} blocks with ${colorToHex(color)}`);
       }
     });
-    if (started) manager.clearSelection?.();
+    if (started) this.clearSelection();
     return started;
   }
 
@@ -4432,7 +4420,7 @@ export class PlayerController {
           this.ui?.showToast?.(`Recolored ${parts.join(' + ') || '0 voxels'} to ${colorToHex(color)}`);
         }
       });
-      if (started) manager.clearSelection?.();
+      if (started) this.clearSelection();
       return started;
     }
 
@@ -4479,7 +4467,7 @@ export class PlayerController {
         this.ui?.showToast?.(`Recolored ${paintedStandard} blocks to ${colorToHex(color)}`);
       }
     });
-    if (started) manager.clearSelection?.();
+    if (started) this.clearSelection();
     return started;
   }
 
@@ -4529,10 +4517,7 @@ export class PlayerController {
         action: 'delete',
         selection: { kind: 'entity-blocks', contraption, nodeId, blocks }
       });
-      contraption.clearSubtreeHighlight?.();
-      this.selectedBlockSelection = null;
-      this.selectorLevel = null;
-      this.selectorRange = null;
+      this.clearSelection();
       if (result.ok) {
         const kind = (result.removed ?? 0) > 1
           ? 'bulk'
@@ -4666,6 +4651,7 @@ export class PlayerController {
     // The shared selection command resolves the manager's current box/sparse cells
     // and executes the same world voxel commands available to entity programs.
     const result = this.performBasicAction({ domain: ActionDomain.SELECTION, action: 'delete' });
+    this.clearSelection();
     const removedBlocks = result.standard || 0;
     const removedMicros = result.micro || 0;
     if (result.ok) {
@@ -4769,11 +4755,7 @@ export class PlayerController {
 
       if (!result.ok) return;
 
-      contraption.clearSubtreeHighlight?.();
-      this.selectedBlockSelection = null;
-      this.selectorLevel = null;
-      this.selectorRange = null;
-      this.updateSelectionAxisGizmo();
+      this.clearSelection();
       this.sound?.playBlockPlace?.();
       if (this.ui) {
         const addedCount = result.added || 0;
@@ -4814,6 +4796,7 @@ export class PlayerController {
       color,
       options: { color, materialId }
     });
+    this.clearSelection();
 
     if (result.ok && (result.placed || 0) > 0) {
       this.sound?.playBlockPlace?.();
@@ -4869,8 +4852,8 @@ export class PlayerController {
         color,
         options: { color, materialId }
       });
-      contraption.clearSubtreeHighlight?.();
-      this.selectedBlockSelection = null;
+      if (result.reason === 'entity_not_stopped') return;
+      this.clearSelection();
       if (result.ok) {
         this.sound?.playBlockPlace?.();
         this.ui?.showToast?.(`Recolored ${result.painted || targetBlocks.length} blocks on [${nodeId}] to ${colorToHex(color)}`);
@@ -4888,8 +4871,8 @@ export class PlayerController {
         color,
         options: { color, materialId, ...(fromColor !== undefined ? { fromColor } : {}) }
       });
-      contraption.clearSubtreeHighlight?.();
-      this.selectedSubtree = null;
+      if (result.reason === 'entity_not_stopped') return;
+      this.clearSelection();
       if (result.ok) {
         this.sound?.playBlockPlace?.();
         this.ui?.showToast?.(`Recolored component [${rootId}] to ${colorToHex(color)}`);
@@ -4928,6 +4911,7 @@ export class PlayerController {
       color,
       options: { color, materialId, ...(fromColor !== undefined ? { fromColor } : {}) }
     });
+    this.clearSelection();
 
     if (result.ok && (result.painted || 0) > 0) {
       this.sound?.playBlockPlace?.();
@@ -7230,7 +7214,7 @@ export class PlayerController {
       },
       finish: () => this.finishPreparedWorldAssembly(rawBlocks, origin, finalMode, customOptions, liftedDecorations)
     });
-    if (started) manager.clearSelection?.();
+    if (started) this.clearSelection();
     return started;
   }
 
@@ -7256,7 +7240,7 @@ export class PlayerController {
           true,
           selection.cells
         );
-        if (started) this.contraptions.clearChildSelection?.();
+        if (started) this.clearSelection();
         return started;
       }
       const actionResult = this.performBasicAction({
@@ -7266,11 +7250,14 @@ export class PlayerController {
       const result = actionResult.child
         ? { child: actionResult.child, contraption: actionResult.contraption }
         : null;
-      if (result && this.ui) {
-        this.ui.showToast(`Sub-contraption ${result.child.id} assembled · control it via self.child('${result.child.id}')`);
-        this.ui.renderComponentTree();
-        this.ui.renderCodeTabs();
-        this.ui.updateInspectorProperties(result.child.id);
+      if (result) {
+        this.clearSelection();
+        if (this.ui) {
+          this.ui.showToast(`Sub-contraption ${result.child.id} assembled · control it via self.child('${result.child.id}')`);
+          this.ui.renderComponentTree();
+          this.ui.renderCodeTabs();
+          this.ui.updateInspectorProperties(result.child.id);
+        }
       }
       return result?.child || null;
     }
@@ -7284,6 +7271,9 @@ export class PlayerController {
       mode,
       options: assemblyOptions
     });
+    if (actionResult.reason !== 'invalid_mode' && actionResult.reason !== 'no_selection') {
+      this.clearSelection();
+    }
     const contraption = actionResult.entity;
     if (contraption) this.showAssemblyToast(contraption);
     return contraption || null;

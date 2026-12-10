@@ -345,6 +345,27 @@
   grid-auto-columns: minmax(var(--touch-radio-w), 1fr);
 }
 
+.touch-right-grid-radio {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  inline-size: calc(var(--touch-btn-w) * 2 + var(--touch-pad-gap));
+  box-sizing: border-box;
+  padding: 2px;
+  pointer-events: auto;
+  touch-action: manipulation;
+  background: rgba(12, 16, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--card-shadow);
+}
+
+.touch-right-grid-radio .touch-radio-btn {
+  min-inline-size: 0;
+  inline-size: 100%;
+  padding: 4px 6px;
+}
+
 .touch-shape-radio,
 .touch-toolbar-group {
   grid-auto-columns: minmax(var(--touch-tool-btn-size), 1fr);

@@ -166,20 +166,27 @@ test('KeyF and KeyP work on micro selections with active color', () => {
   controller._activeTool = SpecialTool.SELECTOR;
   controller.selectedColor = 0xabcdef;
 
+  const selectMicroBox = () => {
+    manager.microBounds = { minX: 80, minY: 400, minZ: 80, maxX: 81, maxY: 401, maxZ: 81 };
+    manager.selectionBoxConfirmed = true;
+    manager.microSelection = manager.materializeMicroBox(80, 400, 80, 81, 401, 81);
+  };
+
   // Select micro box covering 8 microblocks at y=400 (air): (80, 400, 80) to (81, 401, 81)
-  manager.microBounds = { minX: 80, minY: 400, minZ: 80, maxX: 81, maxY: 401, maxZ: 81 };
-  manager.selectionBoxConfirmed = true;
-  manager.microSelection = manager.materializeMicroBox(80, 400, 80, 81, 401, 81);
+  selectMicroBox();
   assert.equal(controller.hasActiveSelection(), true);
 
-  // Press KeyF -> fills micro blocks with 0xabcdef
+  // Press KeyF -> fills micro blocks with 0xabcdef and clears selection
   controller.handleKeyDown({ code: 'KeyF', preventDefault() {} } as any);
+  assert.equal(controller.hasActiveSelection(), false);
   assert.equal(world.getMicroBlock(80, 400, 80)?.color, 0xabcdef);
   assert.equal(world.getMicroBlock(81, 401, 81)?.color, 0xabcdef);
 
-  // Change color to 0x123456 and press KeyP -> recolors micro blocks
+  // Re-select, change color to 0x123456 and press KeyP -> recolors micro blocks and clears selection
+  selectMicroBox();
   controller.selectedColor = 0x123456;
   controller.handleKeyDown({ code: 'KeyP', preventDefault() {} } as any);
+  assert.equal(controller.hasActiveSelection(), false);
   assert.equal(world.getMicroBlock(80, 400, 80)?.color, 0x123456);
   assert.equal(world.getMicroBlock(81, 401, 81)?.color, 0x123456);
 });

@@ -127,7 +127,7 @@ export class TerrainDecorationMeshes {
     }
     if (!this.outline) {
       this.outline = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
-        new THREE.LineBasicNodeMaterial({ color: 0x5cff5c, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
+        new THREE.LineBasicNodeMaterial({ color: 0x5cff5c, transparent: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
       this.outline.name = 'TerrainDecorationSelection';
       this.outline.renderOrder = 95;
       hookSceneMaterials(this.outline);

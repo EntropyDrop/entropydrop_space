@@ -50,8 +50,10 @@ test('world A/B fill samples a linear gradient and applies the palette material'
 
   controller.fillSelectionBlocks();
 
-  assert.deepEqual(commands.map(command => command.color), [0x000000, 0x808080, 0xffffff]);
-  assert.deepEqual(commands.map(command => command.options.materialId), [1, 1, 1]);
+  const placeCommands = commands.filter(command => command.action === 'place-standard');
+  assert.deepEqual(placeCommands.map(command => command.color), [0x000000, 0x808080, 0xffffff]);
+  assert.deepEqual(placeCommands.map(command => command.options.materialId), [1, 1, 1]);
+  assert.equal(commands.some(command => command.domain === 'selection' && command.action === 'clear'), true);
 });
 
 test('entity A/B paint uses a gradient while select-all uses only its first stop', () => {

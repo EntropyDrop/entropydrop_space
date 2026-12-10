@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three/webgpu';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { DecorationBatchMesh } from '@entropydrop/space-engine/contraption/DecorationMeshes.ts';
-import { ModelingTool, MODELING_DIMENSIONS_STORAGE_KEY } from '../src/engine/controls/ModelingTool.ts';
+import { DEFAULT_MODELING_DIMENSIONS, ModelingTool } from '../src/engine/controls/ModelingTool.ts';
 import { DecorationOwnershipLink } from '../src/engine/render/DecorationOwnershipLink.ts';
 import { getInventoryPreviewBlocks } from '../src/engine/render/SceneRenderer.ts';
 import { TransformGizmo, transformAxis, transformScreenPoint, transformViewCamera, type TransformHandle } from '../src/engine/render/TransformGizmo.ts';
@@ -482,92 +482,57 @@ function aimAtSurface(f: ReturnType<typeof creationFixture>, tool = f.tool) {
   return tool.placement!.value;
 }
 
-test('placements start at half a meter and reuse the last committed dimensions after recreating the tool', t => {
+test('placements always start at the default half-meter cube without persisting previous sizes', t => {
   const storage = mockSizeStorage(t);
+  storage.set('space_modeling_dimensions', '[12,0.5,0.5]');
   const f = creationFixture();
-  let restored: ModelingTool | null = null;
+  let recreated: ModelingTool | null = null;
   try {
-    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5]);
+    assert.deepEqual(aimAtSurface(f).scale, [...DEFAULT_MODELING_DIMENSIONS]);
     assert.ok(new THREE.Vector3().fromArray(f.tool.placement!.value.position!).distanceTo(new THREE.Vector3(0, 0.25, 0)) < 1e-8);
-    assert.equal(f.tool.change({ scale: [2, 0.125, 0.75] }), true);
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), '[2,0.125,0.75]');
-    assert.deepEqual(aimAtSurface(f).scale, [2, 0.125, 0.75]);
-    assert.ok(new THREE.Vector3().fromArray(f.tool.placement!.value.position!).distanceTo(new THREE.Vector3(0, 0.0625, 0)) < 1e-8);
-    f.tool.deactivate();
-    restored = new ModelingTool(f.controller);
-    assert.deepEqual(aimAtSurface(f, restored).scale, [2, 0.125, 0.75]);
-    assert.equal(restored.beginCreation(), true);
-    assert.equal(restored.endCreation(), true);
-    assert.deepEqual(restored.getSelection()!.value.scale, [2, 0.125, 0.75]);
-    assert.ok(new THREE.Vector3().fromArray(restored.getSelection()!.value.position!).distanceTo(new THREE.Vector3(0, 0.0625, 0)) < 1e-8);
-  } finally { restored?.deactivate(); f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
-});
 
-test('size memory follows drag commits and undo/redo, and ignores cancelled, invalid and read-only edits', t => {
-  const storage = mockSizeStorage(t);
-  const f = creationFixture();
-  try {
+    assert.equal(f.tool.change({ scale: [2, 0.125, 0.75] }), true);
+    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5], 'numeric edits do not alter default placement size');
+    assert.ok(new THREE.Vector3().fromArray(f.tool.placement!.value.position!).distanceTo(new THREE.Vector3(0, 0.25, 0)) < 1e-8);
+
     const delta = f.screenDelta('x', 0.5);
     f.tool.beginDrag(f.handle('scale', 'x'), { clientX: 0, clientY: 0 });
     f.tool.updateDrag({ clientX: 0, clientY: 0, movementX: delta.x, movementY: delta.y });
-    assert.equal(storage.has(MODELING_DIMENSIONS_STORAGE_KEY), false, 'preview is not remembered');
-    f.tool.cancelDrag();
-    assert.equal(storage.has(MODELING_DIMENSIONS_STORAGE_KEY), false);
-    f.tool.beginDrag(f.handle('scale', 'x'), { clientX: 0, clientY: 0 });
-    f.tool.updateDrag({ clientX: 0, clientY: 0, movementX: delta.x, movementY: delta.y });
     assert.equal(f.tool.endDrag(), true);
-    const size = f.tool.getSelection()!.value.scale!;
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(size));
+    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5], 'scale drag does not alter default placement size');
+
     assert.equal(f.tool.undo(), true);
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), '[1,1,1]');
-    assert.equal(f.tool.undo(true), true);
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(size));
-    assert.equal(f.tool.change({ scale: [-1, 1, 1] }), false);
-    f.entity.serverCanEdit = false;
-    assert.equal(f.tool.change({ scale: [3, 3, 3] }), false);
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(size));
-    f.entity.serverCanEdit = true;
-    f.tool.remove();
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(size), 'deletion retains the last dimensions');
-  } finally { f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
+    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5], 'undo does not alter default placement size');
+
+    f.tool.deactivate();
+    recreated = new ModelingTool(f.controller);
+    assert.deepEqual(aimAtSurface(f, recreated).scale, [0.5, 0.5, 0.5], 'stale storage dimensions are ignored');
+    assert.equal(recreated.beginCreation(), true);
+    assert.equal(recreated.endCreation(), true);
+    assert.deepEqual(recreated.getSelection()!.value.scale, [0.5, 0.5, 0.5]);
+    assert.ok(new THREE.Vector3().fromArray(recreated.getSelection()!.value.position!).distanceTo(new THREE.Vector3(0, 0.25, 0)) < 1e-8);
+    assert.equal(storage.get('space_modeling_dimensions'), '[12,0.5,0.5]', 'modeling does not write dimension preferences');
+  } finally { recreated?.deactivate(); f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
 });
 
-test('drawing remembers the committed footprint and thickness rather than a cancelled preview', t => {
-  const storage = mockSizeStorage(t);
+test('drawing creates the dragged dimensions for that block while the next placement resets to default', () => {
   const f = creationFixture();
   try {
     aimAtSurface(f);
     f.tool.beginCreation();
     const delta = f.deltaFor(2, 3);
     f.tool.updateCreation({ clientX: 0, clientY: 0, movementX: delta.x, movementY: delta.y });
-    assert.equal(storage.has(MODELING_DIMENSIONS_STORAGE_KEY), false);
-    const dimensions = [...f.tool.creationDimensions!];
-    f.tool.endCreation();
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(dimensions));
-    assert.deepEqual(aimAtSurface(f).scale, dimensions);
+    assert.equal(f.tool.creationDimensions![1], 0.5);
+    f.tool.creationWheel({ deltaY: -1 });
+    assert.equal(f.tool.creationDimensions![1], 0.75);
+    assert.equal(f.tool.endCreation(), true);
+    assert.ok(new THREE.Vector3().fromArray(f.tool.getSelection()!.value.scale!).distanceTo(new THREE.Vector3(2, 0.75, 3)) < 1e-8);
+
+    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5], 'next placement resets to 0.5m cube');
     f.tool.beginCreation();
     f.tool.updateCreation({ clientX: 0, clientY: 0, movementX: delta.x, movementY: delta.y });
-    assert.equal(f.tool.creationDimensions![1], dimensions[1], 'drawing inherits the remembered thickness');
-    f.tool.creationWheel({ deltaY: -1 });
+    assert.equal(f.tool.creationDimensions![1], 0.5, 'next drag starts from default thickness');
     f.tool.cancelDrag();
-    assert.equal(storage.get(MODELING_DIMENSIONS_STORAGE_KEY), JSON.stringify(dimensions));
-  } finally { f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
-});
-
-test('invalid persisted dimensions and blocked browser storage keep creation usable', t => {
-  const storage = mockSizeStorage(t);
-  for (const invalid of ['broken JSON', 'null', '{}', '[]', '[0,1,1]', '[1e100,1,1]', '[null,1,1]']) {
-    storage.set(MODELING_DIMENSIONS_STORAGE_KEY, invalid);
-    const f = creationFixture();
-    try { assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5], invalid); }
-    finally { f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
-  }
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('Storage blocked'); } });
-  const f = creationFixture();
-  try {
-    assert.deepEqual(aimAtSurface(f).scale, [0.5, 0.5, 0.5]);
-    assert.equal(f.tool.change({ scale: [0.25, 0.125, 0.75] }), true);
-    assert.deepEqual(aimAtSurface(f).scale, [0.25, 0.125, 0.75], 'in-memory size survives failed writes');
   } finally { f.tool.deactivate(); f.entity.dispose(); setTorusViewCorrection(null); }
 });
 
@@ -849,4 +814,21 @@ test('presentation includes decoration TRS while placement geometry keeps its ph
   assert.deepEqual(visual[1].center.toArray(), [5, 0, 0]);
   assert.deepEqual(requireValue(visual[1].scale).toArray(), [2, 0.1, 1]);
   assert.ok(requireValue(visual[1].quaternion).angleTo(new THREE.Quaternion().fromArray(slot.decorations[0].rotation)) < 1e-9);
+});
+
+test('TransformGizmo renders in the post-sky transparent overlay queue so arms outside blocks stay visible', () => {
+  const gizmo = new TransformGizmo({ name: 'OverlayVisibilityCheck' });
+  try {
+    assert.ok(gizmo.group.children.length > 0);
+    for (const child of gizmo.group.children) {
+      const mesh = child as THREE.Mesh;
+      const material = mesh.material as THREE.MeshBasicNodeMaterial;
+      assert.equal(material.transparent, true, 'gizmo handles must render in the transparent queue after the sky dome');
+      assert.equal(material.depthTest, false);
+      assert.equal(material.depthWrite, false);
+      assert.equal(mesh.renderOrder, 100);
+    }
+  } finally {
+    gizmo.dispose();
+  }
 });

@@ -389,8 +389,8 @@ test('TouchControls renders contextual radio groups for Selector, Hammer, Brush,
     mobileMenuOpen: false,
   });
   const selectorIdle = renderToStaticMarkup(React.createElement(TouchControls));
-  assert.match(selectorIdle, /id="touch-tool-toolbar"[^>]*role="toolbar"/);
-  assert.match(selectorIdle, /id="touch-grid-radio-group"/);
+  assert.doesNotMatch(selectorIdle, /id="touch-tool-toolbar"/, 'idle Selector leaves center viewport completely clear');
+  assert.match(selectorIdle, /class="touch-right-cluster"[\s\S]*id="touch-grid-radio-group"[\s\S]*class="touch-primary-pad"/);
   assert.match(selectorIdle, /id="touch-grid-std"[^>]*aria-pressed="true"/);
   assert.match(selectorIdle, /id="touch-grid-micro"[^>]*aria-pressed="false"/);
   assert.doesNotMatch(selectorIdle, /id="touch-selector-shape-group"/);
@@ -446,10 +446,13 @@ test('TouchControls renders contextual radio groups for Selector, Hammer, Brush,
     selectedInventoryIndex: 2,
   });
   const hammerIdle = renderToStaticMarkup(React.createElement(TouchControls));
-  const gridIdx = hammerIdle.indexOf('id="touch-grid-radio-group"');
   const itemIdx = hammerIdle.indexOf('id="touch-hammer-active-item-group"');
   const rotateIdx = hammerIdle.indexOf('id="touch-hammer-rotate-group"');
-  assert.ok(gridIdx >= 0 && itemIdx > gridIdx && rotateIdx > itemIdx, 'selected Hammer item sits in the middle between STD/MICRO and rotate controls');
+  const rightClusterIdx = hammerIdle.indexOf('class="touch-right-cluster"');
+  const gridIdx = hammerIdle.indexOf('id="touch-grid-radio-group"');
+  const lmbIdx = hammerIdle.indexOf('id="touch-primary-action"');
+  assert.ok(itemIdx >= 0 && rotateIdx > itemIdx, 'selected Hammer item appears alongside rotate controls');
+  assert.ok(rightClusterIdx >= 0 && gridIdx > rightClusterIdx && lmbIdx > gridIdx, 'STD/MICRO sits above LMB inside the right cluster');
   assert.match(hammerIdle, /id="touch-hammer-active-item-btn"[^>]*aria-label="Selected item Slot 3: Arch, open backpack to choose another"/);
   assert.match(hammerIdle, /class="touch-hammer-item-name">Arch</);
   assert.doesNotMatch(hammerIdle, />Rover</, 'mobile Hammer row shows only the currently selected item');

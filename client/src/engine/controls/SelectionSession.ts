@@ -73,8 +73,9 @@ export class SelectionSession {
     this.host.sceneRenderer?.clearFocusBlockGuide?.();
     this.host.sceneRenderer?.clearSelectionAxisGizmo?.();
     if (this.host.sceneRenderer && this.host.contraptions) {
-      this.host.sceneRenderer.updateSelectionHologram(null, null, null);
+      this.host.sceneRenderer.updateSelectionHologram?.(null, null, null);
     }
+    this.host.ui?.updateToolPanelMode?.();
     return result;
   }
 

@@ -1326,7 +1326,7 @@ export class Contraption {
         && object.userData.decorationId === selection.decorationId) as THREE.Mesh | undefined;
       if (!mesh) continue;
       const outline = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry),
-        new THREE.LineBasicNodeMaterial({ color: 0x5cff5c, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
+        new THREE.LineBasicNodeMaterial({ color: 0x5cff5c, transparent: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
       outline.name = 'DecorationSelection';
       outline.position.copy(mesh.position);
       outline.quaternion.copy(mesh.quaternion);
