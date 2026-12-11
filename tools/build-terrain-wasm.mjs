@@ -7,7 +7,7 @@ let binary;
 const { error, stderr } = await asc.main([
   'engine/wasm/terrain.ts', '--baseDir', root, '--outFile', 'terrain.wasm',
   '--optimizeLevel', '3', '--shrinkLevel', '0', '--runtime', 'stub',
-  '--initialMemory', '1', '--maximumMemory', '512', '--noAssert',
+  '--enable', 'simd', '--initialMemory', '1', '--maximumMemory', '512', '--noAssert',
 ], { writeFile: (_path, contents) => { binary = Buffer.from(contents); } });
 if (error) throw new Error(stderr.toString());
 const module = new WebAssembly.Module(binary);

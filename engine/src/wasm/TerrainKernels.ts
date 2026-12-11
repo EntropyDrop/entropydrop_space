@@ -153,7 +153,14 @@ export class TerrainKernels {
 
   meshStandardChunk(chunk: Chunk, neighbors: Uint16Array, minY: number, maxY: number, linear: Float64Array) {
     this.cursor = 65536;
-    const blocks = this.copy(chunk.blocks), colors = this.copy(chunk.colors), materials = this.copy(chunk.materials);
+    const lowY = Math.max(0, minY - 1), highY = Math.min(255, maxY + 1);
+    const lowCell = lowY * 256, highCell = (highY + 1) * 256;
+    const minCell = minY * 256, maxCell = (maxY + 1) * 256;
+    const blocks = this.alloc(65536), colors = this.alloc(65536 * 4), materials = this.alloc(65536);
+    const initialBuffer = this.exports.memory.buffer;
+    new Uint8Array(initialBuffer, blocks + lowCell, highCell - lowCell).set(chunk.blocks.subarray(lowCell, highCell));
+    new Uint32Array(initialBuffer, colors + minCell * 4, maxCell - minCell).set(chunk.colors.subarray(minCell, maxCell));
+    new Uint8Array(initialBuffer, materials + lowCell, highCell - lowCell).set(chunk.materials.subarray(lowCell, highCell));
     const halo = this.copy(neighbors), lookup = this.copy(linear);
     const faces = this.alloc(6 * 256 * (maxY - minY + 1) * 32), table = this.alloc(32768 * 16), counts = this.alloc(12);
     const faceCount = this.exports.standardFaces(blocks, colors, materials, halo, minY, maxY, faces, table, counts);

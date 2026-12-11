@@ -27,7 +27,7 @@ PYTHONPATH=server DATABASE_URL=sqlite:///:memory: python server/tools/benchmark_
 
 Both generated files are committed. `npm run check` recompiles and checks their
 bytes, so production bundlers do not need a native WASM toolchain. The approximately
-13 KB module is compiled once per JS realm; Python caches the compiled module per
+22 KB SIMD128 module is compiled once per JS realm; Python caches the compiled module per
 process and gives each thread its own store. The compiler is development-only.
 
 ## Scope and compatibility
