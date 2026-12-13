@@ -3,13 +3,16 @@ import { bendPoint } from '../torus/TorusWorld.ts';
 
 export const VOXEL_FACE_BLOCK = 16;
 export const VOXEL_VISIBILITY_STRIDE = 12;
-type Faces = { count: number; offset: Uint16Array; span: Uint16Array; direction: Uint8Array };
+type Faces = { count: number; offset: Uint16Array; span: Uint16Array; direction: Uint8Array }
+  | { count: number; records: Uint32Array };
 
 /** Immutable bounds and normal cones for consecutive face blocks. Bounds cover
  * both triangles after bending; the cone encloses both geometric normals of
  * every quad, including coarse quads spanning a curved part of the ring. */
 export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: number,
   project: typeof bendPoint = bendPoint): Generator<void, Float32Array> {
+  const packed = 'records' in faces ? faces.records : null;
+  const attributes = 'records' in faces ? null : faces;
   const result = new Float32Array(Math.ceil(faces.count / VOXEL_FACE_BLOCK) * VOXEL_VISIBILITY_STRIDE);
   const corners = Array.from({ length: 4 }, () => new THREE.Vector3());
   const edge = new THREE.Vector3(), normal = new THREE.Vector3(), reference = new THREE.Vector3();
@@ -20,9 +23,12 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
     let normalCount = 0, sumX = 0, sumY = 0, sumZ = 0, degenerate = false;
     reference.set(0, 0, 0);
     for (let i = first; i < Math.min(faces.count, first + VOXEL_FACE_BLOCK); i++) {
-      const dir = faces.direction[i] & 7, axis = dir >> 1;
-      const x = faces.offset[i * 3] / 8 + originX, y = faces.offset[i * 3 + 1] / 8, z = faces.offset[i * 3 + 2] / 8 + originZ;
-      const w = faces.span[i * 2] / 8, h = faces.span[i * 2 + 1] / 8;
+      const dir = (packed ? packed[i*4+2] >>> 16 : attributes!.direction[i]) & 7, axis = dir >> 1;
+      const x = (packed ? packed[i*4] & 65535 : attributes!.offset[i*3]) / 8 + originX;
+      const y = (packed ? packed[i*4] >>> 16 : attributes!.offset[i*3+1]) / 8;
+      const z = (packed ? packed[i*4+1] & 65535 : attributes!.offset[i*3+2]) / 8 + originZ;
+      const w = (packed ? packed[i*4+1] >>> 16 : attributes!.span[i*2]) / 8;
+      const h = (packed ? packed[i*4+2] & 65535 : attributes!.span[i*2+1]) / 8;
       for (let c = 0; c < 4; c++) {
         let u = c === 1 || c === 2 ? 1 : 0; const v = c >= 2 ? 1 : 0;
         if (!(dir & 1)) u = 1 - u;

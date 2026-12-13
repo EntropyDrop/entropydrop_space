@@ -77,6 +77,22 @@ type Page = { baked: boolean; mesh: VoxelFaceMesh; runs: VoxelFaceMesh[]; entrie
   map: THREE.StorageBufferAttribute; data: THREE.StorageBufferAttribute; release: Set<() => void>;
   releaseMap: Set<(attribute: THREE.StorageBufferAttribute) => void> };
 
+/** Only fading, oversized or non-arena draws need expanded vertex attributes. */
+export function unpackVoxelAttributes(data: Uint32Array, count: number, start = 0) {
+  const offset = new Float32Array(count * 3), span = new Float32Array(count * 2);
+  const direction = new Float32Array(count), emission = new Float32Array(count), color = new Uint8Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const at = (start + i) * 4, a = data[at], b = data[at + 1], c = data[at + 2], rgb = data[at + 3];
+    offset[i * 3] = a & 65535; offset[i * 3 + 1] = a >>> 16; offset[i * 3 + 2] = b & 65535;
+    span[i * 2] = b >>> 16; span[i * 2 + 1] = c & 65535;
+    direction[i] = (c >>> 16) & 255; emission[i] = c >>> 24;
+    color[i * 4] = rgb & 255; color[i * 4 + 1] = (rgb >>> 8) & 255; color[i * 4 + 2] = (rgb >>> 16) & 255; color[i * 4 + 3] = 255;
+  }
+  const arrays = [offset, span, direction, emission, color], sizes = [3, 2, 1, 1, 4];
+  return Object.fromEntries(names.map((name, i) =>
+    [name, new THREE.InstancedBufferAttribute(arrays[i], sizes[i], i === 4)]));
+}
+
 /** Primary store for immutable, settled far faces. Records use 16 bytes instead
  * of 32-byte vertex attributes. Publication is bounded; incomplete/fading draws
  * retain their original attributes. Fully migrated sources release both their
@@ -91,7 +107,6 @@ export class VoxelFaceArena {
   incrementalMapUploads = true;
   private mapPass = 0;
   private sources: VoxelFaceMesh[] = [];
-  private sourceSet = new Set<VoxelFaceMesh>();
   private sourcesDirty = true;
   private ordersDirty = true;
   private maintenanceDirty = true;
@@ -101,7 +116,7 @@ export class VoxelFaceArena {
     if (!event.child.userData.voxelArena) this.sourcesDirty = this.maintenanceDirty = true;
   };
   private groupedSources: VoxelFaceMesh[] = [];
-  private groupedPages: object[] = [];
+  private groupedKeys: object[] = [];
   private groupedOrder: VoxelFaceMesh[] = [];
   private previousGrouping = true;
   readonly pages: Page[] = [];
@@ -491,15 +506,6 @@ export class VoxelFaceArena {
         distance: new Float64Array(blocks), facing: new Uint8Array(blocks), covered: new Uint8Array(blocks),
         sphere: new THREE.Sphere(), view: -1, planeMask: 63 };
       this.stats.blockCacheBytes += cache.distance.byteLength + cache.facing.byteLength + cache.covered.byteLength;
-      // Enclose every block sphere. Whole-entry plane acceptance/rejection can
-      // then avoid repeated plane tests without changing any block decision.
-      const bounds = new THREE.Box3(), point = new THREE.Vector3();
-      for (let at = 0; at + VOXEL_VISIBILITY_STRIDE <= data.length; at += VOXEL_VISIBILITY_STRIDE) {
-        const radius = data[at + 3];
-        bounds.expandByPoint(point.set(data[at] - radius, data[at + 1] - radius, data[at + 2] - radius));
-        bounds.expandByPoint(point.set(data[at] + radius, data[at + 1] + radius, data[at + 2] + radius));
-      }
-      bounds.getBoundingSphere(cache.sphere); cache.sphere.radius += .001;
     }
     if ((cache.clusters?.size ?? 0) !== this.visibilityClusterSize) {
       this.stats.blockCacheBytes -= cache.clusters?.bytes ?? 0;
@@ -511,7 +517,9 @@ export class VoxelFaceArena {
     const hierarchical = this.hierarchicalVisibility && !this.torusBackfaceCulling && !this.visibilityClusterSize
       && data.length === cache.distance.length * VOXEL_VISIBILITY_STRIDE;
     if (hierarchical && !cache.tree) {
-      cache.tree = new VoxelVisibilityTree(data); this.stats.blockCacheBytes += cache.tree.bytes;
+      cache.tree = new VoxelVisibilityTree(data, entry.geometry.userData.voxelTree);
+      delete entry.geometry.userData.voxelTree;
+      this.stats.blockCacheBytes += cache.tree.bytes;
       cache.treeView = -1;
       cache.coveredPrefix = new Uint32Array(cache.covered.length + 1);
       for (let i = 0; i < cache.covered.length; i++) cache.coveredPrefix[i + 1] = cache.coveredPrefix[i] + cache.covered[i];
@@ -551,6 +559,18 @@ export class VoxelFaceArena {
         cache.treeView = this.viewEpoch; cache.treeCoverage = this.coverageEpoch; cache.treeMasked = masked;
       }
       return cache;
+    }
+    // Hierarchical views already carry a root bound from the worker.
+    if (cache.sphere.isEmpty()) {
+      // Enclose every block sphere. Whole-entry plane acceptance/rejection can
+      // then avoid repeated plane tests without changing any block decision.
+      const bounds = new THREE.Box3(), point = new THREE.Vector3();
+      for (let at = 0; at + VOXEL_VISIBILITY_STRIDE <= data.length; at += VOXEL_VISIBILITY_STRIDE) {
+        const radius = data[at + 3];
+        bounds.expandByPoint(point.set(data[at] - radius, data[at + 1] - radius, data[at + 2] - radius));
+        bounds.expandByPoint(point.set(data[at] + radius, data[at + 1] + radius, data[at + 2] + radius));
+      }
+      bounds.getBoundingSphere(cache.sphere); cache.sphere.radius += .001;
     }
     if (cache.view !== this.viewEpoch) {
       const { center, radius } = cache.sphere, distance = center.distanceTo(this.camera);
@@ -791,18 +811,8 @@ export class VoxelFaceArena {
       );
       entry.copied = entry.count;
     }
-    const offset = new Float32Array(entry.count * 3), span = new Float32Array(entry.count * 2);
-    const direction = new Float32Array(entry.count), emission = new Float32Array(entry.count), color = new Uint8Array(entry.count * 4);
-    const data = entry.page.data.array as Uint32Array;
-    for (let i = 0; i < entry.count; i++) {
-      const at = (entry.start + i) * 4, a = data[at], b = data[at + 1], c = data[at + 2], rgb = data[at + 3];
-      offset[i * 3] = a & 65535; offset[i * 3 + 1] = a >>> 16; offset[i * 3 + 2] = b & 65535;
-      span[i * 2] = b >>> 16; span[i * 2 + 1] = c & 65535;
-      direction[i] = (c >>> 16) & 255; emission[i] = c >>> 24;
-      color[i * 4] = rgb & 255; color[i * 4 + 1] = (rgb >>> 8) & 255; color[i * 4 + 2] = (rgb >>> 16) & 255; color[i * 4 + 3] = 255;
-    }
-    const arrays = [offset, span, direction, emission, color], sizes = [3, 2, 1, 1, 4];
-    names.forEach((name, i) => entry.mesh.geometry.setAttribute(name, new THREE.InstancedBufferAttribute(arrays[i], sizes[i], i === 4)));
+    const attributes = unpackVoxelAttributes(entry.page.data.array as Uint32Array, entry.count, entry.start);
+    for (const [name, attribute] of Object.entries(attributes)) entry.mesh.geometry.setAttribute(name, attribute);
     this.root.needsUpdate = true;
   }
   private remove(entry: Entry, restore: boolean) {
@@ -841,6 +851,27 @@ export class VoxelFaceArena {
     return false;
   }
 
+  private updateDrawing(sources: VoxelFaceMesh[]) {
+    const drawing = this.incrementalMaintenance ? this.nextDrawing : sources.filter(mesh => mesh.visible).map(mesh => {
+      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry : mesh;
+    });
+    const materials = this.incrementalMaintenance ? this.nextMaterials
+      : drawing.map(item => 'page' in item ? item.mesh.material : item.material);
+    if (this.incrementalMaintenance) {
+      drawing.length = materials.length = 0;
+      for (const mesh of sources) if (mesh.visible) {
+        const entry = entryOf(mesh);
+        drawing.push(entry && !entry.attributes && !entry.prepacked ? entry : mesh); materials.push(mesh.material);
+      }
+    }
+    const unchanged=!this.visibilityDirty && this.previousGrouping === this.groupPageDraws && drawing.length===this.drawing.length
+      && drawing.every((item,i)=>item===this.drawing[i] && materials[i] === this.drawingMaterials[i]);
+    this.nextDrawing = this.drawing; this.nextMaterials = this.drawingMaterials;
+    this.drawing=drawing; this.drawingMaterials=materials;
+    this.previousGrouping = this.groupPageDraws;
+    return unchanged;
+  }
+
   restoreSources() {
     for (const mesh of this.hidden) mesh.visible = true;
     this.hidden.length = 0;
@@ -855,21 +886,25 @@ export class VoxelFaceArena {
     visibilityOnly = false,
     residentsClean = false,
     maxRefreshSlices = REFRESH_SLICES,
+    cameraOnly = false,
   ) {
     this.stats.mapUploadBytes = 0;
     if (this.sourcesDirty || !this.incrementalMaintenance) {
       this.sources = (this.root.children as VoxelFaceMesh[]).filter(mesh => !mesh.userData.voxelArena).sort((a, b) => a.id - b.id);
-      this.sourceSet = new Set(this.sources); this.sourcesDirty = false; this.ordersDirty = true;
+      this.sourcesDirty = false; this.ordersDirty = true;
       this.stats.sourceListBuilds++;
     }
-    const sources = this.sources, sourceSet = this.sourceSet;
+    const sources = this.sources;
     if (!this.incrementalMaintenance || !visibilityOnly || this.maintenanceDirty || this.hasPendingWork
       || (!residentsClean && this.residentEntryStale())) {
+      cameraOnly = false;
       this.maintenanceDirty = false; this.stats.maintenancePasses++;
       // Original render orders only change hands when the source list does.
       if (this.ordersDirty || !this.incrementalMaintenance) {
         this.ordersDirty = false;
-        for (const [mesh, order] of this.orders) if (!sourceSet.has(mesh)) { mesh.renderOrder = order; this.orders.delete(mesh); }
+        for (const [mesh, order] of this.orders) if (mesh.parent !== this.root || mesh.userData.voxelArena) {
+          mesh.renderOrder = order; this.orders.delete(mesh);
+        }
         for (const mesh of sources) {
           if (!this.orders.has(mesh)) { this.orders.set(mesh, mesh.renderOrder); mesh.renderOrder = mesh.id; }
         }
@@ -963,25 +998,11 @@ export class VoxelFaceArena {
       }
       this.stats.pages = this.pages.length;
     } else this.idle();
-    const drawing = this.incrementalMaintenance ? this.nextDrawing : sources.filter(mesh => mesh.visible).map(mesh => {
-      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry : mesh;
-    });
-    const materials = this.incrementalMaintenance ? this.nextMaterials
-      : drawing.map(item => 'page' in item ? item.mesh.material : item.material);
-    if (this.incrementalMaintenance) {
-      drawing.length = materials.length = 0;
-      for (const mesh of sources) if (mesh.visible) {
-        const entry = entryOf(mesh);
-        drawing.push(entry && !entry.attributes && !entry.prepacked ? entry : mesh); materials.push(mesh.material);
-      }
-    }
-    const unchanged=!this.visibilityDirty && this.previousGrouping === this.groupPageDraws && drawing.length===this.drawing.length
-      && drawing.every((item,i)=>item===this.drawing[i] && materials[i] === this.drawingMaterials[i]);
-    this.nextDrawing = this.drawing; this.nextMaterials = this.drawingMaterials;
-    this.drawing=drawing; this.drawingMaterials=materials;
-    this.previousGrouping = this.groupPageDraws;
-    if(unchanged) {
-      for(const item of drawing) if('page' in item) {item.mesh.visible=false;this.hidden.push(item.mesh);}
+    // A camera-only update changes block selection but keeps source visibility,
+    // materials and page assignments. Reuse the previous ordered source list.
+    const reuse = cameraOnly && this.visibilityDirty && this.previousGrouping === this.groupPageDraws;
+    if (!reuse && this.updateDrawing(sources)) {
+      for(const item of this.drawing) if('page' in item) {item.mesh.visible=false;this.hidden.push(item.mesh);}
       return;
     }
     this.visibilityDirty = false;
@@ -1001,13 +1022,17 @@ export class VoxelFaceArena {
     let hasMasked = false;
     let lastPage: Page | null = null, run: VoxelFaceMesh | null = null;
     let lastMaterial: THREE.Material | null = null;
-    const pageFor = (mesh: VoxelFaceMesh) => {
-      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry.page : mesh;
+    // Both storage page and mask pipeline must match to share a draw.
+    // Use two stable keys per page, retaining the same spatial dependencies.
+    const groupKey = (mesh: VoxelFaceMesh) => {
+      const entry = entryOf(mesh);
+      if (!entry || entry.attributes || entry.prepacked) return mesh;
+      return mesh.material === mesh.userData.maskedMaterial ? entry.page.mesh : entry.page;
     };
-    if (this.groupPageDraws && (sources.length !== this.groupedSources.length
-      || sources.some((mesh, i) => mesh !== this.groupedSources[i] || pageFor(mesh) !== this.groupedPages[i]))) {
-      this.groupedSources = sources; this.groupedPages = sources.map(pageFor);
-      this.groupedOrder = orderVoxelPages(sources, pageFor, mesh => mesh.userData.voxelTile);
+    if (!reuse && this.groupPageDraws && (sources.length !== this.groupedSources.length
+      || sources.some((mesh, i) => mesh !== this.groupedSources[i] || groupKey(mesh) !== this.groupedKeys[i]))) {
+      this.groupedSources = sources; this.groupedKeys = sources.map(groupKey);
+      this.groupedOrder = orderVoxelPages(sources, groupKey, mesh => mesh.userData.voxelTile);
     }
     const drawSources = this.groupPageDraws ? this.groupedOrder : sources;
     const ordered = this.groupPageDraws && drawSources.some(mesh => mesh.userData.voxelTile !== undefined);
@@ -1111,7 +1136,7 @@ export class VoxelFaceArena {
     for (const page of [...this.pages]) this.disposePage(page);
     for (const [mesh, order] of this.orders) mesh.renderOrder = order;
     this.orders.clear(); this.root.needsUpdate = true;
-    this.sources = []; this.sourceSet.clear(); this.sourcesDirty = this.maintenanceDirty = true;
+    this.sources = []; this.sourcesDirty = this.maintenanceDirty = true;
     this.stream = []; this.streamCounts = []; this.staleEpoch = -1; this.refreshPending = 0;
     this.ordersDirty = true;
     this.surfaceProxies = new WeakMap();

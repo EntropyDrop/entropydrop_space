@@ -143,6 +143,42 @@ browser window, run `npm run test:e2e -- --headed`. To use an installed Google
 Chrome, run
 `SPACE_E2E_USE_SYSTEM_CHROME=1 npm run test:e2e`.
 
+### Offscreen WebGPU and terrain benchmark
+
+Run from the workspace root with a hardware WebGPU adapter and Google Chrome.
+Use `--channel chromium` for a Playwright Chromium installation.
+
+```sh
+npm run bench:render -- --out .local/aether.json
+```
+
+The command starts its own local Vite server and headless browser. Use a fresh
+output path for each run. Omit `--out` for just the summary. The JSON includes
+raw samples. Two PNGs capture the end of the turn and the final settled view.
+The default offline Aether
+fixture repeats terrain across 128 zones. Options include `--world nature`,
+`--world copper-metropolis`, `--dpr 1`, `--batches 60` and `--steps 48`.
+
+* After loading and settling, the harness freezes streaming and simulation and
+  renders to a texture at the canvas resolution. Still and turning runs each
+  warm up for 128 frames and measure 120 batches of eight frames by default.
+  The turn covers eight complete sinusoidal cycles.
+  Each batch waits for WebGPU queue completion. Throughput is total frames
+  divided by total batch time. Batch percentiles describe average time per
+  frame within each batch. CPU submission and LOD times are sampled per frame.
+* GPU pass spans use a separate 120-frame timestamp run when supported.
+  Neither display refresh nor timestamp readback paces the throughput loop.
+  These numbers exclude presentation, UI, network and normal game simulation.
+* The camera then advances 16 m along X per step, rendering and waiting for GPU
+  completion each frame. Times cover the first terrain publication, completion
+  of pending work and the end of transitions. Each step must settle before the
+  next. Worker bytes count transferable buffers, including visibility metadata.
+  Resident faces must match the planner after every step.
+
+Compare runs on the same adapter, browser, resolution, fixture and quality.
+Alternate builds and repeat runs to check noise. Compare the resident counts
+and images alongside the timing and draw counts.
+
 ### Multiplayer test accounts
 
 Use the local account backend virtualenv to create 100 synthetic development

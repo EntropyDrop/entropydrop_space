@@ -9,7 +9,7 @@ export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bo
   if (mode === 'repeat' && world.terrainGen.version >= 11 && world.terrainGen.version <= 13) mode = 'bounded';
   const plan = offlineSurfacePlan(mode, matched, boundedZones);
   const status = { generated: 0, total: plan.total, installed: 0, complete: false,
-    mode, downloads: 0, passes: 0, fineZones: 0, error: '', progress: '' };
+    mode, downloads: 0, passes: 0, fineZones: 0, error: '', progress: '', paused: false, polling: false };
   const installed = new Set<string>();
   const fineZones = new Set<string>();
   const payloads = new Map<string, Uint8Array>(), zones: any[] = [];
@@ -57,7 +57,8 @@ export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bo
   worker.postMessage({ seed, version, repeatWorld: plan.repeatWorld, zones: plan.zones });
   const poll = async () => {
     try {
-      if (zones.length) {
+      if (zones.length && !status.paused) {
+        status.polling = true;
         await remote.loadAll(zone => {
           world.installSurfaceZone(zone);
           const key = `${zone.zoneX},${zone.zoneZ}`;
@@ -75,6 +76,7 @@ export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bo
         status.error = '';
       }
     } catch (error) { status.error = String(error); }
+    finally { status.polling = false; }
     if (!stopped) setTimeout(poll, 1000);
   };
   void poll();

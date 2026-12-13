@@ -321,13 +321,32 @@ function cullingFixture(cached: boolean, clustered = false) {
   const camera = new THREE.PerspectiveCamera(75, 16 / 9, .1, 10000), frustum = new THREE.Frustum();
   camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
   const data = new Uint8Array(1024 * 128 * 2), coverage = new THREE.DataTexture(data, 1024, 128, THREE.RGFormat);
-  const tick = (mask = coverage) => {
+  const tick = (mask = coverage, cameraOnly = false) => {
     camera.updateMatrixWorld(); camera.updateProjectionMatrix();
     frustum.setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), THREE.WebGPUCoordinateSystem);
-    arena.setView(camera.position, frustum, mask, true); arena.restoreSources(); arena.sync(Infinity);
+    arena.setView(camera.position, frustum, mask, true); arena.restoreSources();
+    arena.sync(Infinity, undefined, cameraOnly, cameraOnly, undefined, cameraOnly);
   };
   return { arena, mesh, bounds, camera, frustum, data, coverage, tick };
 }
+
+test('camera-only reuse produces the same visible blocks after a membership change', () => {
+  const a = cullingFixture(true, true), b = cullingFixture(true, true);
+  try {
+    for (let frame = 0; frame < 12; frame++) {
+      for (const f of [a, b]) {
+        if (frame === 4) f.mesh.parent!.add(source(33, 300));
+        f.camera.rotation.y = frame * .42;
+        f.tick(f.coverage, f === a && frame > 0);
+      }
+      assert.equal(a.arena.stats.visibleFaces, b.arena.stats.visibleFaces);
+      assert.equal(a.arena.stats.draws, b.arena.stats.draws);
+      assert.deepEqual(a.arena.pages.map(p => p.map.array), b.arena.pages.map(p => p.map.array));
+    }
+  } finally {
+    for (const f of [a, b]) { f.arena.dispose(); f.coverage.dispose(); }
+  }
+});
 
 test('cached rotation tests preserve exact maps through position, coverage, material and texture changes', () => {
   const a = cullingFixture(true, true), b = cullingFixture(false, true);
@@ -957,4 +976,34 @@ test('command bundles re-record only when the ordered draws, pipelines or counts
     assert.equal(arena.stats.coveredFaces, 48);
     assert.ok(group.version > version, 'a changed draw count records new commands');
   } finally { arena.dispose(); coverage.dispose(); }
+});
+
+test('grouped columns coalesce independent mask draws and keep neighbor dependencies', () => {
+  const run = (tiles: number[]) => {
+    const group = new THREE.BundleGroup();
+    const sources = tiles.map((tile, i) => {
+      const mesh = source(16, tile * 128);
+      mesh.userData.voxelTile = tile;
+      mesh.userData.maskedMaterial = new THREE.MeshStandardNodeMaterial();
+      if (i % 2) mesh.material = mesh.userData.maskedMaterial;
+      group.add(mesh);
+      return mesh;
+    });
+    const arena = new VoxelFaceArena(group, () => {
+      const mesh = make();
+      mesh.userData.opaqueMaterial = mesh.material;
+      mesh.userData.maskedMaterial = new THREE.MeshStandardNodeMaterial();
+      return mesh;
+    });
+    try {
+      settle(arena);
+      const draws = arena.stats.draws;
+      for (const mesh of sources) mesh.material = mesh.userData.opaqueMaterial;
+      settle(arena);
+      assert.equal(arena.stats.draws, 1);
+      return draws;
+    } finally { arena.dispose(); }
+  };
+  assert.equal(run([0, 4, 8, 12]), 2);
+  assert.equal(run([0, 0, 1, 1]), 4);
 });

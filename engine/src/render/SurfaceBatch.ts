@@ -109,7 +109,7 @@ export class SurfaceBatch {
    * owner. Adopt its attributes without another O(faces) comparison/copy. Do not
    * queue a third generation: its later activation would bypass upload budgets. */
   submitPrepared(attributes: Record<string, THREE.InstancedBufferAttribute>, count: number,
-    animate: boolean, now = performance.now(), metadata: Record<string, unknown> = {}) {
+    animate: boolean, now = performance.now(), metadata: Record<string, unknown> = {}, fadeFromEmpty = false) {
     if (this.previous || this.pending) return false;
     let target = this.slots.find(slot => slot !== this.current);
     if (!target) target = this.allocate();
@@ -123,7 +123,7 @@ export class SurfaceBatch {
     target.top.geometry.userData = metadata;
     target.side.geometry.instanceCount = 0;
     target.lastUsed = now;
-    this.activate(target, animate, now);
+    this.activate(target, animate, now, fadeFromEmpty);
     return true;
   }
 
@@ -154,7 +154,7 @@ export class SurfaceBatch {
     return true;
   }
 
-  private activate(next: Slot, animate: boolean, now: number) {
+  private activate(next: Slot, animate: boolean, now: number, fadeFromEmpty = false) {
     const old = this.current;
     old.lastUsed = next.lastUsed = now;
     this.current = next;
@@ -165,7 +165,9 @@ export class SurfaceBatch {
     if (next.side.geometry.instanceCount) this.root.add(next.side);
     next.top.name = `DistantSurface:${this.key}:tops`;
     next.side.name = `DistantSurface:${this.key}:sides`;
-    if (animate && (old.top.geometry.instanceCount || old.side.geometry.instanceCount)) {
+    // During a whole-tile to column transition the old coverage can belong
+    // to a sibling batch. All columns must use the same dither interval.
+    if (animate && (fadeFromEmpty || old.top.geometry.instanceCount || old.side.geometry.instanceCount)) {
       this.previous = old;
       this.startedAt = now;
       next.coverage.set(0, 0);

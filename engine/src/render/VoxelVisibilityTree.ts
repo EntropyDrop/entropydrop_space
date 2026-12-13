@@ -2,6 +2,7 @@ import type * as THREE from 'three';
 import { VOXEL_VISIBILITY_STRIDE as STRIDE } from './VoxelFaceVisibility.ts';
 
 const up = (length: number) => length * (1 + 1e-12) + 1e-12;
+const NODE_WORDS = 14;
 const planeLengths = new Float64Array(6);
 
 type Node = { x: number; y: number; z: number; radius: number; ax: number; ay: number; az: number;
@@ -22,49 +23,24 @@ export class VoxelVisibilityTree {
   outside = 0;
   positionTests = 0;
   private readonly data: Float32Array;
-  constructor(data: Float32Array) {
+  constructor(data: Float32Array, prepared?: Float64Array) {
     this.data = data;
     const count = Math.floor(data.length / STRIDE);
     this.stamps = new Float64Array(count); this.stamps.fill(-1);
     this.result = new Uint8Array(count); this.selected = new Uint32Array(count);
-    if (count) this.build(0, count);
+    if (prepared) {
+      // Only the immutable topology and conservative bounds cross threads.
+      // Rehydrate monomorphic nodes for the hot traversal, keeping all view
+      // epochs, masks and scratch storage local to this instance.
+      for (let i = 0; i < prepared.length; i += NODE_WORDS) {
+        this.nodes.push({ x: prepared[i], y: prepared[i+1], z: prepared[i+2], radius: prepared[i+3],
+          ax: prepared[i+4], ay: prepared[i+5], az: prepared[i+6], axisDeviation: prepared[i+7],
+          coneDeviation: prepared[i+8], normalLength: prepared[i+9], deviation: prepared[i+10],
+          start: prepared[i+11], end: prepared[i+12], right: prepared[i+13] });
+      }
+    } else if (count) buildNodes(data, this.nodes, 0, count);
   }
-  get bytes() { return this.stamps.byteLength + this.result.byteLength + this.selected.byteLength + this.nodes.length * 14 * 8; }
-  private build(start: number, end: number): number {
-    const data = this.data;
-    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
-    for (let i = start; i < end; i++) {
-      const at = i * STRIDE;
-      x0 = Math.min(x0, data[at]); x1 = Math.max(x1, data[at]);
-      y0 = Math.min(y0, data[at + 1]); y1 = Math.max(y1, data[at + 1]);
-      z0 = Math.min(z0, data[at + 2]); z1 = Math.max(z1, data[at + 2]);
-    }
-    const node: Node = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, radius: 0,
-      ax: data[start * STRIDE + 4], ay: data[start * STRIDE + 5], az: data[start * STRIDE + 6],
-      axisDeviation: 0, coneDeviation: 0, normalLength: 0, deviation: 0, start, end, right: 0 };
-    // Math.hypot is an order of magnitude slower than sqrt in V8, and this
-    // runs on the main thread for every published far tile. Every field below
-    // is conservative when larger, so round each length up by far more than
-    // sqrt's last-bit error to stay a strict bound.
-    for (let i = start; i < end; i++) {
-      const at = i * STRIDE, ax = data[at + 4], ay = data[at + 5], az = data[at + 6];
-      const cx = node.x - data[at], cy = node.y - data[at + 1], cz = node.z - data[at + 2];
-      node.radius = Math.max(node.radius, up(Math.sqrt(cx * cx + cy * cy + cz * cz)) + data[at + 3] + .001);
-      const dx = ax - node.ax, dy = ay - node.ay, dz = az - node.az;
-      const deviation = up(Math.sqrt(dx * dx + dy * dy + dz * dz));
-      node.axisDeviation = Math.max(node.axisDeviation, deviation);
-      node.coneDeviation = Math.max(node.coneDeviation, deviation + data[at + 7]);
-      node.normalLength = Math.max(node.normalLength, up(Math.sqrt(ax * ax + ay * ay + az * az)));
-      node.deviation = Math.max(node.deviation, data[at + 7]);
-    }
-    const index = this.nodes.length; this.nodes.push(node);
-    if (end - start > 16) {
-      const mid = (start + end) >>> 1;
-      this.build(start, mid); node.right = this.build(mid, end);
-    }
-    return index;
-  }
-
+  get bytes() { return this.stamps.byteLength + this.result.byteLength + this.selected.byteLength + this.nodes.length * NODE_WORDS * 8; }
   select(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
     flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array) {
     this.positionTests = this.count = this.back = this.outside = 0;
@@ -134,4 +110,53 @@ export class VoxelVisibilityTree {
     visit(0, 127);
     return this.result;
   }
+}
+
+function buildNodes(data: Float32Array, nodes: Node[], start: number, end: number): number {
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = start; i < end; i++) {
+    const at = i * STRIDE;
+    x0 = Math.min(x0, data[at]); x1 = Math.max(x1, data[at]);
+    y0 = Math.min(y0, data[at + 1]); y1 = Math.max(y1, data[at + 1]);
+    z0 = Math.min(z0, data[at + 2]); z1 = Math.max(z1, data[at + 2]);
+  }
+  const node: Node = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, radius: 0,
+    ax: data[start * STRIDE + 4], ay: data[start * STRIDE + 5], az: data[start * STRIDE + 6],
+    axisDeviation: 0, coneDeviation: 0, normalLength: 0, deviation: 0, start, end, right: 0 };
+  // Math.hypot is an order of magnitude slower than sqrt in V8, and this
+  // runs for every published far tile. Every field below
+  // is conservative when larger, so round each length up by far more than
+  // sqrt's last-bit error to stay a strict bound.
+  for (let i = start; i < end; i++) {
+    const at = i * STRIDE, ax = data[at + 4], ay = data[at + 5], az = data[at + 6];
+    const cx = node.x - data[at], cy = node.y - data[at + 1], cz = node.z - data[at + 2];
+    node.radius = Math.max(node.radius, up(Math.sqrt(cx * cx + cy * cy + cz * cz)) + data[at + 3] + .001);
+    const dx = ax - node.ax, dy = ay - node.ay, dz = az - node.az;
+    const deviation = up(Math.sqrt(dx * dx + dy * dy + dz * dz));
+    node.axisDeviation = Math.max(node.axisDeviation, deviation);
+    node.coneDeviation = Math.max(node.coneDeviation, deviation + data[at + 7]);
+    node.normalLength = Math.max(node.normalLength, up(Math.sqrt(ax * ax + ay * ay + az * az)));
+    node.deviation = Math.max(node.deviation, data[at + 7]);
+  }
+  const index = nodes.length; nodes.push(node);
+  if (end - start > 16) {
+    const mid = (start + end) >>> 1;
+    buildNodes(data, nodes, start, mid); node.right = buildNodes(data, nodes, mid, end);
+  }
+  return index;
+}
+
+/** Worker-side preparation. Preserve Float64 bounds including the outward rounding. */
+export function prepareVisibilityTree(data: Float32Array) {
+  const nodes: Node[] = [];
+  if (data.length) buildNodes(data, nodes, 0, data.length / STRIDE);
+  const packed = new Float64Array(nodes.length * NODE_WORDS);
+  let i = 0;
+  for (const n of nodes) {
+    packed[i++] = n.x; packed[i++] = n.y; packed[i++] = n.z; packed[i++] = n.radius;
+    packed[i++] = n.ax; packed[i++] = n.ay; packed[i++] = n.az;
+    packed[i++] = n.axisDeviation; packed[i++] = n.coneDeviation; packed[i++] = n.normalLength;
+    packed[i++] = n.deviation; packed[i++] = n.start; packed[i++] = n.end; packed[i++] = n.right;
+  }
+  return packed;
 }

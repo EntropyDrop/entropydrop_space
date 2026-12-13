@@ -1,5 +1,5 @@
-import { VoxelLodPlanner, voxelTileBytes, voxelTileTransfers,
-  type VoxelLodSource, type VoxelLodView, type VoxelLodTile, type VoxelLodStats } from './VoxelLodPlanner.ts';
+import { VoxelLodPlanner, voxelTileTransfers,
+  type VoxelLodSource, type VoxelLodView, type VoxelLodUpdate, type VoxelLodStats } from './VoxelLodPlanner.ts';
 
 export type VoxelLodCommand =
   | { type: 'begin'; key: string; x: number; z: number; token: number; levels: { cellSize: number; length: number }[] }
@@ -7,10 +7,10 @@ export type VoxelLodCommand =
   | { type: 'end'; key: string; token: number }
   | { type: 'link'; key: string; x: number; z: number; token: number; sourceKey: string; sourceToken: number }
   | { type: 'remove'; key: string }
-  | { type: 'build'; id: number; view: VoxelLodView }
+  | { type: 'build'; id: number; view: VoxelLodView; arena?: boolean }
   | { type: 'ack'; id: number };
 export type VoxelLodResponse =
-  | { type: 'tiles'; id: number; tiles: VoxelLodTile[] }
+  | { type: 'tiles'; id: number; tiles: VoxelLodUpdate[] }
   | { type: 'done'; id: number; stats: VoxelLodStats }
   | { type: 'error'; message: string };
 export interface VoxelLodPort {
@@ -37,28 +37,38 @@ export function createWorkerVoxelLodPort(worker: Pick<Worker, 'postMessage' | 't
   return port;
 }
 
-/** One outstanding packet bounds unpublished geometry and message traffic.
- * Input sources and the latest camera can queue while a build is in progress. */
-export function createVoxelLodService(post: (response: VoxelLodResponse, transfer: ArrayBuffer[]) => void, sliceMs = 4) {
+const PACKET_BYTES = 512 * 1024;
+/** Keep one packet on the renderer and prepare at most one more on the worker.
+ * Acknowledgement still gates delivery and completion, including empty deltas. */
+export function createVoxelLodService(post: (response: VoxelLodResponse, transfer: ArrayBuffer[]) => void,
+  sliceMs = 4, prefetch = true) {
   const planner = new VoxelLodPlanner(), receiving = new Map<string, VoxelLodSource>();
   const retained = new Map<string, VoxelLodSource>();
   const latest = new Map<string, number>();
-  const jobs: (() => Generator<void | VoxelLodTile, void | VoxelLodStats>)[] = [];
+  const jobs: (() => Generator<void | VoxelLodUpdate, void | VoxelLodStats>)[] = [];
   let active: ReturnType<(typeof jobs)[number]> | null = null, buildId = 0;
-  let packet: VoxelLodTile[] = [], bytes = 0, waiting = false, stopped = false;
+  let packet: VoxelLodUpdate[] = [], bytes = 0, waiting = false, stopped = false;
+  let transfers: ArrayBuffer[] = [], canPrefetch = false;
   let completed: VoxelLodStats | null = null, timer: ReturnType<typeof setTimeout> | null = null;
   function schedule() {
-    if (!stopped && !waiting && timer === null) timer = setTimeout(run, 0);
+    if (stopped || timer !== null) return;
+    if (waiting && (!canPrefetch || completed || packet.length || !active)) return;
+    timer = setTimeout(run, 0);
   }
   function flush() {
-    const tiles = packet; packet = []; bytes = 0; waiting = true;
-    post({ type: 'tiles', id: buildId, tiles }, tiles.flatMap(voxelTileTransfers));
+    if (waiting) return;
+    const tiles = packet, transfer = transfers;
+    canPrefetch = prefetch && bytes <= PACKET_BYTES;
+    packet = []; transfers = []; bytes = 0; waiting = true;
+    post({ type: 'tiles', id: buildId, tiles }, transfer);
+    schedule();
   }
   function run() {
     timer = null;
-    if (stopped || waiting) return;
+    if (stopped) return;
     const deadline = performance.now() + sliceMs;
     try {
+      if (packet.length) { flush(); return; }
       if (completed) {
         post({ type: 'done', id: buildId, stats: completed }, []); completed = null;
       }
@@ -71,13 +81,17 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
           if (result.value) {
             completed = result.value;
             if (packet.length) { flush(); return; }
+            if (waiting) return;
             post({ type: 'done', id: buildId, stats: completed }, []); completed = null;
           }
         } else if (result.value) {
           // A replacement/removal received during this build invalidates its output.
           const tile = result.value;
-          if (latest.get(tile.key) === tile.token) { packet.push(tile); bytes += voxelTileBytes(tile); }
-          if (bytes >= 512 * 1024 || packet.length >= 64) { flush(); return; }
+          if (latest.get(tile.key) === tile.token) {
+            packet.push(tile);
+            for (const buffer of voxelTileTransfers(tile)) { transfers.push(buffer); bytes += buffer.byteLength; }
+          }
+          if (bytes >= PACKET_BYTES || packet.length >= 64) { flush(); return; }
         }
       } while (performance.now() < deadline);
       if (packet.length) { flush(); return; }
@@ -129,7 +143,7 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
           jobs.push(function* () { planner.remove(command.key); });
           break;
         case 'build':
-          jobs.push(function* () { buildId = command.id; return yield* planner.build(command.view); });
+          jobs.push(function* () { buildId = command.id; return yield* planner.build(command.view, !!command.arena); });
           break;
         case 'ack':
           if (command.id === buildId) waiting = false;
@@ -140,7 +154,8 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
     dispose() {
       stopped = true;
       if (timer !== null) clearTimeout(timer);
-      timer = null; active = null; jobs.length = 0; packet = []; receiving.clear(); retained.clear(); latest.clear();
+      timer = null; active = null; jobs.length = 0; packet = []; transfers = [];
+      receiving.clear(); retained.clear(); latest.clear();
     },
   };
 }
@@ -150,6 +165,6 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
 export function createCooperativeVoxelLodPort(): VoxelLodPort {
   const port: VoxelLodPort = { onmessage: null, onerror: null,
     postMessage(command) { service.handle(command); }, terminate() { service.dispose(); } };
-  const service = createVoxelLodService(response => port.onmessage?.({ data: response }), 1);
+  const service = createVoxelLodService(response => port.onmessage?.({ data: response }), 1, false);
   return port;
 }
