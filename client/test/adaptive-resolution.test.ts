@@ -1,6 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AdaptiveResolutionController } from '../src/engine/render/AdaptiveResolution.ts';
+import { coveredGpuMs, GpuFrameSampler } from '../src/engine/render/GpuFrameSampler.ts';
+
+test('GPU pressure ignores the refresh limit, drops under load and recovers in steps', () => {
+  const controller = new AdaptiveResolutionController();
+  let now = 0;
+  const samples = (n: number, ms: number) => {
+    for (let i = 0; i < n; i++) controller.sampleGpu(now += 4 * 1000 / 60, ms);
+    return controller.currentScale;
+  };
+  controller.setSetting('auto');
+  assert.equal(samples(100, 2), 1);
+  assert.equal(controller.getState().averageFrameMs, 2);
+  controller.resetTiming();
+  assert.equal(samples(12, 13), 1, 'wait for the full observation window');
+  assert.equal(samples(1, 13), .8);
+  assert.equal(samples(240, 2), .9);
+  controller.setSetting(.5);
+  assert.equal(samples(300, 1), .5);
+  assert.equal(samples(100, 40), .5);
+});
+
+test('GPU samples merge overlapping passes, exclude gaps and reject incomplete intervals', () => {
+  assert.equal(coveredGpuMs(BigUint64Array.of(5000000n, 6000000n, 0n, 2000000n, 1000000n, 3000000n)), 4);
+  assert.equal(coveredGpuMs(BigUint64Array.of(3n, 2n)), null);
+  assert.equal(coveredGpuMs(BigUint64Array.of(2n, 2n)), null);
+  assert.equal(coveredGpuMs(BigUint64Array.of(1n)), null);
+  const timer = new GpuFrameSampler();
+  assert.equal(timer.begin({ device: { features: new Set() } }), undefined);
+  assert.equal(timer.available, false);
+  assert.equal(timer.take(), null);
+});
 
 function sampleFrames(
   controller: AdaptiveResolutionController,

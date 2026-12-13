@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
+import { GRAPHICS_BENCHMARK_STORAGE_KEY, GRAPHICS_BENCHMARK_VERSION } from '../src/engine/render/PerformanceBenchmark.ts';
 import { uiStub } from './fixtures.ts';
 import { DistantSurfaceLayer, normalizeDistantSurfaceSettings } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { DEFAULT_VOXEL_TEXTURE_BAKE } from '@entropydrop/space-engine/render/VoxelTextureBake.ts';
@@ -139,4 +140,46 @@ test('torus backface filtering defaults off, applies to the far layer, persists 
   assert.equal(JSON.parse(values.get('space_setting_distant_surface')!).torusBackfaceCulling, false);
   for (const value of [undefined, 'true', 'false', 1, null])
     assert.equal(normalizeDistantSurfaceSettings({ torusBackfaceCulling: value } as any).torusBackfaceCulling, false);
+});
+
+test('adaptive terrain detail reaches the planner, persists and resets without changing the subdivision slider', t => {
+  const layer = new DistantSurfaceLayer();
+  t.after(() => layer.voxels.dispose());
+  const { store, values } = settingsFixture(t);
+  const world = uiStub('world', { renderDistance: 8, distantSurface: layer,
+    getDistantSurfaceSettings: () => layer.getSettings(),
+    setDistantSurfaceSettings: value => layer.setSettings(value),
+    setDistantSurfaceEnabled: value => layer.setEnabled(value),
+  });
+  store.setWorld(world);
+  assert.equal(layer.voxels.getScreenErrorEnabled(), false);
+  store.setDistantSurfaceSetting('subdivisionSizePx2', 80);
+  store.setDistantSurfaceSetting('adaptiveLod', true);
+  assert.equal(layer.voxels.getScreenErrorEnabled(), true);
+  store.setDistantSurfaceSetting('geometryBudgetMiB', 64);
+  assert.equal(JSON.parse(values.get('space_setting_distant_surface')!).adaptiveLod, true);
+  layer.setSettings(normalizeDistantSurfaceSettings({}));
+  assert.equal(layer.voxels.getScreenErrorEnabled(), false);
+  const restored = new SpaceUiStore();
+  restored.setWorld(world);
+  assert.equal(layer.voxels.getScreenErrorEnabled(), true);
+  assert.equal(layer.getSettings().subdivisionSizePx2, 80);
+  restored.resetDistantSurfaceSettings();
+  assert.equal(layer.voxels.getScreenErrorEnabled(), false);
+  assert.equal(normalizeDistantSurfaceSettings({ adaptiveLod: 'true' } as any).adaptiveLod, false);
+});
+
+test('reset uses the saved terrain recommendation even when graphics are a higher tier', t => {
+  const { values } = settingsFixture(t);
+  values.set(GRAPHICS_BENCHMARK_STORAGE_KEY, JSON.stringify({
+    version: GRAPHICS_BENCHMARK_VERSION, completedAt: Date.now(), deviceClass: 'mobile',
+    tier: 'high', terrainTier: 'medium', score: 65, gpuPassMs: 1, cpuTaskMs: 12, gpuMeasured: true,
+  }));
+  const restored = new SpaceUiStore();
+  restored.setDistantSurfaceSetting('subdivisionSizePx2', 24);
+  restored.resetDistantSurfaceSettings();
+  const saved = JSON.parse(values.get('space_setting_distant_surface')!);
+  assert.equal(saved.adaptiveLod, true);
+  assert.equal(saved.subdivisionSizePx2, 112);
+  assert.equal(saved.geometryBudgetMiB, 64);
 });

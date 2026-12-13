@@ -1223,15 +1223,19 @@ test('joystick remembers last position across sessions, fly mode adds descend ne
   assert.ok(floatingRule, 'expected .touch-joystick.is-floating rule');
   assert.doesNotMatch(floatingRule[1], /opacity:\s*1/, 'remembered resting joystick keeps calm resting opacity until .is-active');
 
-  // 3. Top-left logo links back to the homepage in both mobile and desktop HUD with a single unique ID.
+  // 3. Top-left logo links back to the homepage in both mobile and desktop HUD with a single unique ID and pulsing dot indicator.
   assert.equal(homePageUrl(), '/');
   (spaceUiStore as any).patch({ touchMode: true, mobileMenuOpen: true });
   const mobileHud = renderToStaticMarkup(React.createElement(Hud));
   assert.match(mobileHud, /<a[^>]*id="hud-home-logo"[^>]*href="\/"[^>]*aria-label="EntropyDrop — Back to Homepage"/);
   assert.equal((mobileHud.match(/id="hud-home-logo"/g) || []).length, 1);
+  assert.match(mobileHud, /class="hud-badge-dot"/);
+  assert.doesNotMatch(mobileHud, /hud-home-logo-mark/);
 
   (spaceUiStore as any).patch({ touchMode: false, mobileMenuOpen: false });
   const desktopHud = renderToStaticMarkup(React.createElement(Hud));
   assert.match(desktopHud, /<a[^>]*id="hud-home-logo"[^>]*href="\/"[^>]*aria-label="EntropyDrop · Space — Back to Homepage"/);
   assert.equal((desktopHud.match(/id="hud-home-logo"/g) || []).length, 1);
+  assert.match(desktopHud, /class="hud-badge-dot"/);
+  assert.doesNotMatch(desktopHud, /hud-home-logo-mark/);
 });

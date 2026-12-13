@@ -478,7 +478,7 @@ export function GlobalSettingsModal() {
                     {state.graphicsBenchmarkRunning
                       ? 'Running GPU and CPU performance test…'
                       : state.graphicsBenchmarkRecord
-                        ? `Last test: ${formatPerformanceTierLabel(state.graphicsBenchmarkRecord.tier)} (${state.graphicsBenchmarkRecord.score}/100 · ${state.graphicsBenchmarkRecord.deviceClass === 'mobile' ? 'Mobile' : 'PC'}) · re-run to apply recommended defaults.`
+                        ? `Last test · ${formatPerformanceTierLabel(state.graphicsBenchmarkRecord.tier)} graphics · ${formatPerformanceTierLabel(state.graphicsBenchmarkRecord.terrainTier ?? state.graphicsBenchmarkRecord.tier)} terrain · ${state.graphicsBenchmarkRecord.score}/100. Re-run to apply recommended settings.`
                         : 'Run a short GPU and CPU test to apply recommended rendering defaults for this device.'}
                   </span>
                 </div>
@@ -652,6 +652,7 @@ export function GlobalSettingsModal() {
                 </div>
               </div>
               {([
+                ['adaptiveLod', 'Adaptive Terrain Detail', 'Simplify smooth terrain at a distance. Keep the original detail threshold for ridges, gaps and lighting changes.', 'Off', 'On'],
                 ['textureProxyEnabled', 'Baked Distant Surfaces', 'Reduce distant geometry with textures. Off is recommended; performance depends on terrain and GPU. Changes prepare in the background.', 'Off', 'On'],
                 ['textureProxyLinear', 'Baked Texture Filtering', 'Sharp preserves voxel color edges. Smooth softens color transitions at distance.', 'Sharp', 'Smooth'],
               ] as const).map(([key, label, description, off, on]) => <div className="settings-row" key={key}>

@@ -1021,29 +1021,6 @@ function HudMetrics() {
   </details>;
 }
 
-function EntropyDropLogoMark() {
-  return (
-    <svg
-      className="hud-home-logo-mark"
-      viewBox="0 0 24 24"
-      width="22"
-      height="22"
-      shapeRendering="crispEdges"
-      aria-hidden="true"
-    >
-      <rect width="24" height="24" fill="#34383e" />
-      <rect x="8" y="6" width="3" height="14" fill="#000000" />
-      <rect x="8" y="6" width="10" height="3" fill="#000000" />
-      <rect x="8" y="11" width="8" height="3" fill="#000000" />
-      <rect x="8" y="17" width="10" height="3" fill="#000000" />
-      <rect x="6" y="4" width="3" height="14" fill="#ffffff" />
-      <rect x="6" y="4" width="10" height="3" fill="#ffffff" />
-      <rect x="6" y="9" width="8" height="3" fill="#ffffff" />
-      <rect x="6" y="15" width="10" height="3" fill="#ffffff" />
-    </svg>
-  );
-}
-
 export function Hud() {
   const state = useSpaceUiFields(
     'hotbarSlots', 'selectedHotbarIndex', 'toast', 'tutorialSaving',
@@ -1067,12 +1044,12 @@ export function Hud() {
             title="Back to EntropyDrop Homepage"
             onPointerDown={stopPointerDown}
           >
-            <EntropyDropLogoMark />
+            <span className="hud-badge-dot" aria-hidden="true" />
             <span className="hud-home-logo-text">EntropyDrop · Space</span>
           </a>
         ) : (
           <>
-            <EntropyDropLogoMark />
+            <span className="hud-badge-dot" aria-hidden="true" />
             <span>EntropyDrop · Space</span>
           </>
         )}
@@ -1107,7 +1084,7 @@ export function Hud() {
               title="Back to EntropyDrop Homepage"
               onPointerDown={stopPointerDown}
             >
-              <EntropyDropLogoMark />
+              <span className="hud-badge-dot" aria-hidden="true" />
               <span className="hud-home-logo-text">EntropyDrop</span>
             </a>
           )}

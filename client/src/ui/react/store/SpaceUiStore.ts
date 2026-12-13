@@ -74,6 +74,8 @@ import {
 import {
   GRAPHICS_SETTING_STORAGE_KEYS,
   formatPerformanceTierLabel,
+  terrainSettingsForTier,
+  detectBenchmarkEnvironment,
   needsFirstEntryGraphicsBenchmark,
   readStoredBenchmarkRecord,
   runGraphicsPerformanceBenchmark,
@@ -2526,9 +2528,10 @@ export class SpaceUiStore {
   resetDistantSurfaceSettings(): void {
     if (SPACE_TUTORIAL) return;
     this.setDistantSurfaceEnabled(true);
-    const value = this.snapshot.world?.setDistantSurfaceSettings?.(
-      DEFAULT_DISTANT_SURFACE_SETTINGS,
-    ) || normalizeDistantSurfaceSettings(DEFAULT_DISTANT_SURFACE_SETTINGS);
+    const record = this.snapshot.graphicsBenchmarkRecord;
+    const defaults = record ? terrainSettingsForTier(record.terrainTier ?? record.tier,
+      detectBenchmarkEnvironment(null, { deviceClass: record.deviceClass })) : DEFAULT_DISTANT_SURFACE_SETTINGS;
+    const value = this.snapshot.world?.setDistantSurfaceSettings?.(defaults) || normalizeDistantSurfaceSettings(defaults);
     this.patch({ distantSurfaceSettings: value });
     try { writePreference('space_setting_distant_surface', JSON.stringify(value)); } catch { }
     this.showToast('Distant terrain LOD restored to recommended defaults');
@@ -2680,6 +2683,16 @@ export class SpaceUiStore {
         gpuContext,
         onProgress: options.onProgress ?? options.benchmarkOptions?.onProgress,
       });
+      // A background tab, device loss or timeout must not permanently
+      // replace a known preset. A first run can use safe session defaults.
+      const visible = options.benchmarkOptions?.isVisible?.()
+        ?? (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+      const temporary = !visible || (gpuContext?.device && !result.environment.isFallbackAdapter && !result.metrics.gpuMeasured);
+      if (temporary) {
+        if (!force) this.applyGraphicsPreset(result.preset, { persist: false, storage: storageArg });
+        if (options.notify) this.showToast('Test interrupted. Keep this tab visible and try again.', { tone: 'warning' });
+        return null;
+      }
       this.applyGraphicsPreset(result.preset, {
         overwriteExisting: options.overwriteExisting ?? force,
         persist: true,
@@ -2691,7 +2704,7 @@ export class SpaceUiStore {
         const tierLabel = formatPerformanceTierLabel(result.preset.tier);
         const lightingLabel = LIGHTING_PRESETS[this.snapshot.lightingQuality].label;
         this.showToast(
-          `Performance test: ${tierLabel} (${result.metrics.score}/100) · ${lightingLabel} lighting, ${this.snapshot.resolutionScaleMode}× scale`,
+          `Performance test: ${tierLabel} (${result.metrics.score}/100) · ${lightingLabel} lighting, ${formatPerformanceTierLabel(result.preset.terrainTier)} terrain, ${this.snapshot.resolutionScaleMode}× scale`,
           { durationMs: 4200 },
         );
       }

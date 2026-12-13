@@ -154,8 +154,8 @@ npm run bench:render -- --out .local/aether.json
 
 The command starts its own local Vite server and headless browser. Use a fresh
 output path for each run. Omit `--out` for just the summary. The JSON includes
-raw samples. Two PNGs capture the end of the turn and the final settled view.
-The default offline Aether
+raw samples. The PNG suffixes are .0 for the end of the turn, .1 for the final
+settled view and .2 for the initial stationary view. The default offline Aether
 fixture repeats terrain across 128 zones. Options include `--world nature`,
 `--world copper-metropolis`, `--dpr 1`, `--batches 60` and `--steps 48`.
 
@@ -175,9 +175,72 @@ fixture repeats terrain across 128 zones. Options include `--world nature`,
   next. Worker bytes count transferable buffers, including visibility metadata.
   Resident faces must match the planner after every step.
 
+Each switch isolates a rendering change. The defaults keep the original LOD
+thresholds, disable Hi-Z and shadows, and measure at fixed native resolution.
+
+* `--reference-maps` uses one upload span per dirty page. With local updates
+  enabled, compare `mapBytes` with `mapSpanBytes` on the same frame or step.
+  The latter estimates the single-span cost on that exact worker schedule.
+  `mapWrites` counts requested upload ranges, including pending updates.
+* `--screen-error` enables Adaptive Terrain Detail. Each 64 m brick compares
+  a 4 by 4 grid of surface heights and coverage against the finest available
+  mesh. A missing footprint, a full cell of height error or the loss of all
+  special material faces keeps the original threshold. Inspect the PNGs for
+  changes in silhouettes and distant geometry.
+* `--hiz` captures opaque near terrain after 20 stable frames, then tests far
+  blocks against a hierarchical maximum-depth buffer. `occluded` counts faces.
+  Camera and terrain changes invalidate the capture. Ultra skips this path.
+  Use `--world copper-metropolis --pitch=-0.65` for a view down into the city.
+  Use identical pitch in both runs. The default is 0.2 radians.
+* `--shadows full` and `--shadows split` both animate a caster. The latter
+  reuses a terrain snapshot. Compare `diagnostics.shadows` and draw counts.
+* `--gpu-auto` exercises automatic resolution for 100 display frames before
+  the fixed-scale runs. The controller periodically samples the union of GPU
+  pass intervals and falls back to frame cadence when timing is unavailable.
+
 Compare runs on the same adapter, browser, resolution, fixture and quality.
 Alternate builds and repeat runs to check noise. Compare the resident counts
 and images alongside the timing and draw counts.
+
+### First-entry graphics calibration
+
+On first entry the client tests HDR shading, a dense grid of 262,144 bent
+voxel faces and CPU voxel processing before preloading terrain. GPU passes
+run offscreen in batches, using timestamp queries when valid and synchronized
+queue time otherwise. The display refresh rate does not pace these samples.
+A very slow shading result can select Low without running the dense grid.
+
+The graphics tier controls lighting, shadows and particles. Display size
+and shading speed inform resolution. Geometry and CPU throughput can lower
+the terrain tier independently. The table lists desktop and mobile values
+in that order. Radius is in chunks, area is in CSS pixels squared and the
+two memory budgets are in MiB.
+
+| Terrain tier | Near radius | Area | Source cache | Geometry | Adaptive Terrain Detail |
+| --- | --- | --- | --- | --- | --- |
+| Low | 6 / 4 | 128 / 160 | 192 / 64 | 64 / 48 | On |
+| Medium | 8 / 6 | 80 / 112 | 384 / 128 | 128 / 64 | On |
+| High | 10 / 7 | 64 / 80 | 512 / 192 | 192 / 96 | Off |
+| Ultra | 12 / 8 | 48 / 64 | 512 / 256 | 256 / 128 | Off |
+
+Reported memory at or below 4 GiB limits quality to Medium and reduces
+cache limits. At or below 2 GiB the limit is Low. GPU buffer and texture
+limits can also reduce quality. The initial test fills missing preferences
+and skips subsequent entries. An interrupted GPU test leaves the next
+entry eligible to retry. Use **Settings → Performance → Auto-Detect Graphics
+→ Run Test** to replace saved settings with fresh recommendations.
+
+```sh
+npm run bench:render -- --profile auto --out .local/first-entry.json
+npm run bench:render -- --profile medium --out .local/medium.json
+```
+
+`--profile auto` uses isolated storage, checks that a second entry skips
+calibration and records the timings and chosen settings under `calibration`.
+Use `low`, `medium`, `high` or `ultra` to compare preset workloads on the
+current adapter. These runs do not emulate other devices. Profile runs
+verify the applied settings and exclude manual LOD, shadow, Hi-Z and
+automatic resolution overrides.
 
 ### Multiplayer test accounts
 

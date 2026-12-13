@@ -14,6 +14,7 @@ import { getInventoryRenderPreviewBlocks } from '../inventory/InventoryRenderGeo
 export { getInventoryPreviewBlocks } from '../inventory/InventoryGeometry.ts';
 import { calculatePreviewDragForce, ENTITY_PREVIEW_FORCE_LIMIT_RATIO } from '../controls/PreviewDragForce.ts';
 export { calculatePreviewDragForce, ENTITY_PREVIEW_FORCE_LIMIT_RATIO } from '../controls/PreviewDragForce.ts';
+import { TerrainOcclusion } from './TerrainOcclusion.ts';
 import { SpaceRenderer } from './SpaceRenderer.ts';
 import { TransformGizmo, TRANSFORM_GIZMO_ROTATION_RADIUS, transformGizmoSize } from './TransformGizmo.ts';
 import { DecorationOwnershipLink } from './DecorationOwnershipLink.ts';
@@ -1781,6 +1782,7 @@ export class SceneRenderer {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.applyResolutionScale(this.adaptiveResolution.currentScale, true);
+    this.terrainOcclusion?.invalidate();
     this.renderer.setSize(width, height);
   }
 
@@ -1797,11 +1799,15 @@ export class SceneRenderer {
     const effectivePixelRatio = this.cappedDevicePixelRatio() * nextScale;
     const changed = Math.abs(this.renderer.getPixelRatio() - effectivePixelRatio) > 0.001;
     this.resolutionScale = nextScale;
-    if (changed) this.renderer.setPixelRatio(effectivePixelRatio);
+    if (changed) {
+      this.terrainOcclusion?.invalidate();
+      this.renderer.setPixelRatio(effectivePixelRatio);
+    }
     if (notify && changed) this.notifyResolutionScaleChange();
   }
 
   setResolutionScale(setting: 'auto' | number) {
+    this.renderer.gpuFrameSampler?.reset();
     const scale = this.adaptiveResolution.setSetting(setting);
     this.applyResolutionScale(scale);
     this.notifyResolutionScaleChange();
@@ -1815,6 +1821,12 @@ export class SceneRenderer {
       nativePixelRatio: this.cappedDevicePixelRatio(),
       effectivePixelRatio: this.renderer.getPixelRatio()
     };
+  }
+
+  get splitShadows() { return this.renderer?.splitShadows; }
+  setSplitShadowsEnabled(enabled: boolean) {
+    this.renderer.splitShadows.enabled = enabled;
+    this.applyShadowState();
   }
 
   setShadowsEnabled(enabled: boolean) {
@@ -1903,9 +1915,29 @@ export class SceneRenderer {
     shadow.map?.setSize(1, 1);
   }
 
+  private gpuTiming = false;
+  private lastGpuSample = 0;
+  private gpuResolutionEnabled = true;
+  setGpuResolutionEnabled(enabled: boolean) {
+    this.gpuResolutionEnabled = enabled;
+    this.renderer.gpuFrameSampler?.reset();
+    this.adaptiveResolution.resetTiming();
+    this.gpuTiming = false;
+  }
   private updateAdaptiveResolution() {
     const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
-    const scale = this.adaptiveResolution.sampleFrame(performance.now(), visible);
+    const now = performance.now(), timer = this.renderer.gpuFrameSampler;
+    const canTime = visible && this.gpuResolutionEnabled && this.adaptiveResolution.automatic && timer?.available;
+    const gpuMs = canTime ? timer.take() : null;
+    if (gpuMs !== null) this.lastGpuSample = now;
+    if (!visible) timer?.reset();
+    const useGpu = !!canTime && (gpuMs !== null || (this.gpuTiming && now - this.lastGpuSample < 1000));
+    if (this.gpuTiming !== useGpu) {
+      this.adaptiveResolution.resetTiming();
+      this.gpuTiming = useGpu;
+    }
+    const scale = useGpu ? (gpuMs === null ? this.resolutionScale : this.adaptiveResolution.sampleGpu(now, gpuMs))
+      : this.adaptiveResolution.sampleFrame(now, visible);
     if (Math.abs(scale - this.resolutionScale) > 0.001) {
       this.applyResolutionScale(scale, true);
     }
@@ -1922,6 +1954,7 @@ export class SceneRenderer {
       this.sunLight.shadow.autoUpdate = enabled && !this.shadowCache.enabled;
       this.sunLight.shadow.needsUpdate = enabled;
     }
+    this.splitShadows?.invalidate();
     this.shadowCache.invalidate();
     if (!enabled) this.releaseSunShadowMap();
     if (this.renderer.shadowMap.enabled === enabled) return;
@@ -2351,7 +2384,18 @@ export class SceneRenderer {
 
   }
 
+  private terrainOcclusion?: TerrainOcclusion;
+  setTerrainOcclusionEnabled(enabled: boolean) {
+    this.terrainOcclusion?.invalidate();
+    this.world?.distantSurface?.voxels.setOcclusion(null);
+    this.terrainOcclusion = enabled ? new TerrainOcclusion() : undefined;
+  }
+
   setWorld(world: World | null) {
+    if (this.terrainOcclusion) {
+      this.terrainOcclusion.invalidate();
+      this.world?.distantSurface?.voxels.setOcclusion(null);
+    }
     this.world = world;
     this.applyWorldLook(worldLookFor(world?.terrainGen?.version));
     if (!world) this.unloadedChunkPlaceholders?.sync(null, this.camera, 0);
@@ -2591,11 +2635,15 @@ export class SceneRenderer {
   render(cleanScreenshot = false, preparingTerrain = false) {
     if (!cleanScreenshot && !preparingTerrain && this.benchmarkPaused) return;
     if (!preparingTerrain) this.updateAdaptiveResolution();
+    const finishTiming = !preparingTerrain && !cleanScreenshot && this.gpuResolutionEnabled
+      && this.adaptiveResolution?.automatic && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ? this.renderer.gpuFrameSampler?.begin(this.renderer.backend) : undefined;
     this.shadowDecisionPending = true;
     try {
       this.renderFrame(cleanScreenshot);
     } finally {
       this.shadowDecisionPending = false;
+      finishTiming?.();
     }
   }
 
@@ -2616,6 +2664,9 @@ export class SceneRenderer {
       ? ((Math.floor(this.flatCameraPosition.x / 4) * 513) ^ Math.floor(this.flatCameraPosition.z / 4))
       : getTorusViewCorrectionRevision();
     extras[2] = this.world?.distantSurface?.handoff?.texture.version ?? -1;
+    if (this.splitShadows?.enabled) {
+      this.splitShadows.prepare(this.sunLight, extras[0], getTorusViewCorrectionRevision(), extras[2]);
+    }
     if (this.shadowCache.needsRender(this.scene, shadow, this.sunLight, extras)) {
       shadow.needsUpdate = true;
       this.shadowThrottleRemaining = fastFlight ? 2 : 0;
@@ -2677,6 +2728,10 @@ export class SceneRenderer {
       setTorusViewCorrection(this.flatCameraPosition);
       applyCameraBend(this.camera);
       cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false);
+      if (this.terrainOcclusion) {
+        const target = this.lightingQuality === 'ultra' ? undefined : this.emissiveBloom?.sceneTarget;
+        this.world.distantSurface.voxels.setOcclusion(this.terrainOcclusion.update(this.renderer, this.world, this.camera, target));
+      }
       // Auto resolution responds to GPU pressure while turning. It must not
       // lower terrain LOD and then refine it again when the camera stops.
       // Clamp the LOD reference height to 720 CSS px so taller Retina windows

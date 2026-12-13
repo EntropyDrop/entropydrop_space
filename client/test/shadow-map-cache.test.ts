@@ -20,6 +20,27 @@ function fixture() {
   return { scene, light, caster, receiver, cache, extras, frame };
 }
 
+test('terrain snapshot ignores moving entities but follows caster and lighting changes', () => {
+  const { scene, light, caster, receiver, extras } = fixture();
+  receiver.userData.staticTerrainCaster = true;
+  receiver.castShadow = true;
+  const cache = new ShadowMapCache(true);
+  const dirty = () => { scene.updateMatrixWorld(true); return cache.needsRender(scene, light.shadow, light, extras); };
+  assert.equal(dirty(), true);
+  caster.position.x++;
+  assert.equal(dirty(), false);
+  receiver.position.x++;
+  assert.equal(dirty(), true);
+  assert.equal(dirty(), false);
+  extras[2]++;
+  assert.equal(dirty(), true);
+  light.position.y++;
+  assert.equal(dirty(), true);
+  receiver.removeFromParent();
+  assert.equal(dirty(), true);
+  assert.equal(dirty(), false);
+});
+
 test('an unchanged shadow pass reuses the previous map', () => {
   const { frame, cache } = fixture();
   assert.equal(frame(), true, 'first frame renders');

@@ -52,6 +52,7 @@ export class NearTerrainBatches {
     mesh.traverse(child => {
       const leaf = child as THREE.Mesh;
       if (!leaf.isMesh) return;
+      leaf.userData.staticTerrainCaster = this.isOpaque(leaf);
       const materials = Array.isArray(leaf.material) ? leaf.material : [leaf.material];
       leaves.push({ mesh: leaf, visible: leaf.visible, castShadow: leaf.castShadow, geometry: leaf.geometry,
         materials: materials.map(material => ({ material, version: material.version, visible: material.visible })) });
@@ -69,6 +70,7 @@ export class NearTerrainBatches {
     const parent = mesh.parent;
     mesh.removeFromParent();
     if (!member) return;
+    for (const leaf of member.leaves) delete leaf.mesh.userData.staticTerrainCaster;
     this.members.delete(mesh);
     const region = member.region;
     if (parent === region.group && (mesh.visible || member.visible)) region.group.needsUpdate = true;
@@ -111,7 +113,8 @@ export class NearTerrainBatches {
       member.visible = mesh.visible;
       for (const state of member.leaves) {
         const leaf = state.mesh;
-        opaque &&= this.isOpaque(leaf);
+        leaf.userData.staticTerrainCaster = this.isOpaque(leaf);
+        opaque &&= leaf.userData.staticTerrainCaster;
         changed ||= leaf.visible !== state.visible || leaf.castShadow !== state.castShadow || leaf.geometry !== state.geometry;
         state.visible = leaf.visible; state.castShadow = leaf.castShadow; state.geometry = leaf.geometry;
         const leafMaterial = leaf.material;
@@ -145,6 +148,12 @@ export class NearTerrainBatches {
   geometryUpdated(mesh: THREE.Mesh) {
     const region = this.members.get(mesh)?.region;
     if (region && mesh.parent === region.group) region.group.needsUpdate = true;
+  }
+
+  /** A depth capture must exclude transparent, dynamic and distant meshes. */
+  getOpaqueGroup() {
+    const group = this.regions.get('opaque')?.group;
+    return this.enabled && group?.visible && this.root.visible ? group : null;
   }
 
   getStats() {

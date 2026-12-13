@@ -62,7 +62,7 @@
 .hud-home-logo {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-inline-size: 24px;
   min-block-size: 24px;
   color: var(--text-main);
@@ -73,7 +73,7 @@
 }
 
 .hud-home-logo:hover {
-  color: #ffffff;
+  color: var(--accent-light);
 }
 
 .hud-home-logo:focus-visible {
@@ -81,32 +81,24 @@
   outline-offset: 3px;
 }
 
-.hud-home-logo-mark {
-  display: block;
-  flex-shrink: 0;
-  width: 22px;
-  height: 22px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  box-shadow: 1px 1px 0px rgba(0, 0, 0, 0.85);
-}
-
 .hud-home-logo-text {
   font-weight: 700;
-  letter-spacing: 0.4px;
+  letter-spacing: inherit;
   white-space: nowrap;
 }
 
 .hud-home-logo-mobile {
   min-inline-size: 44px;
   min-block-size: 44px;
-  padding: 6px 10px 6px 8px;
+  padding: 6px 12px;
   background: var(--bg-surface-glass);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--card-shadow);
   font-size: 13px;
-  text-shadow: 1px 1px 0px #000;
+  letter-spacing: 0.5px;
+  text-shadow: 2px 2px 0px #000;
 }
 
 .hud-home-logo-mobile:hover,
@@ -117,6 +109,7 @@
 
 .hud-badge-dot {
   display: inline-block;
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   background: var(--accent-active);
@@ -199,7 +192,15 @@
 .hud-bandwidth { display: flex; gap: 16px; margin-top: 4px; color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .hud-bandwidth > span { min-width: 90px; }
 .hud-bandwidth-arrow { color: var(--accent-light); }
-@media (prefers-reduced-motion: reduce) { .hud-terrain-fill { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .hud-terrain-fill,
+  .hud-home-logo {
+    transition: none;
+  }
+  .hud-badge-dot {
+    animation: none;
+  }
+}
 
 /* =========================================================================
    HUD NEARBY ENTITIES WIDGET (Top-Left)

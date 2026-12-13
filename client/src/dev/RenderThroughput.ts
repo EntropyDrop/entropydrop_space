@@ -21,7 +21,7 @@ export function throughputSummary(elapsedMs: number[], frames: number) {
 
 /** Run only in an isolated local fixture. No display callbacks, timer readback or
  * canvas presentation in the measured submission/completion loop. */
-export async function measureRenderThroughput(game: any, surface: any, batches = 120, steps = 24) {
+export async function measureRenderThroughput(game: any, surface: any, batches = 120, steps = 24, viewPitch = .2) {
   if (!import.meta.env.DEV || !game?.offline || !surface?.complete || surface.paused) throw Error('Use the offline LOD fixture.');
   if (!Number.isInteger(batches) || batches < 4 || batches > 512 || !Number.isInteger(steps) || steps < 1 || steps > 64)
     throw Error('Use 4-512 batches and 1-64 movement steps.');
@@ -51,9 +51,11 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
       stable = !surface.polling && !layer.hasPendingWork && !layer.hasPendingTransitions
         && game.world.getTerrainAoiLoadProgress().ready && !game.world.distantSurface.handoff.changes.size ? stable + 1 : 0;
     }
-    const workload = { width, height, batches, batchSize, steps, quality: scene.getLightingQuality(),
+    const workload = { width, height, batches, batchSize, steps, pitch: viewPitch, quality: scene.getLightingQuality(),
       shadows: scene.getShadowsEnabled(), scale: scene.getResolutionScaleState().scale, mode: surface.mode,
       zones: surface.installed, fineZones: surface.fineZones, settings: game.world.getDistantSurfaceSettings(),
+      localMaps: arena.localMapUpdates, screenError: layer.getScreenErrorEnabled(),
+      splitShadows: !!scene.splitShadows?.enabled, hiz: !!scene.terrainOcclusion,
       faces: arena.stats.residentFaces, timestampQuery: renderer.hasFeature('timestamp-query') };
     const validateResidency = () => {
       const planned = layer.group.userData.voxelLodStats?.faces;
@@ -89,11 +91,25 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
       }
       return original(...args);
     }));
+    const caster = workload.shadows ? new THREE.Mesh(new THREE.BoxGeometry(2, 3, 2), new THREE.MeshStandardNodeMaterial()) : null;
+    if (caster) {
+      caster.position.copy(game.playerPhysics.position);
+      caster.position.x -= 6; caster.position.y += 2;
+      caster.castShadow = true; caster.frustumCulled = false;
+      scene.scene.add(caster);
+      undo.push(() => { caster.removeFromParent(); caster.geometry.dispose(); caster.material.dispose(); });
+    }
+    let sample = 0;
     const render = (frame: number, x = 0) => {
+      if (caster) caster.position.z = game.playerPhysics.position.z + Math.sin(++sample * .1) * 2;
       game.controller.yaw = Math.PI / 2 + .65 * Math.sin(frame * Math.PI / 60);
-      game.controller.pitch = .2;
+      game.controller.pitch = viewPitch;
       game.controller.updateRender(0);
       scene.camera.position.x += x;
+      // Three normally advances this in its own display callback. Each
+      // offscreen render must also run frame-scoped nodes (notably shadows).
+      renderer._nodes.nodeFrame.update();
+      renderer.info.frame = renderer._nodes.nodeFrame.frameId;
       renderer.info.reset();
       scene.render(true, true);
     };
@@ -115,8 +131,9 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
         || scene.getShadowsEnabled() !== workload.shadows) throw Error('Steady render workload changed.');
     };
     const runs = [];
+    let stillImage = '';
     for (const turning of [false, true]) {
-      const frames: { cpuMs: number; lodMs: number; draws: number; triangles: number; farFaces: number }[] = [];
+      const frames: { cpuMs: number; lodMs: number; draws: number; triangles: number; farFaces: number; mapBytes: number; mapSpanBytes: number; mapWrites: number; occluded: number }[] = [];
       const elapsedMs: number[] = [], gpuMs: number[] = [];
       await drain();
       for (let b = -16; b < batches; b++) {
@@ -127,7 +144,9 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
           render(turning ? b * batchSize + i : 0);
           const cpuMs = performance.now() - at;
           if (b >= 0) frames.push({ cpuMs, lodMs, draws: renderer.info.render.drawCalls,
-            triangles: renderer.info.render.triangles, farFaces: arena.stats.drawnFaces });
+            triangles: renderer.info.render.triangles, farFaces: arena.stats.drawnFaces,
+            mapBytes: arena.stats.mapUploadBytes, mapSpanBytes: arena.stats.mapSpanBytes,
+            mapWrites: arena.stats.mapWrites, occluded: arena.stats.occludedFaces ?? 0 });
         }
         await drain();
         if (b >= 0) elapsedMs.push(performance.now() - start);
@@ -147,8 +166,16 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
         } finally { timeline.dispose(); }
       }
       steady();
+      if (!turning) {
+        if (workload.hiz && (!scene.terrainOcclusion.stats.accepted || !arena.occlusion))
+          throw Error(scene.terrainOcclusion.stats.error || 'No stable depth capture during still measurement.');
+        if (workload.splitShadows && !scene.splitShadows.stats.restores) throw Error('No terrain shadow reuse.');
+        stillImage = await capture();
+      }
       runs.push({ motion: turning ? 'turn' : 'still', ...throughputSummary(elapsedMs, batchSize),
-        draws: counts(frames.map(f => f.draws)), farFaces: counts(frames.map(f => f.farFaces)),
+        mapBytes: counts(frames.map(f => f.mapBytes)), mapSpanBytes: counts(frames.map(f => f.mapSpanBytes)),
+        mapWrites: counts(frames.map(f => f.mapWrites)),
+        occluded: counts(frames.map(f => f.occluded)), draws: counts(frames.map(f => f.draws)), farFaces: counts(frames.map(f => f.farFaces)),
         cpu: summarize(frames.map(f => f.cpuMs)), lod: summarize(frames.map(f => f.lodMs)),
         gpuSpan: gpuMs.length ? summarize(gpuMs) : null, elapsedMs, gpuMs, frames });
     }
@@ -158,17 +185,19 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
     if (!workload.timestampQuery) render(119);
     const images = [await capture()];
     const movement: { step: number; firstMs: number; readyMs: number; settledMs: number; faces: number; packetBytes: number;
-      packets: number; resident: number; cpuMs: number[]; lod: number[]; publicationMs: number[] }[] = [];
+      packets: number; mapBytes: number; mapSpanBytes: number; mapWrites: number; resident: number; cpuMs: number[]; lod: number[]; publicationMs: number[] }[] = [];
     const stats = layer.group.userData.voxelLodWorkStats;
     for (let step = 1; step <= steps; step++) {
       const start = performance.now(), cpuMs = [], lod = [], publicationMs = [];
       let readyMs: number | null = null, firstMs: number | null = null;
       packetBytes = packets = faces = 0;
+      let mapBytes = 0, mapSpanBytes = 0, mapWrites = 0;
       do {
         check();
         const published = stats.publications;
         const at = performance.now();
         render(0, step * 16);
+        mapBytes += arena.stats.mapUploadBytes; mapSpanBytes += arena.stats.mapSpanBytes; mapWrites += arena.stats.mapWrites;
         cpuMs.push(performance.now() - at); lod.push(lodMs);
         if (stats.publications > published) publicationMs.push(stats.workMs);
         await drain();
@@ -178,14 +207,17 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
       if (!packets || !faces || firstMs === null || readyMs === null) throw Error('Movement did not exercise LOD publication.');
       validateResidency();
       movement.push({ step, firstMs, readyMs, settledMs: performance.now() - start, faces, packetBytes, packets,
-        resident: arena.stats.residentFaces, cpuMs, lod, publicationMs });
+        mapBytes, mapSpanBytes, mapWrites, resident: arena.stats.residentFaces, cpuMs, lod, publicationMs });
     }
+    sample = 0;
     for (let i = 0; i < 8; i++) render(0, steps * 16);
-    images.push(await capture());
+    images.push(await capture(), stillImage);
     const validation = await device.popErrorScope(); scoped = false;
     if (validation) throw Error(validation.message);
-    const total = (key: 'packetBytes' | 'faces' | 'packets') => movement.reduce((n, step) => n + step[key], 0);
-    return { workload, runs, movement, images, updates: { first: summarize(movement.map(s => s.firstMs)),
+    if (scene.terrainOcclusion?.stats.error) throw Error(scene.terrainOcclusion.stats.error);
+    const total = (key: 'mapBytes' | 'mapSpanBytes' | 'mapWrites' | 'packetBytes' | 'faces' | 'packets') => movement.reduce((n, step) => n + step[key], 0);
+    return { workload, runs, movement, images, diagnostics: { shadows: scene.splitShadows?.stats, hiz: scene.terrainOcclusion?.stats },
+      updates: { mapBytes: total('mapBytes'), mapSpanBytes: total('mapSpanBytes'), mapWrites: total('mapWrites'), first: summarize(movement.map(s => s.firstMs)),
       publication: summarize(movement.flatMap(s => s.publicationMs)), ready: summarize(movement.map(s => s.readyMs)),
       settled: summarize(movement.map(s => s.settledMs)), cpu: summarize(movement.flatMap(s => s.cpuMs)),
       lod: summarize(movement.flatMap(s => s.lod)), faces: total('faces'), bytes: total('packetBytes'), packets: total('packets') } };

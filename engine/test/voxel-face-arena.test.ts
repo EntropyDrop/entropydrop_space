@@ -1007,3 +1007,71 @@ test('grouped columns coalesce independent mask draws and keep neighbor dependen
   assert.equal(run([0, 4, 8, 12]), 2);
   assert.equal(run([0, 0, 1, 1]), 4);
 });
+
+test('local map writes skip unchanged entries and preserve exactly the same page contents', t => {
+  setWorldProjection('flat');
+  t.after(() => setWorldProjection('torus'));
+  const run = (local: boolean, compact: boolean) => {
+    const group = new THREE.BundleGroup();
+    for (const [i, n] of [32, 96, 32].entries()) {
+      const mesh = source(n * 16, i * 128);
+      mesh.userData.maskedMaterial = mesh.material;
+      mesh.geometry.userData.voxelProjection = 'flat';
+      const bounds = new Float32Array(n * 12);
+      for (let b = 0; b < n; b++) {
+        const x = i * 128 + Math.min(4, Math.max(0, b - 12)) * 16;
+        bounds.set([0, 0, -500, 1, 0, 0, 0, 2, x + 2, x + 14, 2, 14], b * 12);
+      }
+      mesh.geometry.userData.voxelVisibility = bounds;
+      group.add(mesh);
+    }
+    const arena = new VoxelFaceArena(group, make);
+    const data = new Uint8Array(1024 * 128 * 2);
+    const coverage = new THREE.DataTexture(data, 1024, 128, THREE.RGFormat);
+    t.after(() => { arena.dispose(); coverage.dispose(); });
+    arena.localMapUpdates = local;
+    arena.setCompactMapsEnabled(compact);
+    const camera = new THREE.Vector3(), frustum = new THREE.Frustum();
+    frustum.planes.forEach(p => p.setComponents(0, 0, 0, 1));
+    const tick = (index: number) => {
+      data.fill(0);
+      data[index * 2] = data[(16 + index) * 2] = 255;
+      coverage.needsUpdate = true;
+      arena.setView(camera, frustum, coverage, true);
+      arena.restoreSources();
+      arena.sync(Infinity);
+    };
+    tick(1);
+    const page = arena.pages[0];
+    page.map.clearUpdateRanges();
+    tick(2);
+    return { bytes: arena.stats.mapUploadBytes, span: arena.stats.mapSpanBytes, writes: arena.stats.mapWrites, map: page.map.array.slice() };
+  };
+  for (const compact of [false, true]) {
+    const ref = run(false, compact), local = run(true, compact);
+    assert.deepEqual(local.map, ref.map);
+    assert.equal(ref.writes, 1);
+    assert.equal(local.span, ref.bytes);
+    assert.equal(local.writes, 2);
+    assert.equal(local.bytes, 2 * (compact ? 4 : 8) * 4);
+    assert.ok(local.bytes < ref.bytes);
+  }
+});
+
+test('invalidating terrain depth immediately restores previously occluded faces inside the view guard', () => {
+  const f = cullingFixture(true);
+  try {
+    f.tick();
+    const initial = f.arena.stats.visibleFaces;
+    assert.ok(initial > 0);
+    f.arena.setOcclusion({ occluded: () => true });
+    f.tick(f.coverage, true);
+    assert.equal(f.arena.stats.occludedFaces, initial);
+    assert.equal(f.arena.stats.visibleFaces, 0);
+    f.arena.setOcclusion(null);
+    f.camera.position.x += .0001;
+    f.tick(f.coverage, true);
+    assert.equal(f.arena.stats.occludedFaces, 0);
+    assert.equal(f.arena.stats.visibleFaces, initial);
+  } finally { f.arena.dispose(); f.coverage.dispose(); }
+});

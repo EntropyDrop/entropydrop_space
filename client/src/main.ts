@@ -435,12 +435,17 @@ class Game {
     reportProgress?: (value: number, message: string) => void,
   ) {
     if (!needsFirstEntryGraphicsBenchmark()) return;
-    reportProgress?.(92, 'Running quick graphics performance test…');
+    const stageLabel = {
+      gpu: 'Measuring graphics and terrain rendering…',
+      cpu: 'Checking voxel processing speed…',
+      apply: 'Choosing graphics and terrain detail…',
+    };
     try {
       await this.uiStore.runGraphicsPerformanceBenchmark({
         force: false,
         overwriteExisting: false,
         notify: false,
+        onProgress: stage => reportProgress?.(92, stageLabel[stage]),
       });
     } catch (error) {
       console.warn('First-entry graphics performance test failed; keeping default settings.', error);

@@ -46,12 +46,13 @@ export interface DistantSurfaceSettings extends VoxelTextureBakeSettings {
   renderDistanceChunks: number;
   dataBudgetMiB: number;
   geometryBudgetMiB: number;
+  adaptiveLod: boolean;
   torusBackfaceCulling: boolean;
 }
 export type DistantSurfaceSettingKey = keyof DistantSurfaceSettings;
 export const DEFAULT_DISTANT_SURFACE_SETTINGS: Readonly<DistantSurfaceSettings> = Object.freeze({
   subdivisionSizePx2: 64, renderDistanceChunks: 2048, dataBudgetMiB: 512, geometryBudgetMiB: 160,
-  torusBackfaceCulling: false, textureProxyBatching: 1,
+  adaptiveLod: false, torusBackfaceCulling: false, textureProxyBatching: 1,
   ...DEFAULT_VOXEL_TEXTURE_BAKE,
 });
 export const DISTANT_SURFACE_SETTING_LIMITS = Object.freeze({
@@ -72,6 +73,7 @@ export function normalizeDistantSurfaceSettings(
   value: Partial<DistantSurfaceSettings> | null | undefined,
 ): DistantSurfaceSettings {
   const normalized = { ...DEFAULT_DISTANT_SURFACE_SETTINGS };
+  normalized.adaptiveLod = value?.adaptiveLod === true;
   normalized.torusBackfaceCulling = value?.torusBackfaceCulling === true;
   normalized.textureProxyEnabled = value?.textureProxyEnabled === undefined ? DEFAULT_VOXEL_TEXTURE_BAKE.textureProxyEnabled : value.textureProxyEnabled === true;
   normalized.textureProxyLinear = value?.textureProxyLinear === undefined ? DEFAULT_VOXEL_TEXTURE_BAKE.textureProxyLinear : value.textureProxyLinear === true;
@@ -1622,6 +1624,7 @@ export class DistantSurfaceLayer {
     const geometryChanged = next.subdivisionSizePx2 !== this.settings.subdivisionSizePx2
       || next.renderDistanceChunks !== this.settings.renderDistanceChunks;
     this.settings = next;
+    this.voxels.setScreenErrorEnabled(next.adaptiveLod);
     this.voxels.setTorusBackfaceCullingEnabled(next.torusBackfaceCulling);
     this.voxels.setTextureBakeSettings(next);
     this.voxels.setTextureBatching(next.textureProxyBatching === 0 ? 0 : next.textureProxyEnabled ? next.textureProxyBatching : 1);

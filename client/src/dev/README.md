@@ -578,8 +578,11 @@ Use `dev_lod=world` for the complete 128-zone working set. It repeats one real
 Aether district at all world coordinates through the normal download allocator;
 it tests global geometry/cache pressure without generating or storing 128 copies
 of every source mip. The panel explicitly labels this repeated-district fixture.
-`npm run bench:voxel-lod` also checks whole-world quality, packed memory, zoom
-budgeting, recovery and rotation stability without a browser.
+`npm run bench:voxel-lod` also checks whole-world quality, zoom budgeting,
+recovery and rotation stability without a browser. Add `-- --screen-error`
+to exercise Adaptive Terrain Detail. The synchronous reference reports
+compact face attributes in `packedMiB` and aligned publication attributes
+in `alignedMiB`. Both exclude visibility metadata and page overhead.
 
 Wait for `8/8 districts` and stable LOD publications, then rotate for at least 20 seconds.
 For Copper, **City overview** moves to a fixed aerial view of the actual surrounding
@@ -623,9 +626,10 @@ Increasing Voxel Geometry Budget refits selection at a stationary camera too.
 Source-detail shortages are reported separately: refinement may still be
 loading or constrained by Terrain Detail Cache. Even an actual 1 px^2 geometry
 threshold cannot recover details absent from the downloaded source.
-`npm run bench:voxel-lod -- --high-detail` additionally checks recovery from
-the default geometry cap to a 1 px^2 target with 512 MiB; it deliberately
-allocates hundreds of MiB and is opt-in.
+`npm run bench:voxel-lod -- --high-detail` checks recovery to 4 px^2 when
+raising the geometry budget to 512 MiB. It also tests budget utilization at
+1 px^2, where the repeated fixture can exceed 512 MiB. This opt-in run
+allocates hundreds of MiB.
 
 Defaults: 64 CSS px^2 subdivision area, 2048 chunks far render distance
 (32768 m, covering the finite torus without repetition), and a 16-chunk maximum

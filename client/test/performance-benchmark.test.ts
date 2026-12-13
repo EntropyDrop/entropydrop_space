@@ -17,6 +17,7 @@ import {
   computeBenchmarkMetrics,
   computeEffectiveTargetPixels,
   measureCpuPerformance,
+  detectBenchmarkEnvironment,
   measureWebGpuPerformance,
   needsFirstEntryGraphicsBenchmark,
   readStoredBenchmarkRecord,
@@ -54,6 +55,8 @@ function makeEnv(overrides: Partial<BenchmarkEnvironment> = {}): BenchmarkEnviro
 
 function createMockGpuDevice(options: {
   passMs: number;
+  geometryMs?: number;
+  timestamps?: 'valid' | 'zero';
   setupValidationError?: boolean;
   setupOomError?: boolean;
   submitValidationError?: boolean;
@@ -66,8 +69,12 @@ function createMockGpuDevice(options: {
   const batchPassCounts: number[] = [];
   let pendingScopeErrors: Array<{ filter: string; error: Error | null }> = [];
   let submitCount = 0;
+  let terrain = false, gpuTime = 0;
+  const draws = new Set<number>();
 
   const device = {
+    features: new Set(options.timestamps ? ['timestamp-query'] : []),
+    createQuerySet: () => ({ destroy: () => destroyed.push('query') }),
     limits: {
       minUniformBufferOffsetAlignment: 256,
       maxBufferSize: 256 * 1024 * 1024,
@@ -105,6 +112,11 @@ function createMockGpuDevice(options: {
       let mapped = false;
       return {
         async mapAsync() { mapped = true; },
+        getMappedRange(offset: number, size: number) {
+          assert.ok(mapped);
+          assert.deepEqual([offset, size], [8, 16]);
+          return BigUint64Array.of(0n, options.timestamps === 'valid' ? BigInt(Math.round(gpuTime * 1e6)) : 0n).buffer;
+        },
         unmap() { mapped = false; },
         get mapped() { return mapped; },
         destroy: () => destroyed.push(desc.label ?? 'buffer'),
@@ -115,12 +127,18 @@ function createMockGpuDevice(options: {
       let passes = 0;
       let copied = false;
       return {
-        beginRenderPass() {
+        resolveQuerySet() {},
+        copyBufferToBuffer() {},
+        beginRenderPass(descriptor: GPURenderPassDescriptor) {
+          if (options.timestamps && !passes) assert.equal(descriptor.timestampWrites?.beginningOfPassWriteIndex, 0);
           passes++;
           return {
             setPipeline() {},
             setBindGroup() {},
-            draw() {},
+            draw(_vertices: number, instances: number) {
+              draws.add(instances);
+              terrain = instances > 2048;
+            },
             end() {},
           };
         },
@@ -141,13 +159,14 @@ function createMockGpuDevice(options: {
         for (const item of buffers) {
           assert.equal(item.copied, true, 'each batch must copy a pixel to force GPU sync');
         }
-        clock.value += totalPasses * options.passMs;
+        gpuTime = totalPasses * (terrain ? options.geometryMs ?? options.passMs : options.passMs);
+        clock.value += gpuTime + (options.timestamps ? 4 : 0);
       },
       async onSubmittedWorkDone() {},
     },
   };
 
-  return { device, destroyed, scopes, batchPassCounts, clock };
+  return { device, destroyed, scopes, batchPassCounts, clock, draws };
 }
 
 test('first-entry gate runs once on fresh storage and skips on second entry', () => {
@@ -331,6 +350,7 @@ test('WebGPU micro-benchmark adapts batch size, cleans up resources, and handles
   assert.ok(Math.abs(slowResult.gpuPassMs - 60) < 0.01);
   assert.ok(slow.batchPassCounts.every(count => count === 1));
   assert.equal(slow.scopes.length, 0);
+  assert.deepEqual([...slow.draws], [2048], 'a clear Low score needs no geometry probe');
 
   // Setup OOM / validation error / pipeline reject / submit validation error all fail safely.
   for (const failure of [
@@ -564,4 +584,127 @@ test('game entry flows wire first-entry calibration while dev offline benchmarks
   assert.doesNotMatch(devOfflineSource, /ensureFirstEntryGraphicsCalibration|runGraphicsPerformanceBenchmark/);
   assert.match(modalsSource, /id="setting-perf-benchmark-btn"/);
   assert.match(modalsSource, /Auto-Detect Graphics/);
+});
+
+test('timestamp batches separate terrain from shading and do not charge the CPU readback delay', async () => {
+  for (const timestamps of ['valid', 'zero'] as const) {
+    const mock = createMockGpuDevice({ passMs: 1, geometryMs: 6, timestamps });
+    const result = await measureWebGpuPerformance(mock.device, {
+      now: () => mock.clock.value, isVisible: () => true, yieldToMain: async () => {},
+    });
+    assert.deepEqual([...mock.draws], [2048, 262144]);
+    assert.equal(mock.scopes.length, 0);
+    assert.ok(mock.destroyed.includes('query') && mock.destroyed.includes('Space.PerfBench.Resolve'));
+    if (timestamps === 'valid') {
+      assert.equal(result.timingSource, 'timestamp');
+      assert.equal(result.gpuPassMs, 1);
+      assert.equal(result.geometryPassMs, 6);
+    } else {
+      assert.equal(result.timingSource, 'queue');
+      assert.ok(result.gpuPassMs > 1 && result.geometryPassMs > 6);
+    }
+  }
+});
+
+test('geometry pressure lowers terrain independently of pixel resolution and reduces memory', () => {
+  const environment = makeEnv({ viewportWidth: 1280, viewportHeight: 720, devicePixelRatio: 2 });
+  const choose = (geometryPassMs: number, gpuPassMs = .5, cpuTaskMs = 5) => selectGraphicsPreset(
+    computeBenchmarkMetrics({ gpuPassMs, geometryPassMs, cpuTaskMs, gpuMeasured: true, durationMs: 80, environment }),
+    environment);
+  const profiles = [1, 3, 6, 20].map(ms => choose(ms));
+  assert.deepEqual(profiles.map(p => p.terrainTier), ['ultra', 'high', 'medium', 'low']);
+  assert.deepEqual(profiles.map(p => p.distantSurfaceSettings.adaptiveLod), [false, false, true, true]);
+  assert.deepEqual(profiles.map(p => p.distantSurfaceSettings.subdivisionSizePx2), [48, 64, 80, 128]);
+  assert.deepEqual(profiles.map(p => p.distantSurfaceSettings.geometryBudgetMiB), [256, 192, 128, 64]);
+  assert.deepEqual(profiles.map(p => p.renderDistance), [12, 10, 8, 6]);
+  assert.equal(profiles[2].tier, 'high');
+  assert.equal(profiles[3].resolutionScale, '1', 'geometry alone does not require fewer pixels');
+  assert.equal(choose(1, 24).resolutionScale, '0.25');
+  assert.equal(choose(1, .5, 120).terrainTier, 'low');
+  assert.equal(profiles[3].distantSurfaceSettings.textureProxyBatching, 0);
+});
+
+test('graphics classification respects actual device storage, memory and fallback adapter limits', () => {
+  const fast = { score: 95, gpuMeasured: true };
+  const env = detectBenchmarkEnvironment({ device: {
+    limits: { maxBufferSize: 268435456, maxStorageBufferBindingSize: 16777216 },
+    adapterInfo: { isFallbackAdapter: true },
+  } });
+  assert.equal(env.isFallbackAdapter, true);
+  assert.equal(env.maxBufferSize, 16777216);
+  assert.equal(classifyPerformanceTier(fast, makeEnv({ maxBufferSize: env.maxBufferSize })), 'low');
+  assert.equal(classifyPerformanceTier(fast, makeEnv({ deviceMemoryGiB: 4 })), 'medium');
+  assert.equal(classifyPerformanceTier(fast, makeEnv({ maxTextureSize: 2048 })), 'high');
+  const invalid = computeBenchmarkMetrics({
+    gpuMeasured: true, gpuPassMs: NaN, geometryPassMs: Infinity, cpuTaskMs: NaN, durationMs: 40, environment: makeEnv(),
+  });
+  assert.equal(invalid.gpuMeasured, false);
+  assert.equal(invalid.geometryPassMs, 0);
+  assert.equal(invalid.timingSource, 'unavailable');
+  assert.ok(Number.isFinite(invalid.score));
+});
+
+test('a hidden or failed GPU test leaves first entry retryable and never overwrites manual preferences', async () => {
+  for (const visible of [true, false]) {
+    const storage = memoryStorage({ [GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled]: 'true' });
+    const store = new SpaceUiStore();
+    const mock = createMockGpuDevice({ passMs: 1, pipelineReject: true });
+    const options = {
+      storage, benchmarkOptions: {
+        gpuContext: { device: mock.device }, environment: makeEnv(), isVisible: () => visible,
+        yieldToMain: async () => {}, now: () => (mock.clock.value += .5),
+      },
+    };
+    assert.equal(await store.runGraphicsPerformanceBenchmark(options), null);
+    assert.equal(needsFirstEntryGraphicsBenchmark(storage), true);
+    assert.equal(await store.runGraphicsPerformanceBenchmark({ ...options, force: true }), null);
+    assert.deepEqual([...storage.map], [[GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled, 'true']]);
+    assert.equal(store.getSnapshot().graphicsBenchmarkRunning, false);
+  }
+});
+
+test('1 ms timer quantization counts all CPU work between ticks', () => {
+  let reads = 0;
+  const fine = measureCpuPerformance(() => reads++ / 8);
+  reads = 0;
+  const coarse = measureCpuPerformance(() => Math.floor(reads++ / 8));
+  assert.equal(fine.cpuTaskMs, 2.5);
+  assert.equal(coarse.cpuTaskMs, fine.cpuTaskMs);
+});
+
+test('a stalled GPU compiler releases the error scopes and returns control', async () => {
+  const mock = createMockGpuDevice({ passMs: 1 });
+  mock.device.createRenderPipelineAsync = () => new Promise<never>(() => {});
+  const result = await measureWebGpuPerformance(mock.device, { isVisible: () => true });
+  assert.equal(result.measured, false);
+  assert.equal(mock.scopes.length, 0);
+});
+
+test('a sub-tick GPU probe still measures full batches and rejects a frozen clock', async () => {
+  for (const frozen of [false, true]) {
+    const mock = createMockGpuDevice({ passMs: .25, geometryMs: 2 });
+    const result = await measureWebGpuPerformance(mock.device, {
+      now: () => frozen ? 0 : Math.floor(mock.clock.value),
+      isVisible: () => true, yieldToMain: async () => {},
+    });
+    assert.equal(result.measured, !frozen);
+    if (!frozen) {
+      assert.equal(result.gpuPassMs, .25);
+      assert.equal(result.geometryPassMs, 2);
+      assert.equal(result.timingSource, 'queue');
+    }
+  }
+});
+
+test('a GPU speeding up after warmup gets two more batches within the sampling budget', async () => {
+  const settings = { passMs: 2, geometryMs: 3 };
+  const mock = createMockGpuDevice(settings);
+  const result = await measureWebGpuPerformance(mock.device, {
+    now: () => mock.clock.value, isVisible: () => true,
+    yieldToMain: async () => { if (mock.batchPassCounts.length >= 4) settings.passMs = 1; },
+  });
+  assert.equal(result.samples.length, 5);
+  assert.equal(result.geometrySamples.length, 3);
+  assert.equal(result.gpuPassMs, 1);
+  assert.equal(result.geometryPassMs, 3);
 });

@@ -1,19 +1,19 @@
 import {
-  DEFAULT_DISTANT_SURFACE_SETTINGS,
   normalizeDistantSurfaceSettings,
   type DistantSurfaceSettings,
 } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { isTouchCapableDevice } from '../controls/MobileInput.ts';
 import { RESOLUTION_SCALE_PRESETS } from './AdaptiveResolution.ts';
 import {
-  DEFAULT_LIGHTING_QUALITY,
   LIGHTING_QUALITY_SETTING_KEY,
   type LightingQuality,
 } from './LightingQuality.ts';
 import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 
+// Keep the existing key. Payload versions are validated separately, and
+// fully configured users keep their choices until they request another test.
 export const GRAPHICS_BENCHMARK_STORAGE_KEY = 'space_graphics_benchmark_v1';
-export const GRAPHICS_BENCHMARK_VERSION = 1;
+export const GRAPHICS_BENCHMARK_VERSION = 2;
 
 export const GRAPHICS_SETTING_STORAGE_KEYS = Object.freeze({
   lightingQuality: LIGHTING_QUALITY_SETTING_KEY,
@@ -30,6 +30,7 @@ export type DeviceClass = 'desktop' | 'mobile';
 export type BenchmarkResolutionScale = `${typeof RESOLUTION_SCALE_PRESETS[number]}`;
 
 export interface GraphicsPreset {
+  readonly terrainTier: PerformanceTier;
   readonly tier: PerformanceTier;
   readonly deviceClass: DeviceClass;
   readonly lightingQuality: LightingQuality;
@@ -53,7 +54,13 @@ export interface BenchmarkEnvironment {
   readonly isFallbackAdapter: boolean;
 }
 
+export type GpuTimingSource = 'timestamp' | 'queue' | 'unavailable';
+
 export interface PerformanceBenchmarkMetrics {
+  readonly timingSource: GpuTimingSource;
+  readonly geometryPassMs: number;
+  readonly terrainScore: number;
+  readonly pixelScore: number;
   /** Median GPU pass time (ms) on the canonical HDR voxel workload. */
   readonly gpuPassMs: number;
   /** Effective full-resolution pixel count (respecting 2x DPR and 2560px HDR caps). */
@@ -71,6 +78,9 @@ export interface PerformanceBenchmarkMetrics {
 }
 
 export interface StoredGraphicsBenchmarkRecord {
+  readonly timingSource?: GpuTimingSource;
+  readonly terrainTier?: PerformanceTier;
+  readonly geometryPassMs?: number;
   readonly version: number;
   readonly completedAt: number;
   readonly deviceClass: DeviceClass;
@@ -117,10 +127,14 @@ const MAX_DEVICE_PIXEL_RATIO = 2;
 
 const GPU_TARGET_SIZE = 768;
 const GPU_QUAD_INSTANCES = 2048;
+const GPU_TERRAIN_FACES = 256 * 256 * 4;
+const GPU_TIMEOUT_MS = 1200;
 const GPU_MAX_BATCH_PASSES = 32;
-const GPU_TARGET_BATCH_MS = 36;
+const GPU_TARGET_BATCH_MS = 15;
 const GPU_MAX_TOTAL_MS = 280;
-const GPU_SLOW_PROBE_MS = 45;
+// Even at the smallest mobile viewport a 28 ms fill pass scores below
+// Medium, including the maximum CPU contribution to the composite score.
+const GPU_SLOW_PROBE_MS = 28;
 const GPU_BYTES_PER_ROW_ALIGNMENT = 256;
 
 const CPU_CHUNK_EDGE = 16;
@@ -163,16 +177,19 @@ fn vs_main(
   );
   let corner = corners[vid];
   let inst = f32(iid);
-  let layer = floor(inst / 256.0);
-  let slot = inst - layer * 256.0;
-  let gx = floor(slot / 16.0);
-  let gz = slot - gx * 16.0;
+  // The terrain path trades overdraw and lighting for many tiny quads.
+  let terrain = uBench.params.z > 0.0;
+  let grid = select(16.0, 256.0, terrain);
+  let layer = floor(inst / (grid * grid));
+  let slot = inst - layer * grid * grid;
+  let gx = floor(slot / grid);
+  let gz = slot - gx * grid;
   let passPhase = uBench.params.x * 0.13 + uBench.params.y;
 
   // Tile quads across NDC with slight jitter per layer for consistent ~7x overdraw.
-  let offsetX = ((gx + 0.5) / 16.0) * 2.0 - 1.0 + sin(layer * 1.7 + passPhase) * 0.04;
-  let offsetY = ((gz + 0.5) / 16.0) * 2.0 - 1.0 + cos(layer * 1.3 - passPhase) * 0.04;
-  let halfSize = 0.085;
+  let offsetX = ((gx + 0.5) / grid) * 2.0 - 1.0 + sin(layer * 1.7 + passPhase) * 0.04;
+  let offsetY = ((gz + 0.5) / grid) * 2.0 - 1.0 + cos(layer * 1.3 - passPhase) * 0.04;
+  let halfSize = select(0.085, 1.0 / grid, terrain);
   let px = offsetX + corner.x * halfSize;
   let py = offsetY + corner.y * halfSize;
 
@@ -187,7 +204,8 @@ fn vs_main(
   let n = normalize(vec3f(ct * cp, sp, st * cp) + vec3f(corner.x * 0.12, corner.y * 0.12, 0.25));
 
   // Monotonically decreasing Z (back-to-front) so depth testing stays deterministic.
-  let depth = clamp(0.95 - (inst / ${GPU_QUAD_INSTANCES}.0) * 0.88, 0.04, 0.98);
+  let total = select(${GPU_QUAD_INSTANCES}.0, ${GPU_TERRAIN_FACES}.0, terrain);
+  let depth = clamp(0.95 - (inst / total) * 0.88, 0.04, 0.98);
 
   var out: VertexOutput;
   out.position = vec4f(px, py, depth, 1.0);
@@ -204,6 +222,9 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+  if (uBench.params.z > 0.0) {
+    return vec4f(in.tint * (0.6 + 0.25 * in.normal.y + 0.02 * in.worldPos.z), 1.0);
+  }
   let n = normalize(in.normal);
   let viewDir = normalize(vec3f(0.25, 0.45, 0.85) - in.worldPos * 0.05);
   let sunDir = normalize(vec3f(0.52, 0.78, 0.34));
@@ -267,6 +288,13 @@ export function isValidBenchmarkRecord(value: unknown): value is StoredGraphicsB
     && typeof candidate.score === 'number' && Number.isFinite(candidate.score)
     && typeof candidate.gpuPassMs === 'number' && Number.isFinite(candidate.gpuPassMs)
     && typeof candidate.cpuTaskMs === 'number' && Number.isFinite(candidate.cpuTaskMs)
+    && candidate.score >= 0 && candidate.score <= 100
+    && candidate.gpuPassMs >= 0 && candidate.cpuTaskMs >= 0
+    && (candidate.terrainTier === undefined || VALID_TIERS.includes(candidate.terrainTier as PerformanceTier))
+    && (candidate.timingSource === undefined || (typeof candidate.timingSource === 'string'
+      && ['timestamp', 'queue', 'unavailable'].includes(candidate.timingSource)))
+    && (candidate.geometryPassMs === undefined || (typeof candidate.geometryPassMs === 'number'
+      && Number.isFinite(candidate.geometryPassMs) && candidate.geometryPassMs >= 0))
     && typeof candidate.gpuMeasured === 'boolean';
 }
 
@@ -356,10 +384,11 @@ export function detectBenchmarkEnvironment(
   const maxTextureSize = overrides.maxTextureSize
     ?? Number(gpuContext?.maxTextureSize ?? deviceLimits?.maxTextureDimension2D ?? 8192);
   const maxBufferSize = overrides.maxBufferSize
-    ?? Number(deviceLimits?.maxBufferSize ?? 256 * 1024 * 1024);
+    ?? Math.min(Number(deviceLimits?.maxBufferSize ?? 256 * 1024 * 1024),
+      Number(deviceLimits?.maxStorageBufferBindingSize ?? Infinity));
   const adapter = gpuContext?.adapter;
   const isFallbackAdapter = overrides.isFallbackAdapter
-    ?? Boolean(adapter?.info?.isFallbackAdapter ?? adapter?.isFallbackAdapter ?? false);
+    ?? Boolean(gpuContext?.device?.adapterInfo?.isFallbackAdapter ?? adapter?.info?.isFallbackAdapter ?? adapter?.isFallbackAdapter ?? false);
 
   return {
     deviceClass,
@@ -443,18 +472,25 @@ export function measureCpuPerformance(now: () => number = () => performance.now(
   // Warm up JIT tiering before measuring.
   let checksum = runChunkPass(1) + runChunkPass(2);
 
-  let passes = 0;
+  // Batch the clock reads. An isolated GC or scheduling pause should not
+  // permanently downgrade the CPU estimate on first entry.
+  const samples: number[] = [];
   const startedAt = now();
-  let elapsed = 0;
-  while (passes < CPU_MAX_PASSES) {
-    checksum = (checksum + runChunkPass(passes + 3)) | 0;
-    passes++;
-    elapsed = now() - startedAt;
-    if (passes >= CPU_MIN_PASSES && elapsed >= CPU_TARGET_MS) break;
+  let last = startedAt, samplePasses = 0;
+  for (let pass = 0; pass < CPU_MAX_PASSES; pass += CPU_MIN_PASSES) {
+    for (let i = 0; i < CPU_MIN_PASSES; i++) checksum = (checksum + runChunkPass(pass + i + 3)) | 0;
+    const end = now();
+    // Coarse timers may return the same value for several groups. Count
+    // all of their work instead of charging a whole clock tick to one group.
+    samplePasses += CPU_MIN_PASSES;
+    if (end - last >= 1) {
+      samples.push((end - last) / samplePasses);
+      last = end;
+      samplePasses = 0;
+    }
+    if (end - startedAt >= CPU_TARGET_MS) break;
   }
-
-  const safeElapsed = Math.max(0.05, elapsed);
-  const cpuTaskMs = (safeElapsed / passes) * CPU_CANONICAL_PASSES;
+  const cpuTaskMs = samples.length ? median(samples) * CPU_CANONICAL_PASSES : 40;
   return { cpuTaskMs, checksum };
 }
 
@@ -477,7 +513,12 @@ export async function measureWebGpuPerformance(
     now?: () => number;
     yieldToMain?: () => Promise<void>;
   } = {},
-): Promise<{ gpuPassMs: number; samples: number[]; measured: boolean }> {
+): Promise<{
+  gpuPassMs: number; samples: number[]; geometryPassMs: number; geometrySamples: number[];
+  measured: boolean; timingSource: GpuTimingSource;
+}> {
+  const unavailable = { gpuPassMs: 0, samples: [], geometryPassMs: 0, geometrySamples: [],
+    measured: false, timingSource: 'unavailable' as const };
   const isVisible = options.isVisible
     ?? (() => typeof document === 'undefined' || document.visibilityState !== 'hidden');
   const now = options.now ?? (() => performance.now());
@@ -493,7 +534,7 @@ export async function measureWebGpuPerformance(
     || typeof device.queue?.submit !== 'function'
     || !isVisible()
   ) {
-    return { gpuPassMs: 0, samples: [], measured: false };
+    return unavailable;
   }
 
   const TextureUsage = (globalThis as any).GPUTextureUsage ?? {
@@ -503,7 +544,7 @@ export async function measureWebGpuPerformance(
   const BufferUsage = (globalThis as any).GPUBufferUsage ?? {
     MAP_READ: 0x01,
     COPY_DST: 0x08,
-    UNIFORM: 0x40,
+    UNIFORM: 0x40, COPY_SRC: 0x04, QUERY_RESOLVE: 0x200,
   };
   const ShaderStage = (globalThis as any).GPUShaderStage ?? {
     VERTEX: 0x1,
@@ -517,10 +558,19 @@ export async function measureWebGpuPerformance(
   let depthTexture: any = null;
   let uniformBuffer: any = null;
   let readbackBuffer: any = null;
+  let query: GPUQuerySet | undefined;
+  let resolve: GPUBuffer | undefined;
   let openErrorScopes = 0;
+  // Bound cold compilation and stalled readbacks as well as the sampling
+  // loop. Keep the timeout inside the resource owner so cleanup still runs.
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Graphics calibration timed out')), GPU_TIMEOUT_MS);
+  });
+  const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, timeout]);
 
   const pushScope = (filter: 'out-of-memory' | 'validation') => {
-    if (typeof device.pushErrorScope === 'function') {
+    if (typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function') {
       device.pushErrorScope(filter);
       openErrorScopes++;
     }
@@ -538,11 +588,11 @@ export async function measureWebGpuPerformance(
       GPU_BYTES_PER_ROW_ALIGNMENT,
       Number(device.limits?.minUniformBufferOffsetAlignment) || GPU_BYTES_PER_ROW_ALIGNMENT,
     );
-    const uniformBytes = stride * GPU_MAX_BATCH_PASSES;
+    const uniformBytes = stride * GPU_MAX_BATCH_PASSES * 2;
     const maxBufferBytes = Number(device.limits?.maxBufferSize) || 256 * 1024 * 1024;
     const maxTextureDim = Number(device.limits?.maxTextureDimension2D) || 8192;
     if (uniformBytes > maxBufferBytes || GPU_TARGET_SIZE > maxTextureDim) {
-      return { gpuPassMs: 0, samples: [], measured: false };
+      return unavailable;
     }
 
     pushScope('out-of-memory');
@@ -568,7 +618,7 @@ export async function measureWebGpuPerformance(
       label: 'Space.PerfBench.Layout',
       bindGroupLayouts: [bindGroupLayout],
     });
-    const pipeline = await device.createRenderPipelineAsync({
+    const pipeline = await bounded(device.createRenderPipelineAsync({
       label: 'Space.PerfBench.Pipeline',
       layout: pipelineLayout,
       vertex: { module: shaderModule, entryPoint: 'vs_main' },
@@ -583,7 +633,7 @@ export async function measureWebGpuPerformance(
         depthWriteEnabled: true,
         depthCompare: 'less',
       },
-    });
+    }));
 
     colorTexture = device.createTexture({
       label: 'Space.PerfBench.Color',
@@ -608,12 +658,17 @@ export async function measureWebGpuPerformance(
       usage: BufferUsage.COPY_DST | BufferUsage.MAP_READ,
     });
 
+    if (device.features?.has('timestamp-query') && device.createQuerySet) {
+      query = device.createQuerySet({ type: 'timestamp', count: 2 });
+      resolve = device.createBuffer({ label: 'Space.PerfBench.Resolve', size: 16,
+        usage: BufferUsage.QUERY_RESOLVE | BufferUsage.COPY_SRC });
+    }
     const uniformInit = new Float32Array(uniformBytes / 4);
-    for (let slot = 0; slot < GPU_MAX_BATCH_PASSES; slot++) {
+    for (let slot = 0; slot < GPU_MAX_BATCH_PASSES * 2; slot++) {
       const base = (slot * stride) / 4;
       uniformInit[base] = slot + 1;
       uniformInit[base + 1] = (slot % 7) * 0.37;
-      uniformInit[base + 2] = 0;
+      uniformInit[base + 2] = Number(slot >= GPU_MAX_BATCH_PASSES);
       uniformInit[base + 3] = 1;
     }
     device.queue.writeBuffer(uniformBuffer, 0, uniformInit);
@@ -628,22 +683,26 @@ export async function measureWebGpuPerformance(
     });
 
     // Pop in reverse order (validation inner, out-of-memory outer).
-    const setupValidation = await popScope();
-    const setupOom = await popScope();
+    const [setupValidation, setupOom] = await bounded(Promise.all([popScope(), popScope()]));
     if (setupValidation || setupOom) {
-      return { gpuPassMs: 0, samples: [], measured: false };
+      return unavailable;
     }
 
     const colorView = colorTexture.createView();
     const depthView = depthTexture.createView();
 
-    const runBatch = async (passCount: number): Promise<number | null> => {
+    const runBatch = async (passCount: number, terrain: boolean) => {
       if (!isVisible()) return null;
       const count = Math.max(1, Math.min(GPU_MAX_BATCH_PASSES, passCount));
       pushScope('validation');
       const encoder = device.createCommandEncoder({ label: 'Space.PerfBench.Encoder' });
       for (let i = 0; i < count; i++) {
         const pass = encoder.beginRenderPass({
+          timestampWrites: query && (i === 0 || i === count - 1) ? {
+            querySet: query,
+            beginningOfPassWriteIndex: i === 0 ? 0 : undefined,
+            endOfPassWriteIndex: i === count - 1 ? 1 : undefined,
+          } : undefined,
           colorAttachments: [{
             view: colorView,
             clearValue: { r: 0.08, g: 0.12, b: 0.18, a: 1 },
@@ -658,8 +717,8 @@ export async function measureWebGpuPerformance(
           },
         });
         pass.setPipeline(pipeline);
-        pass.setBindGroup(0, bindGroup, [i * stride]);
-        pass.draw(6, GPU_QUAD_INSTANCES, 0, 0);
+        pass.setBindGroup(0, bindGroup, [(i + (terrain ? GPU_MAX_BATCH_PASSES : 0)) * stride]);
+        pass.draw(6, terrain ? GPU_TERRAIN_FACES : GPU_QUAD_INSTANCES, 0, 0);
         pass.end();
       }
       // Force tile-based mobile GPUs to complete color output before synchronization.
@@ -668,62 +727,82 @@ export async function measureWebGpuPerformance(
         { buffer: readbackBuffer, bytesPerRow: GPU_BYTES_PER_ROW_ALIGNMENT, rowsPerImage: 1 },
         [1, 1, 1],
       );
+      if (query && resolve) {
+        encoder.resolveQuerySet(query, 0, 2, resolve, 0);
+        // One RGBA16F pixel occupies bytes 0..7. Reuse the aligned readback.
+        encoder.copyBufferToBuffer(resolve, 0, readbackBuffer, 8, 16);
+      }
       const commandBuffer = encoder.finish();
       const startedAt = now();
       device.queue.submit([commandBuffer]);
       const validationPromise = popScope();
-      if (typeof device.queue.onSubmittedWorkDone === 'function') {
-        await device.queue.onSubmittedWorkDone();
-      }
+      let gpuMs = 0;
       if (typeof readbackBuffer.mapAsync === 'function') {
-        await readbackBuffer.mapAsync(MapMode.READ);
-        readbackBuffer.unmap?.();
-      }
-      const elapsedMs = now() - startedAt;
-      const validationError = await validationPromise;
-      if (validationError || !isVisible() || !Number.isFinite(elapsedMs) || elapsedMs <= 0) {
-        return null;
-      }
-      return elapsedMs;
+        // mapAsync already waits for this command buffer. A separate queue
+        // drain includes other work and adds an unnecessary browser round trip.
+        await bounded(readbackBuffer.mapAsync(MapMode.READ));
+        if (query) {
+          const times = new BigUint64Array(readbackBuffer.getMappedRange(8, 16));
+          if (times[1] > times[0]) gpuMs = Number(times[1] - times[0]) / 1e6;
+        }
+        readbackBuffer.unmap();
+      } else if (device.queue.onSubmittedWorkDone) await bounded(device.queue.onSubmittedWorkDone());
+      else return null;
+      const wallMs = now() - startedAt;
+      // A single warm-up or sizing pass can finish within one clock tick.
+      // Only the timed batches below need a positive duration.
+      if (await bounded(validationPromise) || !isVisible() || !Number.isFinite(wallMs) || wallMs < 0) return null;
+      return { wallMs, gpuMs: gpuMs <= wallMs + 1 ? gpuMs : 0 };
     };
 
-    const benchStartedAt = now();
-    // 1. Warm up pipeline and GPU clock frequency (not scored).
-    const warmup = await runBatch(1);
-    if (warmup === null) return { gpuPassMs: 0, samples: [], measured: false };
-    await yieldToMain();
-
-    // 2. Single-pass probe to pick an adaptive batch count that amortizes IPC
-    //    overhead on fast GPUs while preventing stalls on weak GPUs.
-    const probeMs = await runBatch(1);
-    if (probeMs === null) return { gpuPassMs: 0, samples: [], measured: false };
-
-    const batchPasses = probeMs >= GPU_SLOW_PROBE_MS
-      ? 1
-      : Math.max(2, Math.min(GPU_MAX_BATCH_PASSES, Math.round(GPU_TARGET_BATCH_MS / Math.max(0.4, probeMs))));
-    const targetBatches = probeMs >= GPU_SLOW_PROBE_MS ? 2 : 3;
-
-    const samples: number[] = [];
-    if (batchPasses === 1) samples.push(probeMs);
-
-    while (samples.length < targetBatches) {
-      if (samples.length > 0 && now() - benchStartedAt >= GPU_MAX_TOTAL_MS) break;
-      await yieldToMain();
-      const batchMs = await runBatch(batchPasses);
-      if (batchMs === null) return { gpuPassMs: 0, samples: [], measured: false };
-      samples.push(batchMs / batchPasses);
-    }
-
-    if (samples.length === 0) {
-      return { gpuPassMs: 0, samples: [], measured: false };
-    }
-    return { gpuPassMs: median(samples), samples, measured: true };
+    const started = now();
+    const sample = async (terrain: boolean) => {
+      if (!await runBatch(1, terrain)) return null; // cold pipeline and frequency warm-up
+      await bounded(yieldToMain());
+      const probe = await runBatch(1, terrain);
+      if (!probe) return null;
+      const count = probe.wallMs >= GPU_SLOW_PROBE_MS ? 1
+        : Math.min(GPU_MAX_BATCH_PASSES, Math.max(2, Math.round(GPU_TARGET_BATCH_MS / Math.max(.4, probe.wallMs))));
+      const rows = count === 1 ? [probe] : [];
+      let limit = count === 1 ? 2 : 3;
+      while (rows.length < limit && (!rows.length || now() - started < GPU_MAX_TOTAL_MS)) {
+        await bounded(yieldToMain());
+        const row = await runBatch(count, terrain);
+        if (!row) return null;
+        rows.push(row);
+        // Cold GPUs may still be raising their clock speed. Take at most
+        // two extra batches when the first three disagree by over 20%.
+        if (rows.length === 3) {
+          const useGpu = rows.every(r => r.gpuMs > 0);
+          const times = rows.map(r => useGpu ? r.gpuMs : r.wallMs);
+          if (Math.max(...times) > Math.min(...times) * 1.2) limit = 5;
+        }
+      }
+      return rows.map(row => ({ wall: row.wallMs / count, gpu: row.gpuMs / count }));
+    };
+    const color = await sample(false);
+    if (!color) return unavailable;
+    // A clearly slow fill probe is already sufficient for Low. Avoid a
+    // large vertex workload on a device that is struggling to enter.
+    const skipGeometry = median(color.map(r => r.gpu || r.wall)) >= GPU_SLOW_PROBE_MS;
+    if (!skipGeometry && now() - started >= GPU_MAX_TOTAL_MS) return unavailable;
+    const geometry = skipGeometry ? [] : await sample(true);
+    if (!geometry || !isVisible()) return unavailable;
+    // Never mix queue and GPU time in a score, even if one counter was zero.
+    const timed = [...color, ...geometry].every(r => r.gpu > 0);
+    const samples = color.map(r => timed ? r.gpu : r.wall);
+    const geometrySamples = geometry.map(r => timed ? r.gpu : r.wall);
+    if (samples.some(ms => ms <= 0) || geometrySamples.some(ms => ms <= 0)) return unavailable;
+    return { gpuPassMs: median(samples), samples, measured: true,
+      geometryPassMs: geometrySamples.length ? median(geometrySamples) : 0, geometrySamples,
+      timingSource: timed ? 'timestamp' : 'queue' };
   } catch {
-    return { gpuPassMs: 0, samples: [], measured: false };
+    return unavailable;
   } finally {
-    while (openErrorScopes > 0) {
-      await popScope();
-    }
+    clearTimeout(timer!);
+    while (openErrorScopes > 0) void popScope();
+    query?.destroy();
+    resolve?.destroy();
     try { readbackBuffer?.unmap?.(); } catch { /* ignore unmapped buffer */ }
     try { readbackBuffer?.destroy?.(); } catch { /* ignore */ }
     try { uniformBuffer?.destroy?.(); } catch { /* ignore */ }
@@ -780,6 +859,8 @@ function estimateFallbackScore(cpuScore: number, env: BenchmarkEnvironment): num
 
 export function computeBenchmarkMetrics(input: {
   gpuPassMs: number;
+  geometryPassMs?: number;
+  timingSource?: GpuTimingSource;
   gpuMeasured: boolean;
   cpuTaskMs: number;
   durationMs: number;
@@ -787,28 +868,33 @@ export function computeBenchmarkMetrics(input: {
 }): PerformanceBenchmarkMetrics {
   const targetPixels = computeEffectiveTargetPixels(input.environment);
   const pixelFactor = 0.35 + 0.65 * (targetPixels / REFERENCE_PIXELS);
-  const cpuScore = scoreCpuTaskMs(input.cpuTaskMs);
-
-  let viewportAdjustedGpuMs = 0;
-  let score: number;
-  if (input.gpuMeasured && input.gpuPassMs > 0) {
-    viewportAdjustedGpuMs = input.gpuPassMs * pixelFactor;
-    const gpuScore = scoreGpuPassMs(viewportAdjustedGpuMs);
-    const weighted = gpuScore * 0.78 + cpuScore * 0.22;
-    // Prevent a strong CPU from masking a slow GPU (or vice versa).
-    score = clampScore(Math.min(weighted, gpuScore + 12, cpuScore + 22));
-  } else {
-    score = estimateFallbackScore(cpuScore, input.environment);
+  const cpuTaskMs = Number.isFinite(input.cpuTaskMs) && input.cpuTaskMs > 0 ? input.cpuTaskMs : 40;
+  const cpuScore = scoreCpuTaskMs(cpuTaskMs);
+  const gpuMeasured = input.gpuMeasured && Number.isFinite(input.gpuPassMs) && input.gpuPassMs > 0;
+  const gpuPassMs = gpuMeasured ? input.gpuPassMs : 0;
+  const geometry = input.geometryPassMs ?? 0;
+  const geometryPassMs = gpuMeasured && Number.isFinite(geometry) && geometry > 0 ? geometry : 0;
+  const viewportAdjustedGpuMs = gpuPassMs * pixelFactor;
+  const pixelScore = gpuMeasured ? scoreGpuPassMs(viewportAdjustedGpuMs) : 0;
+  let score = estimateFallbackScore(cpuScore, input.environment);
+  let terrainScore = score;
+  if (gpuMeasured) {
+    // The grid has a fixed face count independent of DPR. Reserve roughly
+    // 2 ms of an 8.33 ms frame for a quarter-million faces on a fast GPU.
+    const geometryScore = geometryPassMs ? scoreGpuPassMs(geometryPassMs * .85) : pixelScore;
+    terrainScore = clampScore(Math.min(.72 * geometryScore + .28 * cpuScore, geometryScore + 8, cpuScore + 22));
+    score = clampScore(Math.min(pixelScore * .78 + cpuScore * .22, pixelScore + 12, cpuScore + 22, terrainScore + 14));
   }
 
   return {
-    gpuPassMs: Number(input.gpuPassMs.toFixed(3)),
-    targetPixels,
+    gpuPassMs: Number(gpuPassMs.toFixed(3)),
+    geometryPassMs: Number(geometryPassMs.toFixed(3)),
+    timingSource: gpuMeasured ? input.timingSource ?? 'queue' : 'unavailable',
+    pixelScore, terrainScore, targetPixels,
     viewportAdjustedGpuMs: Number(viewportAdjustedGpuMs.toFixed(3)),
-    cpuTaskMs: Number(input.cpuTaskMs.toFixed(2)),
+    cpuTaskMs: Number(cpuTaskMs.toFixed(2)),
     durationMs: Math.round(Math.max(0, input.durationMs)),
-    score,
-    gpuMeasured: input.gpuMeasured,
+    score, gpuMeasured,
   };
 }
 
@@ -820,7 +906,7 @@ export function classifyPerformanceTier(
   metrics: Pick<PerformanceBenchmarkMetrics, 'score' | 'gpuMeasured'>,
   env: BenchmarkEnvironment,
 ): PerformanceTier {
-  if (env.isFallbackAdapter || env.maxTextureSize < 2048) {
+  if (env.isFallbackAdapter || env.maxTextureSize < 2048 || env.maxBufferSize < 32 * 1024 * 1024) {
     return 'low';
   }
 
@@ -837,159 +923,83 @@ export function classifyPerformanceTier(
     else tier = 'low';
   }
 
+  if (env.maxTextureSize < 4096) tier = capTier(tier, 'high');
+  if (env.maxBufferSize < 64 * 1024 * 1024) tier = capTier(tier, 'medium');
   if (!metrics.gpuMeasured) {
     tier = capTier(tier, 'medium');
   }
   if (env.deviceMemoryGiB !== null) {
     if (env.deviceMemoryGiB <= 2) tier = 'low';
-    else if (env.deviceMemoryGiB <= 4 && env.deviceClass === 'mobile') tier = capTier(tier, 'medium');
+    else if (env.deviceMemoryGiB <= 4) tier = capTier(tier, 'medium');
   }
   return tier;
 }
 
-/**
- * Selects optimal default rendering parameters for both mobile and desktop
- * devices from the measured benchmark metrics and hardware constraints.
- */
+// Near radius, projected cell area, source cache and resident geometry are
+// chosen together. Reducing the radius alone moves work into the far renderer.
+const TERRAIN_PRESETS = {
+  desktop: {
+    low:    { radius: 6,  area: 128, data: 192, geometry: 64 },
+    medium: { radius: 8,  area: 80,  data: 384, geometry: 128 },
+    high:   { radius: 10, area: 64,  data: 512, geometry: 192 },
+    ultra:  { radius: 12, area: 48,  data: 512, geometry: 256 },
+  },
+  mobile: {
+    low:    { radius: 4, area: 160, data: 64,  geometry: 48 },
+    medium: { radius: 6, area: 112, data: 128, geometry: 64 },
+    high:   { radius: 7, area: 80,  data: 192, geometry: 96 },
+    ultra:  { radius: 8, area: 64,  data: 256, geometry: 128 },
+  },
+} as const;
+
+export function terrainSettingsForTier(tier: PerformanceTier, env: Pick<BenchmarkEnvironment, 'deviceClass' | 'deviceMemoryGiB'>) {
+  const { area, data, geometry } = TERRAIN_PRESETS[env.deviceClass][tier];
+  const memoryTight = env.deviceMemoryGiB !== null && env.deviceMemoryGiB <= 4;
+  const mobile = env.deviceClass === 'mobile';
+  return normalizeDistantSurfaceSettings({
+    subdivisionSizePx2: area,
+    renderDistanceChunks: tier === 'low' ? 1024 : mobile && tier === 'medium' ? 1536 : 2048,
+    dataBudgetMiB: memoryTight ? Math.min(data, mobile ? 96 : 256) : data,
+    geometryBudgetMiB: geometry,
+    adaptiveLod: tier === 'low' || tier === 'medium',
+    textureProxyBatching: tier === 'low' || memoryTight ? 0 : 1,
+  });
+}
+
 export function selectGraphicsPreset(
-  metrics: Pick<PerformanceBenchmarkMetrics, 'score' | 'targetPixels' | 'gpuMeasured'>,
+  metrics: Pick<PerformanceBenchmarkMetrics, 'score' | 'targetPixels' | 'gpuMeasured'>
+    & Partial<Pick<PerformanceBenchmarkMetrics, 'terrainScore' | 'pixelScore' | 'geometryPassMs'>>,
   env: BenchmarkEnvironment,
 ): GraphicsPreset {
   const tier = classifyPerformanceTier(metrics, env);
-  const cappedDpr = Math.max(0.5, Math.min(env.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO));
+  const terrainTier = metrics.geometryPassMs ? capTier(classifyPerformanceTier({
+    score: metrics.terrainScore ?? metrics.score, gpuMeasured: metrics.gpuMeasured,
+  }, env), tier) : tier;
+  const mobile = env.deviceClass === 'mobile';
+  const hiDpi = env.devicePixelRatio >= 1.5;
+  const pixelScore = metrics.gpuMeasured ? metrics.pixelScore ?? metrics.score : metrics.score;
   const memoryTight = env.deviceMemoryGiB !== null && env.deviceMemoryGiB <= 4;
-
-  if (env.deviceClass === 'mobile') {
-    const mobilePresets: Record<PerformanceTier, Omit<GraphicsPreset, 'tier' | 'deviceClass'>> = {
-      low: {
-        lightingQuality: 'low',
-        shadowsEnabled: false,
-        resolutionScale: metrics.score < 22 && cappedDpr >= 1.5 ? '0.25' : '0.5',
-        renderDistance: 4,
-        particlesEnabled: false,
-        distantSurfaceEnabled: true,
-        distantSurfaceSettings: normalizeDistantSurfaceSettings({
-          ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-          subdivisionSizePx2: 160,
-          renderDistanceChunks: 1024,
-          dataBudgetMiB: 64,
-          geometryBudgetMiB: 48,
-        }),
-      },
-      medium: {
-        lightingQuality: 'medium',
-        shadowsEnabled: false,
-        resolutionScale: cappedDpr >= 1.5 ? '0.5' : '1',
-        renderDistance: 6,
-        particlesEnabled: true,
-        distantSurfaceEnabled: true,
-        distantSurfaceSettings: normalizeDistantSurfaceSettings({
-          ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-          subdivisionSizePx2: 112,
-          renderDistanceChunks: 1536,
-          dataBudgetMiB: memoryTight ? 96 : 128,
-          geometryBudgetMiB: 64,
-        }),
-      },
-      high: {
-        lightingQuality: 'medium',
-        shadowsEnabled: true,
-        resolutionScale: cappedDpr >= 1.5 ? '0.5' : '1',
-        renderDistance: 7,
-        particlesEnabled: true,
-        distantSurfaceEnabled: true,
-        distantSurfaceSettings: normalizeDistantSurfaceSettings({
-          ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-          subdivisionSizePx2: 80,
-          renderDistanceChunks: 2048,
-          dataBudgetMiB: memoryTight ? 128 : 192,
-          geometryBudgetMiB: 96,
-        }),
-      },
-      ultra: {
-        // High lighting + shadows keeps mobile tablets and flagship phones cool
-        // and within mobile Safari/Chrome memory budgets while looking rich.
-        lightingQuality: 'high',
-        shadowsEnabled: true,
-        resolutionScale: metrics.targetPixels > 2_600_000 && cappedDpr >= 1.5 ? '0.5' : '1',
-        renderDistance: 8,
-        particlesEnabled: true,
-        distantSurfaceEnabled: true,
-        distantSurfaceSettings: normalizeDistantSurfaceSettings({
-          ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-          subdivisionSizePx2: 64,
-          renderDistanceChunks: 2048,
-          dataBudgetMiB: memoryTight ? 160 : 256,
-          geometryBudgetMiB: 128,
-        }),
-      },
-    };
-    return { tier, deviceClass: 'mobile', ...mobilePresets[tier] };
+  let resolutionScale: BenchmarkResolutionScale = '1';
+  if (tier === 'low') {
+    // Native pixels remain useful when geometry alone is the bottleneck.
+    const pixelHeadroom = !mobile && metrics.geometryPassMs && pixelScore >= 65
+      && !memoryTight && !env.isFallbackAdapter && env.maxTextureSize >= 4096;
+    if (!pixelHeadroom) resolutionScale = pixelScore < (mobile ? 22 : 20) && hiDpi ? '0.25' : '0.5';
+  } else if (hiDpi && (mobile ? tier !== 'ultra' || metrics.targetPixels > 2_600_000
+    : tier === 'medium' && metrics.targetPixels > 3_000_000 && pixelScore < 48)) {
+    resolutionScale = '0.5';
   }
-
-  const desktopPresets: Record<PerformanceTier, Omit<GraphicsPreset, 'tier' | 'deviceClass'>> = {
-    low: {
-      lightingQuality: 'low',
-      shadowsEnabled: false,
-      resolutionScale: metrics.score < 20 && cappedDpr >= 1.5 ? '0.25' : '0.5',
-      renderDistance: 6,
-      particlesEnabled: false,
-      distantSurfaceEnabled: true,
-      distantSurfaceSettings: normalizeDistantSurfaceSettings({
-        ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-        subdivisionSizePx2: 128,
-        renderDistanceChunks: 1024,
-        dataBudgetMiB: 192,
-        geometryBudgetMiB: 64,
-      }),
-    },
-    medium: {
-      lightingQuality: DEFAULT_LIGHTING_QUALITY,
-      shadowsEnabled: false,
-      resolutionScale: metrics.targetPixels > 3_000_000 && cappedDpr >= 1.5 && metrics.score < 48 ? '0.5' : '1',
-      renderDistance: 8,
-      particlesEnabled: true,
-      distantSurfaceEnabled: true,
-      distantSurfaceSettings: normalizeDistantSurfaceSettings({
-        ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-        subdivisionSizePx2: 64,
-        renderDistanceChunks: 2048,
-        dataBudgetMiB: memoryTight ? 256 : 384,
-        geometryBudgetMiB: 128,
-      }),
-    },
-    high: {
-      lightingQuality: 'high',
-      shadowsEnabled: true,
-      resolutionScale: '1',
-      renderDistance: 10,
-      particlesEnabled: true,
-      distantSurfaceEnabled: true,
-      distantSurfaceSettings: normalizeDistantSurfaceSettings({
-        ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-        subdivisionSizePx2: 64,
-        renderDistanceChunks: 2048,
-        dataBudgetMiB: memoryTight ? 320 : 512,
-        geometryBudgetMiB: 192,
-      }),
-    },
-    ultra: {
-      lightingQuality: 'ultra',
-      shadowsEnabled: true,
-      resolutionScale: '1',
-      renderDistance: 12,
-      particlesEnabled: true,
-      distantSurfaceEnabled: true,
-      distantSurfaceSettings: normalizeDistantSurfaceSettings({
-        ...DEFAULT_DISTANT_SURFACE_SETTINGS,
-        subdivisionSizePx2: 48,
-        renderDistanceChunks: 2048,
-        dataBudgetMiB: 512,
-        geometryBudgetMiB: 256,
-      }),
-    },
+  // Mobile Ultra avoids the desktop cinematic post-processing chain.
+  const lightingQuality = mobile
+    ? ({ low: 'low', medium: 'medium', high: 'medium', ultra: 'high' } as const)[tier] : tier;
+  return {
+    tier, terrainTier, deviceClass: env.deviceClass, lightingQuality, resolutionScale,
+    shadowsEnabled: tier === 'high' || tier === 'ultra',
+    particlesEnabled: tier !== 'low',
+    renderDistance: TERRAIN_PRESETS[env.deviceClass][terrainTier].radius,
+    distantSurfaceEnabled: true,
+    distantSurfaceSettings: terrainSettingsForTier(terrainTier, env),
   };
-  return { tier, deviceClass: 'desktop', ...desktopPresets[tier] };
 }
 
 export function formatPerformanceTierLabel(tier: PerformanceTier): string {
@@ -1016,6 +1026,8 @@ export async function runGraphicsPerformanceBenchmark(
 
     let gpuPassMs = 0;
     let gpuMeasured = false;
+    let geometryPassMs = 0;
+    let timingSource: GpuTimingSource = 'unavailable';
     if (!environment.isFallbackAdapter && options.gpuContext?.device) {
       const gpuResult = await measureWebGpuPerformance(options.gpuContext.device, {
         isVisible: options.isVisible,
@@ -1023,6 +1035,8 @@ export async function runGraphicsPerformanceBenchmark(
         yieldToMain,
       });
       gpuPassMs = gpuResult.gpuPassMs;
+      geometryPassMs = gpuResult.geometryPassMs;
+      timingSource = gpuResult.timingSource;
       gpuMeasured = gpuResult.measured;
     }
 
@@ -1031,7 +1045,7 @@ export async function runGraphicsPerformanceBenchmark(
     const cpuResult = measureCpuPerformance(now);
 
     const metrics = computeBenchmarkMetrics({
-      gpuPassMs,
+      gpuPassMs, geometryPassMs, timingSource,
       gpuMeasured,
       cpuTaskMs: cpuResult.cpuTaskMs,
       durationMs: now() - startedAt,
@@ -1043,6 +1057,9 @@ export async function runGraphicsPerformanceBenchmark(
       completedAt: Date.now(),
       deviceClass: environment.deviceClass,
       tier: preset.tier,
+      terrainTier: preset.terrainTier,
+      timingSource: metrics.timingSource,
+      geometryPassMs: metrics.geometryPassMs,
       score: metrics.score,
       gpuPassMs: metrics.gpuPassMs,
       cpuTaskMs: metrics.cpuTaskMs,

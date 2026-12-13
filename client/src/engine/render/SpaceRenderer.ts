@@ -1,4 +1,6 @@
-import { WebGPURenderer } from 'three/webgpu';
+import { GpuFrameSampler } from './GpuFrameSampler.ts';
+import { SplitShadowMap } from './SplitShadowMap.ts';
+import { WebGPURenderer, type Camera, type Object3D } from 'three/webgpu';
 import { installOpaqueTerrainBundles } from './OpaqueTerrainBundles.ts';
 import { installVoxelArenaSupport } from './VoxelArenaRenderer.ts';
 import { trackRenderObjectLifetime } from './RenderObjectLifetime.ts';
@@ -7,6 +9,8 @@ import { installProgramRetention } from './ProgramRetention.ts';
 
 /** WebGPU only: never silently render the production game with WebGL. */
 export class SpaceRenderer extends WebGPURenderer {
+  readonly splitShadows = new SplitShadowMap();
+  readonly gpuFrameSampler = new GpuFrameSampler();
   readonly terrainCommandCaching: boolean;
   terrainMergedBuffers = false;
   private retireRenderObjects: (() => void) | null = null;
@@ -30,6 +34,10 @@ export class SpaceRenderer extends WebGPURenderer {
     this.releaseRetainedPrograms ??= installProgramRetention(this);
     if (!this.terrainMergedBuffers) this.terrainMergedBuffers = installVoxelArenaSupport(this);
   }
+  override render(scene: Object3D, camera: Camera) {
+    if (!this.splitShadows.matches(camera)) return super.render(scene, camera);
+    this.splitShadows.render(this, scene, () => super.render(scene, camera));
+  }
   override dispose() {
     // Before Three clears its maps: retained programs must not leave material
     // dispose listeners pointing at this renderer.
@@ -37,6 +45,8 @@ export class SpaceRenderer extends WebGPURenderer {
     this.releaseRetainedPrograms = null;
     this.retireRenderObjects?.();
     this.retireRenderObjects = null;
+    this.splitShadows.invalidate();
+    this.gpuFrameSampler.dispose();
     super.dispose();
   }
   get maxTextureSize() { return (this.backend as any).device?.limits.maxTextureDimension2D ?? 8192; }

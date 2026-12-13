@@ -160,3 +160,85 @@ test('prefetch cannot publish a second packet or completion before acknowledgeme
     service.handle({ type: 'ack', id: 1 });
   }
 });
+
+test('projected terrain error coarsens smooth bricks but preserves detail, height and fixed references', () => {
+  const levels = [mip(1, 100, 1), mip(2, 20, 1)];
+  const faces = (screenError: boolean, fixedCellSize?: number) => {
+    const planner = prepare(levels);
+    // 64 m brick with its nearest point about 15 m from this camera.
+    const stream = planner.build({ ...view, camera: [32, 32, 103], focal: 64, screenError, fixedCellSize });
+    let step = stream.next();
+    while (!step.done) step = stream.next();
+    return step.value.faces;
+  };
+  assert.equal(faces(true), 100, 'emissive detail');
+  for (const level of levels) for (let i = 11; i < level.faces.length; i += 16) level.faces[i] = 0;
+  assert.equal(faces(false), 100);
+  assert.equal(faces(true), 20);
+  assert.equal(faces(true, 1), 100);
+  levels[1].faces[2] += 32;
+  assert.equal(faces(true), 100, 'height discrepancy larger than the candidate cell');
+});
+
+test('adaptive LOD detects disappearing ridges, holes and small lights even with unchanged min/max', () => {
+  const levels = [mip(1, 100, 1), mip(2, 20, 1)];
+  for (const level of levels) for (let i = 11; i < level.faces.length; i += 16) level.faces[i] = 0;
+  const selected = () => {
+    const stream = prepare(levels).build({ ...view, camera: [32, 32, 103], focal: 64, screenError: true });
+    let step = stream.next();
+    while (!step.done) step = stream.next();
+    return step.value.faces;
+  };
+  const [fine, coarse] = levels.map(m => new DataView(m.faces.buffer));
+  // Both layers have a 3 m ridge within the first 16 m footprint.
+  for (const data of [fine, coarse]) data.setUint16(2, 24, true);
+  assert.equal(selected(), 20);
+  fine.setUint16(16 * 18 + 2, 24, true);
+  assert.equal(selected(), 100, 'second ridge exists only in the detailed source');
+  fine.setUint16(16 * 18 + 2, 8, true);
+  coarse.setUint16(16, 40 * 8, true);
+  assert.equal(selected(), 100, 'a previously empty footprint becomes solid');
+  coarse.setUint16(16, 8, true);
+  fine.setUint8(11, 148);
+  assert.equal(selected(), 100, 'the coarser level loses a light');
+});
+
+test('unchanged packed tiles skip emission but rebakes, projection and attribute switches republish', () => {
+  const planner = prepare();
+  const build = (options: Partial<VoxelLodView>, packed = true) =>
+    [...planner.build({ ...view, fixedCellSize: 2, ...options }, packed)].filter(Boolean);
+  assert.equal(build({}).length, 16);
+  assert.equal(build({ camera: [36, 32, 32] }).length, 0);
+  assert.equal(build({ bakeRevision: 1 }).length, 16);
+  assert.equal(build({ bakeRevision: 1 }).length, 0);
+  assert.equal(build({ bakeRevision: 1, projection: 'torus' }).length, 16);
+  assert.equal(build({ bakeRevision: 1, projection: 'torus' }, false).length, 16);
+  assert.equal(build({ bakeRevision: 1, projection: 'torus' }).length, 16);
+});
+
+test('budget probes keep the nearest brick fine and recover after the budget is restored', () => {
+  const planner = prepare([mip(1, 100), mip(2, 20)]);
+  function plan(faceBudget: number) {
+    const stream = planner.build({ ...view, faceBudget, screenError: true }, true);
+    const packets: VoxelLodUpdate[] = [];
+    let step = stream.next();
+    while (!step.done) {
+      if (step.value) packets.push(step.value);
+      step = stream.next();
+    }
+    return { packets, ...step.value };
+  }
+  const tight = plan(160);
+  assert.equal(tight.faces, 160);
+  assert.ok(tight.effectiveAreaPx2 > view.area);
+  const tile = tight.packets.find(t => t.tile === 0);
+  assert.ok(tile && 'parts' in tile);
+  const records = tile.parts[0].arenaRecords;
+  assert.equal(records[1] >>> 16, 8);
+  assert.equal(records[100 * 4 + 1] >>> 16, 16);
+  assert.equal(plan(160).packets.length, 0);
+  const expanded = plan(400);
+  assert.equal(expanded.effectiveAreaPx2, view.area);
+  assert.equal(expanded.faces, 320);
+  assert.equal(expanded.packets.length, 1);
+});

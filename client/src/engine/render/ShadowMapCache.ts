@@ -15,6 +15,8 @@ import * as THREE from 'three/webgpu';
  * value changed in place).
  */
 export class ShadowMapCache {
+  private readonly terrainOnly: boolean;
+  constructor(terrainOnly = false) { this.terrainOnly = terrainOnly; }
   enabled = true;
   maxReuseFrames = 300;
   readonly stats = { rendered: 0, reused: 0, captureMs: 0 };
@@ -68,7 +70,7 @@ export class ShadowMapCache {
   private visit(object: THREE.Object3D) {
     // Three skips invisible subtrees in the shadow pass as well.
     if (!object.visible || object.userData.skipShadowTraversal) return;
-    if (object.castShadow) this.writeCaster(object);
+    if (object.castShadow && (!this.terrainOnly || object.userData.staticTerrainCaster === true)) this.writeCaster(object);
     const children = object.children;
     for (let i = 0; i < children.length; i++) this.visit(children[i]);
   }

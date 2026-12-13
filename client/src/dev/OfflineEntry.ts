@@ -11,6 +11,7 @@ import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/s
 import type { PhysicsTrialGame } from './PhysicsVehicleTrial.ts';
 
 interface OfflineGame extends PhysicsTrialGame {
+  uiStore: import('../ui/react/store/SpaceUiStore.ts').SpaceUiStore;
   sceneRenderer: any;
   currentFps: number;
   preloadInitialTerrain(report?: (value: number, message: string) => void): Promise<unknown>;
@@ -132,6 +133,12 @@ export async function startOfflineSpace(create: (session: ReadySpaceSession, sto
   const status = document.getElementById('space-entry-status');
   try {
     await game.sceneRenderer.ready;
+    const profile = parameters.get('dev_graphics_profile');
+    if (profile) {
+      const { applyBenchmarkProfile } = await import('./GraphicsProfile.ts');
+      Object.assign(window, { offlineGraphicsProfile: await applyBenchmarkProfile(game.uiStore, profile) });
+    }
+    if (parameters.get('dev_screen_error') === '1') game.world.setDistantSurfaceSettings({ adaptiveLod: true });
     await game.preloadInitialTerrain((_value, message) => {
       if (status) status.textContent = `Offline development: ${message}`;
     });

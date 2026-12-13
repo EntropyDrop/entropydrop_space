@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
 import { VoxelFaceArena, unpackVoxelAttributes, type ArenaInputs } from './VoxelFaceArena.ts';
 import { StaticTerrainGroup } from './StaticTerrainGroup.ts';
 import { SurfaceBatch } from './SurfaceBatch.ts';
@@ -371,6 +372,15 @@ export class DistantVoxelLayer {
     this.view.fixedCellSize = size; this.dirty = true;
   }
   getFixedCellSizeForBenchmark() { return this.view.fixedCellSize; }
+
+  setOcclusion(pyramid: TerrainDepthPyramid | null) { this.arena?.setOcclusion(pyramid); }
+
+  setScreenErrorEnabled(enabled: boolean) {
+    if (!!this.view.screenError === enabled) return;
+    this.view.screenError = enabled;
+    this.dirty = true;
+  }
+  getScreenErrorEnabled() { return !!this.view.screenError; }
 
   setTorusBackfaceCullingEnabled(enabled: boolean) {
     if (this.torusBackfaceCulling === enabled) return;

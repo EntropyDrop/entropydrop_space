@@ -49,7 +49,7 @@ function higherAdaptiveStep(current: number): number {
 }
 
 /**
- * Chooses a render scale from frame cadence only. The renderer owns applying
+ * Uses GPU pass time when available, with frame cadence as a fallback. The renderer owns applying
  * that scale to its drawing buffer, which keeps this policy deterministic and
  * independently testable without WebGL.
  */
@@ -64,6 +64,8 @@ export class AdaptiveResolutionController {
   private sampledDurationMs = 0;
   private lastAdjustmentAt = -Infinity;
   private targetFps = 120;
+
+  get automatic() { return this.mode === 'auto'; }
 
   get currentScale(): number {
     return this.scale;
@@ -116,6 +118,21 @@ export class AdaptiveResolutionController {
       return this.scale;
     }
 
+    return this.observe(now, frameMs, frameMs);
+  }
+
+  sampleGpu(now: number, gpuMs: number): number {
+    if (this.mode !== 'auto' || !Number.isFinite(now) || !Number.isFinite(gpuMs) || gpuMs <= 0 || gpuMs > MAX_VALID_FRAME_MS) return this.scale;
+    // Sampled every few frames. Wall time controls the observation window,
+    // never the pressure signal (including on a refresh-limited display).
+    const elapsed = this.lastFrameAt === null ? 0 : Math.max(0, Math.min(250, now - this.lastFrameAt));
+    this.lastFrameAt = now;
+    return this.observe(now, gpuMs, elapsed);
+  }
+
+  resetTiming() { this.resetMeasurements(null, false); }
+
+  private observe(now: number, frameMs: number, elapsed: number) {
     // Keep truly slow visible frames useful to the policy, while limiting how
     // much any one scheduling or GC stall can distort the moving average.
     const sampledFrameMs = Math.min(frameMs, MAX_SAMPLED_FRAME_MS);
@@ -131,7 +148,7 @@ export class AdaptiveResolutionController {
       this.slowFrameRatio += (slow - this.slowFrameRatio) * SLOW_FRAME_WEIGHT;
     }
     this.validSamples++;
-    this.sampledDurationMs += sampledFrameMs;
+    this.sampledDurationMs += Math.min(elapsed, MAX_SAMPLED_FRAME_MS);
 
     if (
       this.scale > ADAPTIVE_SCALE_STEPS[0]

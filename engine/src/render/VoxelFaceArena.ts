@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, min, uniform, wgslFn } from 'three/tsl';
 import { VOXEL_FACE_BLOCK, VOXEL_VISIBILITY_STRIDE } from './VoxelFaceVisibility.ts';
+import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
 import { VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { orderVoxelPages } from './VoxelDrawOrder.ts';
@@ -63,14 +64,35 @@ export const ARENA_COPY_MS = .75;
 const names = ['voxelOffset', 'voxelSpan', 'voxelDirection', 'voxelEmission', 'color'] as const;
 const unpackColor = wgslFn('fn voxelArenaColor(value: u32) -> vec3<f32> { return unpack4x8unorm(value).xyz; }');
 type Range = { start: number; count: number };
+type OcclusionTest = Pick<TerrainDepthPyramid, 'occluded'>;
+// Entries arrive in increasing page offset. A short gap costs less to
+// overwrite than an extra queue write. Bound fragmentation on busy turns.
+const MAP_GAP_WORDS = 256, MAP_MAX_WRITES = 12;
+function dirtyMapRange(ranges: Range[], start: number, count: number) {
+  const last = ranges[ranges.length - 1];
+  if (last && start - last.start - last.count <= MAP_GAP_WORDS) {
+    last.count = start + count - last.start;
+    return;
+  }
+  ranges.push({ start, count });
+  if (ranges.length <= MAP_MAX_WRITES) return;
+  let smallest = Infinity, index = 0;
+  for (let i = 1; i < ranges.length; i++) {
+    const gap = ranges[i].start - ranges[i-1].start - ranges[i-1].count;
+    if (gap < smallest) { smallest = gap; index = i; }
+  }
+  const before = ranges[index-1], after = ranges[index];
+  before.count = after.start + after.count - before.start;
+  ranges.splice(index, 1);
+}
 type BlockTests = { data: Float32Array; position: number; coverage: number;
   distance: Float64Array; facing: Uint8Array; covered: Uint8Array;
   sphere: THREE.Sphere; view: number; planeMask: number; tree?: VoxelVisibilityTree; treeView?: number; treeCoverage?: number; treeMasked?: boolean; coveredPrefix?: Uint32Array; clusters?: VoxelVisibilityClusters };
 type Entry = Range & { mesh: VoxelFaceMesh; geometry: THREE.InstancedBufferGeometry; page: Page; allocated: number; copied: number;
   attributes?: THREE.BufferAttribute[]; prepacked?: Uint32Array; versions: number[]; origin: THREE.Vector3;
   visibility?: { map: Float32Array; blocks: number; faces: number; view: number; mask: number; masked: boolean;
-    back: number; outside: number; covered: number; revision: number };
-  uploaded?: { map: THREE.StorageBufferAttribute; start: number; revision: number; pass: number };
+    back: number; outside: number; covered: number; occluded: number; revision: number };
+  uploaded?: { blocks: number; map: THREE.StorageBufferAttribute; start: number; revision: number; pass: number };
   blockTests?: BlockTests; invalid: boolean; releasing: boolean; onDispose: () => void };
 type Page = { baked: boolean; mesh: VoxelFaceMesh; runs: VoxelFaceMesh[]; entries: Set<Entry>; free: Range[];
   varyingMaterials?: Map<boolean, [THREE.MeshStandardNodeMaterial, THREE.MeshStandardNodeMaterial | undefined]>;
@@ -105,6 +127,7 @@ export class VoxelFaceArena {
   incrementalMaintenance = true;
   /** Reference switch for same-scene development comparisons. */
   incrementalMapUploads = true;
+  localMapUpdates = true;
   private mapPass = 0;
   private sources: VoxelFaceMesh[] = [];
   private sourcesDirty = true;
@@ -152,7 +175,7 @@ export class VoxelFaceArena {
   private refreshPending = 0;
   private readonly blocksScratch = new Map<Page, number>();
   private readonly runsScratch = new Map<Page, number>();
-  private readonly changedScratch = new Map<Page, Range>();
+  private readonly changedScratch = new Map<Page, { start: number; end: number; ranges: Range[] }>();
   private readonly activeScratch = new Set<VoxelFaceMesh>();
   private hasMaskedDrawing = false;
   // The draws last handed to the command bundle, in order, with their counts.
@@ -183,8 +206,15 @@ export class VoxelFaceArena {
   private packedVaryings = true;
   private programSharing = true;
   private emptyFrustum = false;
+  private occlusion: OcclusionTest | null = null;
+  setOcclusion(next: OcclusionTest | null) {
+    if (next === this.occlusion) return;
+    this.occlusion = next;
+    // Never migrate an old depth rejection into a different camera or scene.
+    this.resetView = true;
+  }
   readonly stats = { residentFaces: 0, bytes: 0, visibleFaces: 0, paddedFaces: 0, draws: 0,
-    sourceDraws: 0, mapUploadBytes: 0, copyFaces: 0, copyMs: 0, maxCopyMs: 0, pendingSources: 0,
+    occludedFaces: 0, sourceDraws: 0, mapWrites: 0, mapSpanBytes: 0, mapUploadBytes: 0, copyFaces: 0, copyMs: 0, maxCopyMs: 0, pendingSources: 0,
     releasedSourceBytes: 0, pages: 0, backFaces: 0, outsideFaces: 0, coveredFaces: 0,
     maintenancePasses: 0, sourceListBuilds: 0, blockCacheBytes: 0,
     positionBlockTests: 0, coverageBlockTests: 0, drawnFaces: 0, instancePaddingFaces: 0, tightIdle: false };
@@ -620,10 +650,10 @@ export class VoxelFaceArena {
     }
     this.refreshBudget--;
     const result = cached ?? { map: new Float32Array(Math.ceil(entry.count / BLOCK) * this.mapStride),
-      blocks: 0, faces: 0, view: 0, mask: -1, masked, back: 0, outside: 0, covered: 0, revision: 0 };
+      blocks: 0, faces: 0, view: 0, mask: -1, masked, back: 0, outside: 0, covered: 0, occluded: 0, revision: 0 };
     const previousBlocks = result.blocks;
     let changed = !cached;
-    result.blocks = result.faces = result.back = result.outside = result.covered = 0;
+    result.blocks = result.faces = result.back = result.outside = result.covered = result.occluded = 0;
     result.view = this.viewEpoch; result.mask = this.coverageEpoch; result.masked = masked;
     const tests = this.prepareBlockTests(entry, masked);
     if (tests && this.emptyFrustum) {
@@ -650,11 +680,19 @@ export class VoxelFaceArena {
         else result.covered += count;
         continue;
       }
+      if (this.occlusion && tests && this.occlusion.occluded(tests.data, offset / BLOCK * VOXEL_VISIBILITY_STRIDE)) {
+        result.occluded += count;
+        continue;
+      }
       const dst = result.blocks++ * this.mapStride, map = result.map;
       // A new view/mask epoch often produces the same visible block list.
       // Compare record identities while visiting them, without a second scan.
-      changed ||= this.compactMaps ? map[dst] !== (entry.start + offset) * 32 + count
-        : map[dst] !== entry.start + offset || map[dst + 1] !== count;
+      if (cached && (this.compactMaps ? map[dst] === (entry.start + offset) * 32 + count
+        : map[dst] === entry.start + offset && map[dst + 1] === count)) {
+        result.faces += count;
+        continue;
+      }
+      changed = true;
       if (this.compactMaps) {
         // A page has 2^18 faces. Five low bits hold the 1..16 face count;
         // the combined integer stays below 2^23 and is exact in Float32.
@@ -876,7 +914,7 @@ export class VoxelFaceArena {
     for (const mesh of this.hidden) mesh.visible = true;
     this.hidden.length = 0;
   }
-  idle() { this.stats.copyFaces = this.stats.copyMs = this.stats.mapUploadBytes = 0; }
+  idle() { this.stats.copyFaces = this.stats.copyMs = this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0; }
   /** visibilityOnly skips source adoption and bookkeeping. It still validates
    * resident entries (eligibility, count, origin), while membership changes and
    * geometry disposal mark maintenance dirty. Public/default calls validate everything. */
@@ -888,7 +926,7 @@ export class VoxelFaceArena {
     maxRefreshSlices = REFRESH_SLICES,
     cameraOnly = false,
   ) {
-    this.stats.mapUploadBytes = 0;
+    this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0;
     if (this.sourcesDirty || !this.incrementalMaintenance) {
       this.sources = (this.root.children as VoxelFaceMesh[]).filter(mesh => !mesh.userData.voxelArena).sort((a, b) => a.id - b.id);
       this.sourcesDirty = false; this.ordersDirty = true;
@@ -1006,7 +1044,7 @@ export class VoxelFaceArena {
       return;
     }
     this.visibilityDirty = false;
-    Object.assign(this.stats,{visibleFaces:0,paddedFaces:0,drawnFaces:0,instancePaddingFaces:0,draws:0,sourceDraws:0,backFaces:0,outsideFaces:0,coveredFaces:0});
+    Object.assign(this.stats,{visibleFaces:0,paddedFaces:0,drawnFaces:0,instancePaddingFaces:0,draws:0,sourceDraws:0,backFaces:0,outsideFaces:0,coveredFaces:0,occludedFaces:0});
     // A migration refreshes the stale entries in at most refreshSlices syncs.
     if (this.staleEpoch >= 0 && this.refreshSlices > maxRefreshSlices) {
       this.refreshSlices = Math.max(1, maxRefreshSlices);
@@ -1048,6 +1086,7 @@ export class VoxelFaceArena {
       const visible = this.visibleBlocks(entry, masked);
       this.stats.visibleFaces += visible.faces; this.stats.backFaces += visible.back;
       this.stats.outsideFaces += visible.outside; this.stats.coveredFaces += visible.covered;
+      this.stats.occludedFaces += visible.occluded;
       this.stats.sourceDraws++;
       mesh.visible = false; this.hidden.push(mesh);
       // An empty block list is no draw and must not split two otherwise
@@ -1079,18 +1118,35 @@ export class VoxelFaceArena {
       // hidden, another entry could have overwritten its old page location.
       if (!this.incrementalMapUploads || !uploaded || uploaded.map !== page.map
         || uploaded.start !== at || uploaded.revision !== visible.revision || uploaded.pass !== previousPass) {
-        const start = at * this.mapStride, count = visible.blocks * this.mapStride;
-        page.map.array.set(visible.map.subarray(0, count), start);
-        const range = changed.get(page);
-        if (range) {
-          const end = Math.max(range.start + range.count, start + count);
-          range.start = Math.min(range.start, start); range.count = end - range.start;
-        } else changed.set(page, { start, count });
+        const stride = this.mapStride, start = at * stride;
+        let from = 0, end = visible.blocks * stride;
+        // Keep the equivalent single-span cost for this exact publication
+        // schedule. Independent worker runs can group packets differently.
+        let patch = changed.get(page);
+        if (!patch) {
+          patch = { start, end: start + end, ranges: [] };
+          changed.set(page, patch);
+        } else patch.end = start + end;
+        // Prefix/suffix are safe to compare only against this same resident
+        // span. Compaction, visibility gaps and storage changes force a copy.
+        if (this.localMapUpdates && this.incrementalMapUploads && uploaded?.map === page.map
+          && uploaded.start === at && uploaded.pass === previousPass && visible.blocks >= 16) {
+          const previous = page.map.array, next = visible.map;
+          const limit = Math.min(uploaded.blocks, visible.blocks) * stride;
+          while (from < limit && previous[start + from] === next[from]) from += stride;
+          if (end === limit) while (end > from && previous[start + end - stride] === next[end - stride]) end -= stride;
+        }
+        if (end > from) {
+          page.map.array.set(visible.map.subarray(from, end), start + from);
+          const ranges = patch.ranges;
+          if (!this.localMapUpdates && ranges.length) ranges[0].count = start + end - ranges[0].start;
+          else dirtyMapRange(ranges, start + from, end - from);
+        }
       }
       if (uploaded) {
-        uploaded.map = page.map; uploaded.start = at; uploaded.revision = visible.revision; uploaded.pass = this.mapPass;
+        uploaded.blocks = visible.blocks; uploaded.map = page.map; uploaded.start = at; uploaded.revision = visible.revision; uploaded.pass = this.mapPass;
       } else {
-        entry.uploaded = { map: page.map, start: at, revision: visible.revision, pass: this.mapPass };
+        entry.uploaded = { blocks: visible.blocks, map: page.map, start: at, revision: visible.revision, pass: this.mapPass };
       }
       run!.userData.voxelArenaFaces += (n - at) * BLOCK; blocks.set(page, n);
     }
@@ -1106,11 +1162,17 @@ export class VoxelFaceArena {
             ? mesh.geometry.instanceCount * this.instanceFaces : mesh.userData.voxelArenaFaces;
         }
       }
-      const range = changed.get(page);
-      if (range) {
+      const patch = changed.get(page);
+      if (patch) this.stats.mapSpanBytes += (patch.end - patch.start) * 4;
+      if (patch?.ranges.length) {
+        const { ranges } = patch;
         // Preserve ranges queued by another sync before the renderer uploads.
-        page.map.addUpdateRange(range.start, range.count); page.map.needsUpdate = true;
-        this.stats.mapUploadBytes += range.count * 4;
+        for (const range of ranges) {
+          page.map.addUpdateRange(range.start, range.count);
+          this.stats.mapUploadBytes += range.count * 4;
+        }
+        this.stats.mapWrites += ranges.length;
+        page.map.needsUpdate = true;
       }
       this.stats.paddedFaces += (blocks.get(page) ?? 0) * BLOCK;
       this.stats.draws += runs.get(page) ?? 0;
