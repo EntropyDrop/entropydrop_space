@@ -14,7 +14,10 @@ function fixture(t: test.TestContext, tool = SpecialTool.WRENCH) {
   ] });
   const other = new Contraption(2, [{ localX: 0, localY: 0, localZ: 0, size: 1, block: 1, entityId: 'other' }],
     new THREE.Vector3(4, 2, 0), scene, { rootComponentId: 'other' });
-  entity.stopAllNodeScripts(); other.stopAllNodeScripts();
+  for (const item of [entity, other]) {
+    item.setNodeScript(item.rootComponentId, 'ctx.log("running");');
+    item.stopAllNodeScripts();
+  }
   const camera = new THREE.PerspectiveCamera(60, 1, .1, 1000);
   camera.position.set(1, 4, 7); camera.lookAt(entity.position); camera.updateMatrixWorld(true);
   const controller: any = Object.assign(Object.create(PlayerController.prototype), {

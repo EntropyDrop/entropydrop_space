@@ -871,7 +871,7 @@ function WrenchPanel() {
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Open more actions for the focused entity (RMB)" onClick={event => targetEntity && spaceUiStore.showEntityContextMenu(targetEntity, { x: event.clientX, y: event.clientY })}><b>RMB</b> More Actions</button>
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at an entity and press C to open its code editor" onClick={() => controller?.openCodeEditorForTarget?.()}><b>C</b> Code</button>
           <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at a seat block and press V to mount/drive" onClick={() => controller?.toggleDriveVehicle?.()}><b>V</b> Drive</button>
-          <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="Point at an entity and press J to align to the nearest grid and disassemble to terrain" onClick={() => void controller?.disassembleTargetEntity?.(targetEntity)}><b>J</b> Disassemble</button>
+          <button type="button" className="banner-btn secondary" disabled={!hasTargetEntity} title="J converts the entire entity to terrain and removes components, scripts and joints" onClick={() => void controller?.disassembleTargetEntity?.(targetEntity)}><b>J</b> Disassemble</button>
         </div>
       </div>
     </div>

@@ -95,6 +95,7 @@ for (const tool of new Set(Object.values(SpecialTool))) {
 test('a pending world selection does not draw a preview over a running entity', () => {
   const { controller, entity } = makeHoverController(SpecialTool.SELECTOR, false);
   controller.contraptions.selectionCornerA = { x: 2, y: 3, z: 4 };
+  entity.setNodeScriptDraft(entity.rootComponentId, 'ctx.log("running");');
   entity.enableAllNodeScripts();
   controller.updateMicroCarvePreview();
   assert.equal(controller.boxSelectionPreview, null);

@@ -412,3 +412,20 @@ if (ctx.tick === 20) {
   assert.equal(result.entities[0].message_results[0].status, 'rejected');
   assert.equal(result.entities[0].message_results[0].reason, 'message_batch_limit');
 });
+
+
+test('an invalid hosted child prevents even the first tick of a valid parent', async t => {
+  const input = inputFor('self.state.setNumber("count", 1);');
+  const definition: any = decodeInventoryResource(Buffer.from(input.entities[0].definition_base64, 'base64'), 'entity').portable;
+  definition.root.children = [{
+    id: 'arm', body: { type: 'kinematic', useGravity: false },
+    blocks: [{ dx: 0, dy: 2, dz: 0, block: 1, color: 456 }],
+    script: 'const bad: MissingType = 1;', scriptLanguage: 'assemblyscript', children: [], seats: [],
+  }];
+  input.entities[0].definition_base64 = Buffer.from(encodeInventoryResource('entity', definition)).toString('base64');
+  const tick = t.mock.method(EntityScriptRuntimeClient.prototype, 'tick');
+  const result = await new HostedSimulation(1337).step(input);
+  assert.equal(result.faults[0].reason, 'script_error');
+  assert.match(result.faults[0].message, /arm/);
+  assert.equal(tick.mock.callCount(), 0);
+});

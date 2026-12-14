@@ -1,6 +1,6 @@
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import type { ScriptClickedBlock } from '@entropydrop/space-engine/scripting/ScriptProtocol.ts';
-import type { ContraptionManager, LiftedTerrainDecoration } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
+import type { ContraptionManager, DisassemblyPlacement, LiftedTerrainDecoration } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { ContraptionOptions, RuntimeVoxel } from '@entropydrop/space-engine/contraption/EntityTypes.ts';
 import type { CollisionBounds } from '@entropydrop/space-engine/physics/CollisionGeometry.ts';
 import type { PlayerPhysics } from '@entropydrop/space-engine/physics/PlayerPhysics.ts';
@@ -664,6 +664,7 @@ export class PlayerController {
   persistentStorage: SpaceStorage | null;
   bulkEditJob: BulkEditJob | null;
   serverEntityRunStateHandler: ((contraption: any, state: 'running' | 'stopped') => Promise<any>) | null;
+  serverEntityDisassemblyHandler: ((entity: Contraption, placements: DisassemblyPlacement[]) => Promise<void>) | null = null;
   serverEntityDeleteHandler: ((contraption: any) => Promise<any>) | null = null;
   private disassemblingEntities?: WeakSet<Contraption>;
   serverEntityClickHandler: ((contraption: Contraption, click: ScriptClickedBlock) => Promise<unknown>) | null = null;
@@ -5582,7 +5583,6 @@ export class PlayerController {
       this.releaseWrenchGrab();
     }
     contraption.isWrenchGrabbed = false;
-    contraption.serverDesiredRunState = 'running';
     if (typeof contraption.setCollisionSimulationEnabled === 'function') {
       contraption.setCollisionSimulationEnabled(true);
     } else {
@@ -5672,6 +5672,10 @@ export class PlayerController {
 
   setServerEntityRunStateHandler(handler: PlayerController['serverEntityRunStateHandler']) {
     this.serverEntityRunStateHandler = typeof handler === 'function' ? handler : null;
+  }
+
+  setServerEntityDisassemblyHandler(handler: PlayerController['serverEntityDisassemblyHandler']) {
+    this.serverEntityDisassemblyHandler = handler;
   }
 
   setServerEntityDeleteHandler(handler: PlayerController['serverEntityDeleteHandler']) {
@@ -5783,9 +5787,9 @@ export class PlayerController {
         || null)
       : null;
     const resolved = target
-      || this.hoveredContraption
       || this.wrenchGrab?.contraption
       || selectorEntity
+      || this.hoveredContraption
       || null;
     if (!resolved || !this.contraptions?.contraptions?.includes(resolved)) {
       this.ui?.showToast?.('Point at an entity to disassemble it to terrain.');
@@ -5805,7 +5809,7 @@ export class PlayerController {
       this.ui?.showToast?.('This entity cannot be disassembled from this client', { tone: 'warning' });
       return false;
     }
-    if (isServerManaged && !this.serverEntityDeleteHandler) {
+    if (isServerManaged && !this.serverEntityDisassemblyHandler) {
       this.ui?.showToast?.('Entity disassembly is temporarily unavailable', { tone: 'warning' });
       return false;
     }
@@ -5824,18 +5828,25 @@ export class PlayerController {
         return false;
       }
 
-      if (isServerManaged) {
-        try {
-          const deleteEntity = this.serverEntityDeleteHandler;
-          if (!deleteEntity) throw new Error('Entity deletion is unavailable');
-          await deleteEntity(contraption);
-        } catch {
-          if (originalRootRotation?.isQuaternion) {
-            this.applyEntityRotation(contraption, originalRootRotation, { save: false });
-          }
-          this.ui?.showToast?.('Entity could not be disassembled; please try again', { tone: 'warning' });
-          return false;
+      try {
+        if (isServerManaged) {
+          const submit = this.serverEntityDisassemblyHandler;
+          if (!submit) throw new Error('Entity disassembly is temporarily unavailable.');
+          const placements = this.contraptions.prepareDisassembly(contraption);
+          await submit(contraption, placements);
+          // Terrain sync will publish the committed chunks. Never enqueue a
+          // second set of local edits that could overwrite a subsequent build.
+          this.contraptions.finishDisassembly(contraption, placements);
+        } else if (!this.contraptions.disassembleContraption(contraption, { skipRemoteDelete: false })) {
+          throw new Error(this.contraptions.lastDisassemblyError || 'Could not place the entity.');
         }
+      } catch (error) {
+        if (originalRootRotation?.isQuaternion && this.contraptions.contraptions.includes(contraption)) {
+          this.applyEntityRotation(contraption, originalRootRotation, { save: false });
+        }
+        const reason = error instanceof Error ? error.message : 'Try again after syncing.';
+        this.ui?.showToast?.(`Could not disassemble entity. ${reason}`, { tone: 'warning' });
+        return false;
       }
 
       if (this.isDriving && this.drivenContraption === contraption) this.toggleDriveVehicle();
@@ -5843,20 +5854,11 @@ export class PlayerController {
         .some(selection => selection?.contraption === contraption)) this.clearSelection();
       if (this.hoveredContraption === contraption) this.hoveredContraption = null;
       if (this.hoveredContraptionHit?.contraption === contraption) this.hoveredContraptionHit = null;
-      const disassembled = this.contraptions.disassembleContraption?.(contraption, {
-        skipRemoteDelete: isServerManaged
-      }) === true;
-      if (!disassembled) {
-        this.ui?.showToast?.('Entity could not be disassembled', { tone: 'warning' });
-        return false;
-      }
       this.ui?.notifyContraptionRemoved?.(contraption);
       this.ui?.refresh?.();
-      const decorations = this.contraptions.lastDisassemblyDecorations ?? { placed: 0, skipped: 0 };
+      const count = this.contraptions.lastDisassemblyDecorations?.placed;
       this.ui?.showToast?.(`Entity #${contraption.id} aligned to the grid and disassembled`
-        + (decorations.placed ? ` · ${decorations.placed} decoration(s) bound to terrain` : '')
-        + (decorations.skipped ? ` · ${decorations.skipped} decoration(s) dropped (no standard block within 16 m, or chunk full)` : ''),
-        decorations.skipped ? { tone: 'warning' } : undefined);
+        + (count ? ` · ${count} decoration(s) bound to terrain` : ''));
       return true;
     } finally {
       inFlight.delete(contraption);
@@ -5878,7 +5880,8 @@ export class PlayerController {
       this.ui?.showToast?.('This entity is occupied by another endpoint', { tone: 'warning' });
       return false;
     }
-    if (action === 'delete-component') {
+    if (action === 'delete-component' || action === 'detach-component') {
+      const detach = action === 'detach-component';
       const nodeId = String(componentId || '');
       const node = contraption.getEntityNode?.(nodeId);
       if (!nodeId || !node || node.parentId === null || nodeId === contraptionRootId(contraption)) {
@@ -5910,6 +5913,21 @@ export class PlayerController {
         return false;
       }
       const removedIds = contraption.collectSubtreeNodeIds(nodeId);
+      let savedSlot: number | null = null;
+      if (detach) {
+        const module = contraption.serializeSubtree(nodeId);
+        if (!module || module.blockCount === contraption.blocks.length) {
+          this.ui?.showToast?.('This component contains the whole build. Cut the entire entity to keep its root.', { tone: 'warning' });
+          return false;
+        }
+        // World anchors and joints crossing the cut are external to the module.
+        module.constraints = module.constraints.filter(link => link.bodyA !== null);
+        savedSlot = this.addInventoryItem('entity', module, 'hotbar-end');
+        if (savedSlot === null) {
+          this.ui?.showToast?.('Could not save this module to the backpack. Check the available slots.', { tone: 'warning' });
+          return false;
+        }
+      }
       if (this.isDriving && this.drivenContraption === contraption && this.drivenSeat?.componentId
         && removedIds.has(this.drivenSeat.componentId)) {
         this.toggleDriveVehicle();
@@ -5930,6 +5948,11 @@ export class PlayerController {
       this.contraptions.saveEntitiesToStorage?.();
       this.ui?.notifyContraptionStructureChanged?.(contraption);
       this.ui?.refresh?.();
+      if (savedSlot !== null) {
+        this.ui?.renderInventoryBar?.();
+        this.ui?.showToast?.(`Detached [${nodeId}] to backpack slot ${savedSlot + 1} with its scripts and children`);
+        return true;
+      }
       this.ui?.showToast?.(`Component [${nodeId}]${result.components > 1
         ? ` and ${result.components - 1} ${result.components === 2 ? 'subcomponent' : 'subcomponents'}` : ''} deleted`);
       return true;
@@ -6047,6 +6070,14 @@ export class PlayerController {
     if (contraption.serverManaged === true) {
       return this.requestServerEntityRunState(contraption, action === 'start' ? 'running' : 'stopped');
     }
+    if (action === 'start' && contraption.prepareScriptStart) {
+      try {
+        await contraption.prepareScriptStart();
+      } catch (error) {
+        this.ui?.showToast?.(error instanceof Error ? error.message : 'Compilation failed', { tone: 'warning' });
+        return false;
+      }
+    }
     const result = this.performBasicAction({
       domain: ActionDomain.ENTITY,
       action: action === 'start' ? 'start-scripts' : 'stop-scripts',
@@ -6086,7 +6117,9 @@ export class PlayerController {
       return true;
     } catch (error: any) {
       if (!options?.silent) {
-        if (error?.code === 'ENTITY_REVISION_CONFLICT') {
+        if (contraption.getScriptCompileFailure?.() || (desiredState === 'running' && contraption.hasRunnableScripts?.() === false)) {
+          this.ui?.showToast?.(error.message, { tone: 'warning' });
+        } else if (error?.code === 'ENTITY_REVISION_CONFLICT') {
           this.ui?.showToast?.('Entity state changed elsewhere; try again');
         } else if (error?.code === 'ENTITY_OCCUPIED') {
           this.ui?.showToast?.('This entity is occupied by another endpoint');
@@ -6768,7 +6801,7 @@ export class PlayerController {
       this.sound?.playBlockPlace?.();
       this.completeHammerPlacement();
       const builtLabel = slot.itemName || slot.name || 'entity';
-      this.ui?.showToast?.(`Built [${builtLabel}] (${slot.blockCount} blocks) as running entity #${created.id}`);
+      this.ui?.showToast?.(`Built [${builtLabel}] (${slot.blockCount} blocks) as entity #${created.id}`);
     }
     return created;
   }

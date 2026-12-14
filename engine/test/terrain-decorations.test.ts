@@ -130,8 +130,12 @@ test('disassembly binds each decoration to the nearest written standard voxel, p
     { id: 'near', color: 7, position: local.toArray(), scale: [0.4, 1, 1] },
     { id: 'huge', color: 8, scale: [40, 1, 1] },
   ]);
+  assert.equal(manager.disassembleContraption(entity), false, 'an unrepresentable decoration must not be discarded');
+  assert.ok(manager.contraptions.includes(entity));
+  assert.equal(world.getBlock(4, 40, 3), BlockTypes.AIR);
+  entity.setComponentDecorations(entity.rootComponentId, entity.getComponentDecorations(entity.rootComponentId).filter((value: any) => value.id === 'near'));
   assert.equal(manager.disassembleContraption(entity), true);
-  assert.deepEqual(manager.lastDisassemblyDecorations, { placed: 1, skipped: 1 });
+  assert.deepEqual(manager.lastDisassemblyDecorations, { placed: 1, skipped: 0 });
   const [bound] = world.terrainDecorations.atAnchor(4, 40, 3);
   assert.equal(bound.color, 7);
   assert.ok(Math.abs(bound.position[0] - 0.7) < 1e-6 && Math.abs(bound.position[1]) < 1e-6);

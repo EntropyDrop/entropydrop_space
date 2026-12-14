@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import type { IconType } from 'react-icons';
 import { FaPlay, FaStop, FaUndo } from 'react-icons/fa';
 import {
@@ -245,11 +246,12 @@ export function EntityContextMenu() {
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: 0, top: 0 });
   const [busy, setBusy] = useState(false);
+  const [confirmDetach, setConfirmDetach] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmHosting, setConfirmHosting] = useState(false);
   const [hostingBudget, setHostingBudget] = useState('1');
   const [bodyTypeHelpOpen, setBodyTypeHelpOpen] = useState(false);
-  useEffect(() => { setConfirmDelete(false); setConfirmHosting(false); setHostingBudget('1'); setBodyTypeHelpOpen(false); }, [entityContextMenu?.contraption, entityContextMenu?.componentId]);
+  useEffect(() => { setConfirmDetach(false); setConfirmDelete(false); setConfirmHosting(false); setHostingBudget('1'); setBodyTypeHelpOpen(false); }, [entityContextMenu?.contraption, entityContextMenu?.componentId]);
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu || !entityContextMenu) return;
@@ -276,6 +278,11 @@ export function EntityContextMenu() {
   const component = componentId ? entity.getEntityNode?.(componentId) : null;
   const componentName = componentId ? entity.getComponentName?.(componentId) || componentId : '';
   const canDeleteComponent = !!component && component.parentId !== null && canEdit && !isHosted && (!status.running || canControl);
+  const subtree = confirmDetach && componentId ? entity.collectSubtreeNodeIds(componentId) : null;
+  const joints: ReturnType<Contraption['getConstraints']> = subtree ? entity.getConstraints() : [];
+  const disconnected = subtree ? joints.filter(link =>
+    (link.bodyA !== null && subtree.has(link.bodyA)) !== subtree.has(link.bodyB)
+  ).map(link => link.id) : [];
   const hostingAction = async (enabled: boolean) => {
     if (hostingBusy) return;
     setBusy(true);
@@ -348,7 +355,7 @@ export function EntityContextMenu() {
           title={isHosted ? 'Hosted entities cannot be rotated from this client' : 'Stops scripts and resets orientation and component poses while keeping position'}
           onClick={() => void run('reset-rotation')} />
         <EntityActionButton label="Disassemble entity" caption="Disassemble" icon={LiaObjectUngroupSolid} disabled={busy || !canDisassemble}
-          title={isHosted ? 'Hosted entities cannot be disassembled from this client' : 'Align to the nearest grid, then convert the entity to terrain voxels (J)'}
+          title={isHosted ? 'Hosted entities cannot be disassembled from this client' : 'Align to the grid and convert the entity to terrain voxels (J). This removes all scripts, joints and components. Copy the entity first to keep them.'}
           onClick={() => void run('disassemble')} />
         {!SPACE_TUTORIAL && (SPACE_LOCAL_SESSION ? <OnlineSpaceNotice feature="hosting" compact /> : isHosted && entity.serverHostingEnabled ?
           <EntityActionButton label="Stop hosting" icon={FaStop} className="entity-action-stop" disabled={hostingBusy || entity.serverCanManageHosting !== true}
@@ -391,6 +398,14 @@ export function EntityContextMenu() {
           try { await navigator.clipboard.writeText(String(entity.publicId || entity.id)); spaceUiStore.showToast('Entity ID copied'); }
           catch { spaceUiStore.showToast('Unable to copy entity ID', { tone: 'warning' }); }
         }} />
+        {componentId && (confirmDetach ? <div className="entity-delete-confirm" role="alert">
+          <span>Move [{componentName}] and its children to the backpack with their scripts and internal joints?
+            {disconnected.length > 0 && ` Disconnects ${disconnected.join(', ')}.`}</span>
+          <EntityActionButton label="Detach to backpack" caption="Detach" icon={LiaCheckSolid}
+            disabled={busy || !canDeleteComponent} onClick={() => void run('detach-component')} />
+          <EntityActionButton label="Cancel detach" caption="Cancel" icon={LiaTimesSolid} disabled={busy} onClick={() => setConfirmDetach(false)} />
+        </div> : <EntityActionButton label="Detach component to backpack" caption="Detach…" icon={LiaCutSolid}
+          disabled={busy || !canDeleteComponent} onClick={() => { setConfirmDelete(false); setConfirmDetach(true); }} />)}
         {confirmDelete ? <div className="entity-delete-confirm" role="alert">
           <span>{componentId ? `Delete selected component [${componentName}] and its children, or the entire entity?` : 'Delete this entire entity?'} This cannot be undone.</span>
           {componentId && <EntityActionButton label="Delete selected component" caption="Selected component" icon={LiaTrashAltSolid}
@@ -400,7 +415,7 @@ export function EntityContextMenu() {
             className="danger" disabled={busy || !canControl} onClick={() => void run('delete')} />
           <EntityActionButton label="Cancel deletion" caption="Cancel" icon={LiaTimesSolid} disabled={busy} onClick={() => setConfirmDelete(false)} />
         </div> : <EntityActionButton label={componentId ? 'Delete component or entity…' : 'Delete entity…'} caption="Delete…"
-          icon={LiaTrashAltSolid} className="danger" disabled={busy || (!canControl && !canDeleteComponent)} onClick={() => setConfirmDelete(true)} />}
+          icon={LiaTrashAltSolid} className="danger" disabled={busy || (!canControl && !canDeleteComponent)} onClick={() => { setConfirmDetach(false); setConfirmDelete(true); }} />}
       </div>
     </div>
   </div>;

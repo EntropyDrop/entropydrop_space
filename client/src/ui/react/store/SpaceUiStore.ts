@@ -2031,6 +2031,15 @@ export class SpaceUiStore {
       await this.codeEditorStopPromise;
       if (session !== this.codeEditorSession || this.snapshot.editingContraption !== contraption) return;
       this.saveCurrentDraft();
+      if (!contraption.serverManaged && contraption.prepareScriptStart) {
+        try { await contraption.prepareScriptStart(); }
+        catch (error) {
+          this.refresh();
+          this.showToast(error instanceof Error ? error.message : 'Compilation failed', { tone: 'warning' });
+          return;
+        }
+        if (session !== this.codeEditorSession || this.snapshot.editingContraption !== contraption) return;
+      }
     }
     this.codeEditorIsStoppedForEdits = value === 'stop';
     if (contraption.serverManaged === true) {

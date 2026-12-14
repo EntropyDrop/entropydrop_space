@@ -693,7 +693,11 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
           physicsEnabled: contraption.isPhysicsSimulationEnabled?.() !== false
         });
       }
-      contraption.enableAllNodeScripts?.();
+      if (contraption.enableAllNodeScripts?.() === false) {
+        const reason = contraption.hasRunnableScripts?.() === false ? 'no_scripts' : 'compile_error';
+        return actionResult(command.action, 0, reason, { status: 'stopped',
+          physicsEnabled: contraption.isPhysicsSimulationEnabled?.() !== false });
+      }
       invalidateInternalEntitySelections(context, contraption);
       return actionResult(command.action, 1, 'started', {
         status: contraption.scriptStatus || 'running',
@@ -721,11 +725,6 @@ export function executeEntityAction(context: BasicActionContext, command: any): 
       return { ...result, action: command.action };
     }
     case 'disassemble': {
-      if (contraption.scriptStatus !== 'stopped') {
-        contraption.stopAllNodeScripts?.({ resetDynamicPoses: true });
-      } else {
-        contraption.resetConstructionPose?.();
-      }
       const changed = context?.manager?.disassembleContraption?.(contraption) ? 1 : 0;
       return actionResult(command.action, changed, changed ? 'disassembled' : 'not_found', { disassembled: changed });
     }

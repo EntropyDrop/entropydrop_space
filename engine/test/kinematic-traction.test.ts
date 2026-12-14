@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { Contraption } from '../src/contraption/Contraption.ts';
+import { loadRapierPhysics } from '../src/rapier/loadRapierPhysics.ts';
+import { World } from '../src/voxel/World.ts';
+import { Chunk } from '../src/voxel/Chunk.ts';
 import { ContraptionPhysics } from '../src/physics/ContraptionPhysics.ts';
 import { setGeometryKernelMode } from '../src/wasm/GeometryKernels.ts';
 import { setTerrainKernelMode } from '../src/wasm/TerrainKernels.ts';
 import { setPhysicsSolverMode } from '../src/wasm/PhysicsSolverKernels.ts';
 
-function vehicle(friction = .7, grounded = true, collision = true) {
+function vehicle(friction = .7, grounded = true, collision = true, solver?: ContraptionPhysics) {
   const scene = new THREE.Scene();
   const wheelBlocks = [];
   for (let x = 0; x < 8; x++) for (let y = 0; y < 8; y++) {
@@ -16,15 +19,16 @@ function vehicle(friction = .7, grounded = true, collision = true) {
   }
   const wheel = new Contraption(1, wheelBlocks, new THREE.Vector3(), scene, { bodyType: 'kinematic', friction, collisionEnabled: collision });
   const slot = wheel.serializeSubtree(wheel.rootComponentId)!;
+  const origin = solver ? new THREE.Vector3(40, 181, 40) : new THREE.Vector3(0, 1, 0);
   const car = new Contraption(2, [0, 1, 2].map(x => ({ localX: x, localY: 0, localZ: 0, block: 1 })),
-    new THREE.Vector3(0, 1, 0), scene, { restitution: 0 });
+    origin.clone(), scene, { restitution: 0 });
   car.stopAllNodeScripts();
   for (const x of [0, 2]) for (const z of [-.25, 1]) {
-    const result = car.installEntitySlot(slot, car.rootComponentId, new THREE.Vector3(x, .25, z));
+    const result = car.installEntitySlot(slot, car.rootComponentId, new THREE.Vector3(x, -.75, z).add(origin));
     assert.equal(result.ok, true, JSON.stringify(result));
   }
   car.setPhysicsSimulationEnabled(true);
-  const physics = new ContraptionPhysics({
+  const physics = solver ?? new ContraptionPhysics({
     getBlock: (_x, y, _z) => grounded && y < 0 ? 1 : 0,
     raycast: () => ({ hit: false, distance: 0 }), raycastMicro: () => ({ hit: false, distance: 0 }),
     terrainVersion: 0,
@@ -90,4 +94,31 @@ test('kinematic relative angular velocity survives every physics substep and res
   const x = v.car.position.x;
   v.advance(Math.PI, 80);
   assert.ok(v.car.position.x < x - 1, 'starting wheel rotation wakes and moves a sleeping carrier');
+});
+
+
+test('Rapier wheel traction follows the spin and needs a loaded, frictional contact', async () => {
+  for (const [name, spin, friction, ground, collision] of [
+    ['forward', 1, .7, true, true], ['reverse', -1, .7, true, true],
+    ['airborne', 1, .7, false, true], ['frictionless', 1, 0, true, true],
+    ['collision disabled', 1, .7, true, false],
+  ] as const) {
+    const world = new World(new THREE.Scene());
+    if (ground) {
+      world.chunks.set(World.getChunkKey(2, 2), new Chunk(2, 2, world));
+      for (let x = 32; x < 48; x++) for (let z = 37; z <= 43; z++) world.setBlock(x, 179, z, 1, false);
+    }
+    const physics = await loadRapierPhysics(world);
+    const v = vehicle(friction, ground, collision, physics);
+    try {
+      const x = v.car.position.x;
+      v.advance(spin * Math.PI, 60);
+      const dx = v.car.position.x - x;
+      if (ground && collision && friction) assert.ok(-spin * dx > 1, `${name} dx=${dx}`);
+      else assert.ok(Math.abs(dx) < .15, `${name} dx=${dx}`);
+    } finally {
+      v.dispose();
+      physics.dispose();
+    }
+  }
 });

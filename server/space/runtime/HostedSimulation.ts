@@ -203,7 +203,14 @@ export class HostedSimulation {
         const origin = new THREE.Vector3().fromArray(item.snapshot?.constructorOrigin || item.position);
         const c = manager.buildFromSlot(slot, origin, item.snapshot ? { ...item.snapshot, serverManaged: false } : null, false);
         if (!c) throw new Error('hosting_invalid_entity');
-        if (item.running) await c.scriptRuntimeClient.ready();
+        if (item.running) {
+          await c.scriptRuntimeClient.ready();
+          const failure = c.getScriptCompileFailure();
+          if (failure) {
+            faults.push({ id: item.id, reason: 'script_error', message: `[${failure.id}] ${failure.message}`.slice(0, 500) });
+            continue;
+          }
+        }
         c.publicId = item.id;
         // Keep each original entry's identity: validation, deduplication and the
         // independent click/message budgets can consume a non-contiguous subset.

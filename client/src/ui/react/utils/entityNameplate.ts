@@ -26,6 +26,9 @@ export function entityRunStatus(entity: any, currentUserName: string | null = nu
       caption: 'Server hosting', text: running && entity.serverHostingEnabled
       ? 'Server hosting · running' : running ? 'Server hosting · paused' : 'Server hosting · stopped' };
   }
+  if ((!running || entity.serverExecutesLocally) && entity.nodeScriptErrors?.size && entity.getScriptCompileFailure?.()) {
+    return { running: false, tone: 'stopped', icon: 'stop', caption: 'Compile error', text: 'Stopped · compile error' };
+  }
   if (!running) return { running: false, tone: 'stopped', icon: 'stop', caption: '', text: 'Stopped' };
   if (entity.serverManaged && !entity.serverExecutesLocally
     && (entity.serverExecutionLeaseKind === 'physics' || !(Date.parse(entity.serverExecutionLeaseExpiresAt || '') > now))) {

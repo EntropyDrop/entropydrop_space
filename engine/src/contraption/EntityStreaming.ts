@@ -246,7 +246,8 @@ export function restoreEntityStreamState(contraption: Contraption, record: Entit
       if (saved && typeof saved === 'object' && !Array.isArray(saved)) Object.assign(target, saved);
     }
     contraption.scriptRuntimeClient.reset(contraption.getSerializableComponentStates());
-    contraption.scriptStatus = record.scriptStatus || 'stopped';
+    const compileFailure = contraption.getScriptCompileFailure();
+    contraption.scriptStatus = compileFailure ? 'stopped' : record.scriptStatus || 'stopped';
     contraption.restoreRuntimeDecorations(contraption.scriptStatus === 'stopped' ? [] : record.runtimeDecorations ?? []);
     const physicsEnabled = record.physicsSimulationEnabled !== false;
     contraption.setPhysicsSimulationEnabled?.(physicsEnabled, {
@@ -256,8 +257,11 @@ export function restoreEntityStreamState(contraption: Contraption, record: Entit
       // visibly twitches after refresh.
       resetHistory: !physicsEnabled
     });
-    contraption.scriptError = record.scriptError || null;
-    contraption.nodeScriptErrors = new Map(record.nodeScriptErrors || []);
+    // Restoring a snapshot must not erase diagnostics from compiling the current definition.
+    if (!compileFailure) {
+      contraption.scriptError = record.scriptError || null;
+      contraption.nodeScriptErrors = new Map(record.nodeScriptErrors || []);
+    }
     contraption.scriptRuntime = Number(record.scriptRuntime) || 0;
     contraption.tickCount = Number(record.tickCount) || 0;
     contraption.scriptCommandSequence = Number.isSafeInteger(record.scriptCommandSequence)

@@ -400,7 +400,9 @@ export class RapierContraptionPhysics extends ContraptionPhysics {
         collider.setEnabled(enabled);
         changed = true;
       }
-      const friction = Math.sqrt(body.friction);
+      // Rapier sees the compound shape as stationary relative to its parent.
+      // Solve friction at the scripted surface velocity instead of braking it twice.
+      const friction = parent !== resident && entity.hasDrivenSurface(body) ? 0 : Math.sqrt(body.friction);
       if (collider.friction() !== Math.fround(friction)) collider.setFriction(friction);
       if (collider.restitution() !== Math.fround(body.restitution)) collider.setRestitution(body.restitution);
     }
@@ -678,6 +680,9 @@ export class RapierContraptionPhysics extends ContraptionPhysics {
       this.physics.contactPairsWith(collider, other => {
         const owner = this.owners.get(other.handle);
         if (owner?.entity === resident.entity) return;
+        const driven = (resident.parent !== resident && resident.entity.hasDrivenSurface(body))
+          || (owner && owner.parent !== owner && owner.entity.hasDrivenSurface(owner.body));
+        const traction = driven ? { point: new Vector3(), normal: new Vector3(), load: 0 } : null;
         let geometric: Contact | null = null;
         let reportedSolverContact = false;
         this.physics.contactPair(collider, other, (manifold, flipped) => {
@@ -688,27 +693,38 @@ export class RapierContraptionPhysics extends ContraptionPhysics {
           if (solverPoint) {
             reportedSolverContact = true;
             const impulse = manifold.numContacts() ? manifold.contactImpulse(0) : 0;
-            this.applyDrivenFriction(resident, owner, collider, other, solverPoint, normal, impulse);
             this.recordContact(body, resident, owner, { point: solverPoint, normal,
               distance: manifold.solverContactDist(0), impulse }, sleeping);
-            return;
+            if (!traction) return;
           }
-          // Compound contact clustering can leave only geometric contacts in the
-          // exposed manifold. Keep support and report the deepest of those points.
+          // In compound clusters, Rapier can expose the solver point on one
+          // manifold and the impulses on others. Integrate the full load once
+          // per pair, keeping the deepest geometric contact for sensors.
+          const box = boxes[flipped ? manifold.subshape2() : manifold.subshape1()];
           for (let i = 0, count = manifold.numContacts(); i < count; i++) {
             const distance = manifold.contactDist(i);
-            if (distance > contactTolerance) continue;
-            body.isOnGround ||= normal.y > 0.55;
-            if (reportedSolverContact || (geometric && geometric.distance <= distance)) continue;
-            const box = boxes[flipped ? manifold.subshape2() : manifold.subshape1()];
+            const supported = distance <= contactTolerance;
+            if (supported && normal.y > 0.55) body.isOnGround = true;
+            const report = supported && !reportedSolverContact && (!geometric || geometric.distance > distance);
+            const impulse = manifold.contactImpulse(i);
+            if (!box || (!report && !(traction && impulse > 0))) continue;
             const local = flipped ? manifold.localContactPoint2(i) : manifold.localContactPoint1(i);
-            if (!box || !local) continue;
+            if (!local) continue;
             const point = new Vector3(local.x + (box.x + box.spanX / 2) * MICRO_SIZE,
               local.y + (box.y + box.spanY / 2) * MICRO_SIZE, local.z + (box.z + box.spanZ / 2) * MICRO_SIZE)
               .applyQuaternion(collider.rotation()).add(collider.translation());
-            geometric = { point, normal, distance, impulse: manifold.contactImpulse(i) };
+            if (report) geometric = { point, normal, distance, impulse };
+            if (traction && impulse > 0) {
+              traction.point.addScaledVector(point, impulse);
+              traction.normal.addScaledVector(normal, impulse);
+              traction.load += impulse;
+            }
           }
         });
+        if (traction && traction.load > 0 && traction.normal.lengthSq() > 0) {
+          this.applyDrivenFriction(resident, owner, collider, other, traction.point.divideScalar(traction.load),
+            traction.normal.normalize(), traction.load);
+        }
         if (!reportedSolverContact && geometric) this.recordContact(body, resident, owner, geometric, sleeping);
       });
     }
@@ -729,9 +745,11 @@ export class RapierContraptionPhysics extends ContraptionPhysics {
     const contact = new Vector3(point.x + this.origin.x, point.y, point.z + this.origin.z);
     const speed = a.entity.getKinematicPointVelocityOffset(a.body.id, contact);
     if (b) speed.sub(b.entity.getKinematicPointVelocityOffset(b.body.id, contact));
+    speed.add(carrierA.velocityAtPoint(point));
+    if (carrierB) speed.sub(carrierB.velocityAtPoint(point));
     const up = new Vector3(normal.x, normal.y, normal.z);
     speed.addScaledVector(up, -speed.dot(up));
-    const limit = first.friction() * second.friction() * normalImpulse;
+    const limit = Math.sqrt(a.body.friction) * (b ? Math.sqrt(b.body.friction) : second.friction()) * normalImpulse;
     const impulse = speed.multiplyScalar(-1 / invMass).clampLength(0, limit);
     if (impulse.lengthSq() <= 1e-12) return;
     if (carrierA.isDynamic()) carrierA.applyImpulseAtPoint(impulse, point, true);

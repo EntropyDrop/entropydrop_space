@@ -102,6 +102,7 @@ test('whole-entity deletion remains explicit when the menu captured a child', as
 
 test('local running component deletion stops execution before removing its subtree', async t => {
   const { controller, target } = componentHarness(t);
+  target.setNodeScriptDraft(target.rootComponentId, 'ctx.log("running");');
   target.enableAllNodeScripts();
   assert.equal(await controller.performEntityMenuAction(target, 'delete-component', 'arm'), true);
   assert.equal(target.scriptStatus, 'stopped');
@@ -552,7 +553,7 @@ test('pointer-lock menu hit-test uses crosshair rather than stale cursor coordin
 });
 
 test('KeyJ disassembles hovered, wrench-grabbed, or selector-selected entity aligned to the nearest grid', async () => {
-  const { controller, target, calls } = harness();
+  const { controller, target, other, calls } = harness();
   controller.activeTool = SpecialTool.SHOVEL;
   controller.hoveredContraption = target;
   controller.snapEntityRotationToGrid = async (entity: any) => {
@@ -598,10 +599,10 @@ test('KeyJ disassembles hovered, wrench-grabbed, or selector-selected entity ali
   assert.ok(calls.some(call => call[0] === 'releaseGrab'));
   assert.ok(calls.some(call => call[0] === 'disassemble' && call[1] === target));
 
-  // Falls back to Selector-selected entity when Selector is active.
+  // A highlighted selection wins over an unrelated hover target.
   calls.length = 0;
   controller.activeTool = SpecialTool.SELECTOR;
-  controller.hoveredContraption = null;
+  controller.hoveredContraption = other;
   controller.wrenchGrab = null;
   controller.selectedBlockSelection = { contraption: target, nodeId: 'root', blocks: [] };
   controller.clearSelection = () => { calls.push(['clearSelection']); controller.selectedBlockSelection = null; };
@@ -645,4 +646,53 @@ test('KeyJ guards against concurrent disassembly and exposes UI shortcut hints',
   assert.match(hudSource, /disassembleTargetEntity\?\.\(targetEntity\)[^>]*><b>J<\/b> Disassemble</);
   assert.match(modalsSource, /<kbd className="key-badge">J<\/kbd> Disassemble entity to terrain/);
   assert.match(menusSource, /convert the entity to terrain voxels \(J\)/);
+});
+
+
+test('online disassembly only removes the local entity after an atomic terrain receipt', async () => {
+  const { controller, target } = harness();
+  Object.assign(target, { serverManaged: true, serverCanEdit: true, serverCanControl: true });
+  const events: string[] = [];
+  controller.snapEntityRotationToGrid = async () => true;
+  controller.setServerEntityDeleteHandler(async () => { events.push('delete'); });
+  controller.contraptions.prepareDisassembly = () => { throw new Error('Occupied'); };
+  controller.setServerEntityDisassemblyHandler(async () => { events.push('submit'); throw new Error('Conflict'); });
+  assert.equal(await controller.performEntityMenuAction(target, 'disassemble'), false);
+  assert.equal(events.length, 0);
+  const edits = [{ kind: 'set_standard', x: 1, y: 40, z: 1, block: 1, color: 0 }];
+  controller.contraptions.prepareDisassembly = () => edits;
+  controller.contraptions.finishDisassembly = () => { events.push('remove'); };
+  assert.equal(await controller.performEntityMenuAction(target, 'disassemble'), false);
+  assert.deepEqual(events, ['submit']);
+  controller.setServerEntityDisassemblyHandler(async (entity: unknown, plan: unknown) => {
+    assert.equal(entity, target);
+    assert.equal(plan, edits);
+    await Promise.resolve();
+    events.push('committed');
+  });
+  assert.equal(await controller.performEntityMenuAction(target, 'disassemble'), true);
+  assert.deepEqual(events, ['submit', 'committed', 'remove']);
+});
+
+
+test('detach saves the entire scripted subtree before removing it and keeps only internal joints', async t => {
+  const { target, controller } = componentHarness(t);
+  target.setNodeScriptDraft('hand', 'ctx.log("kept");');
+  controller.addInventoryItem = () => null;
+  assert.equal(await controller.performEntityMenuAction(target, 'detach-component', 'arm'), false);
+  assert.ok(target.getEntityNode('arm'));
+  assert.ok(target.getEntityNode('hand'));
+  const copies: any[] = [];
+  controller.addInventoryItem = (_: string, slot: unknown) => {
+    assert.ok(target.getEntityNode('hand'));
+    copies.push(slot);
+    return 0;
+  };
+  assert.equal(await controller.performEntityMenuAction(target, 'detach-component', 'arm'), true);
+  assert.equal(copies[0].rootComponentId, 'arm');
+  assert.equal(copies[0].childEntities[0].id, 'hand');
+  assert.equal(copies[0].scripts.find((entry: any) => entry.id === 'hand').code, 'ctx.log("kept");');
+  assert.deepEqual(copies[0].constraints.map((joint: any) => joint.id), ['hand-joint']);
+  assert.equal(target.getEntityNode('arm'), null);
+  assert.ok(target.getEntityNode('wing'));
 });

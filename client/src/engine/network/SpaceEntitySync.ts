@@ -1,4 +1,5 @@
 import type { EntityStreamState } from '@entropydrop/space-engine/contraption/EntityStreaming.ts';
+import type { ContraptionManager, DisassemblyPlacement } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import type { ScriptClickedBlock } from '@entropydrop/space-engine/scripting/ScriptProtocol.ts';
 import * as THREE from 'three';
@@ -81,6 +82,7 @@ export class SpaceEntitySync {
   private readonly physicsActiveSince = new Map<string, number>();
   private readonly physicsRestingSince = new Map<string, number>();
   private readonly physicsClaimInFlight = new Set<string>();
+  private readonly compileStopRetryAt = new WeakMap<Contraption, number>();
   private readonly physicsSettleInFlight = new Set<string>();
   private readonly executionEpochs = new Map<string, number>();
   private readonly executorNames = new Map<string, string | null>();
@@ -153,12 +155,22 @@ export class SpaceEntitySync {
     this.stopped = false;
     if (this.pendingSaves.size) this.schedulePendingSaves();
     this.contraptions?.setRemoteEntityPersistence?.({
-      save: (record: Parameters<SpaceEntitySync['queueSave']>[0], options: { definitionChanged?: boolean }) => this.queueSave(record, options),
+      save: (record: Parameters<SpaceEntitySync['queueSave']>[0], options: { definitionChanged?: boolean; releaseExecutionLease?: boolean }) => this.queueSave(record, options),
       remove: (publicId: string) => this.queueDelete(publicId),
     });
     this.controller?.setServerEntityRunStateHandler?.((contraption: Contraption, desiredState: 'running' | 'stopped') => (
       this.setRunState(contraption, desiredState)
     ));
+    this.controller?.setServerEntityDisassemblyHandler?.(async (entity: Contraption, placements: DisassemblyPlacement[]) => {
+      const id = String(entity.publicId);
+      const key = this.queueKey(id);
+      if (!entity.publicId || this.stopped || this.pendingSaves.has(key) || this.deletingKeys.has(key) || !entity.serverRevision) {
+        throw new Error('Wait for the entity to finish syncing.');
+      }
+      await this.queueDelete(id, true, {
+        revision: entity.serverRevision, epoch: entity.serverExecutionEpoch ?? 0, placements
+      });
+    });
     this.controller?.setServerEntityDeleteHandler?.((contraption: Contraption) => this.queueDelete(String(contraption.publicId), true));
     this.controller?.setServerEntityClickHandler?.((contraption: Contraption, click: ScriptClickedBlock) => (
       this.client.sendClickedBlock(contraption.publicId, click, Number(contraption.serverExecutionEpoch))
@@ -193,6 +205,7 @@ export class SpaceEntitySync {
     this.poseBuffers.clear();
     this.enforceExecutionLeases();
     this.controller?.setServerEntityRunStateHandler?.(null);
+    this.controller?.setServerEntityDisassemblyHandler?.(null);
     this.controller?.setServerEntityDeleteHandler?.(null);
     this.controller?.setServerEntityClickHandler?.(null);
     this.contraptions?.setRemoteEntityPersistence?.(null);
@@ -215,33 +228,22 @@ export class SpaceEntitySync {
     }
   }
 
-  private hasDynamicBodies(entity: any): boolean {
-    if (entity?.bodyType === 'dynamic') return true;
-    for (const body of entity?.rigidBodies?.values?.() || []) {
-      if (body?.bodyType === 'dynamic') return true;
+  private hasDynamicBodies(entity: Contraption | EntityStreamState): boolean {
+    if ('rigidBodies' in entity) {
+      if (entity.bodyType === 'dynamic') return true;
+      for (const body of entity.rigidBodies.values()) if (body.type === 'dynamic') return true;
+      return false;
     }
-    if (Array.isArray(entity?.bodies)) {
-      return entity.bodies.some((body: any) => body?.bodyType === 'dynamic');
-    }
-    return false;
+    return entity.bodies?.some(body => body.type === 'dynamic') ?? false;
   }
 
-  private hasAwakeDynamicMotion(entity: any): boolean {
-    if (!this.hasDynamicBodies(entity)) return false;
-    if (this.contraptions?.physics?.isSleeping?.(entity) === true) return false;
-    for (const body of entity?.rigidBodies?.values?.() || []) {
-      if (body?.bodyType !== 'dynamic') continue;
-      const linSq = typeof body.velocity?.lengthSq === 'function' ? body.velocity.lengthSq() : 0;
-      const angSq = typeof body.angularVelocity?.lengthSq === 'function' ? body.angularVelocity.lengthSq() : 0;
-      if (linSq > PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ || angSq > PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ) {
-        return true;
-      }
+  private hasAwakeDynamicMotion(entity: Contraption): boolean {
+    if (this.contraptions.physics?.isSleeping?.(entity) === true) return false;
+    for (const body of entity.rigidBodies?.values() || []) {
+      if (body.type === 'dynamic' && (body.velocity.lengthSq() > PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ
+        || body.angularVelocity.lengthSq() > PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ)) return true;
     }
-    const rootLinSq = entity?.bodyType === 'dynamic' && typeof entity?.velocity?.lengthSq === 'function'
-      ? entity.velocity.lengthSq() : 0;
-    const rootAngSq = entity?.bodyType === 'dynamic' && typeof entity?.angularVelocity?.lengthSq === 'function'
-      ? entity.angularVelocity.lengthSq() : 0;
-    return rootLinSq > PHYSICS_LEASE_WAKE_LINEAR_SPEED_SQ || rootAngSq > PHYSICS_LEASE_WAKE_ANGULAR_SPEED_SQ;
+    return false;
   }
 
   private zeroEntityMotion(entity: any) {
@@ -282,7 +284,7 @@ export class SpaceEntitySync {
   }
 
   private checkLocalPhysicsLeaseSettle(entity: any, id: string, now: number) {
-    if (this.physicsSettleInFlight.has(id)) return;
+    if (this.physicsSettleInFlight.has(id) || this.pendingSaves.get(this.queueKey(id))?.releaseExecutionLease) return;
     const y = Number(entity.position?.y ?? 0);
     const outOfBounds = y < PHYSICS_OUT_OF_BOUNDS_MIN_Y || y > PHYSICS_OUT_OF_BOUNDS_MAX_Y;
     const timedOut = now - (this.physicsActiveSince.get(id) || now) >= PHYSICS_LEASE_MAX_ACTIVE_MS;
@@ -299,7 +301,7 @@ export class SpaceEntitySync {
       this.physicsRestingSince.delete(id);
     }
     if (!sleeping && !timedOut && !outOfBounds) return;
-    this.zeroEntityMotion(entity);
+    if (sleeping || outOfBounds) this.zeroEntityMotion(entity);
     void this.settleLocalPhysicsLease(entity, id);
   }
 
@@ -316,7 +318,9 @@ export class SpaceEntitySync {
         const active = this.contraptions.findActiveContraptionByPublicId?.(lease.entity_id)
           || this.contraptions.contraptions?.find((item: any) => String(item.publicId) === lease.entity_id);
         if (!active || active.serverDesiredRunState !== 'stopped') continue;
-        if (lease.granted && (this.leasedUntil.get(lease.entity_id) || 0) > Date.now()) {
+        if (lease.granted && this.leaseKinds.get(lease.entity_id) === 'physics'
+          && this.executionEpochs.get(lease.entity_id) === lease.execution_epoch
+          && (this.leasedUntil.get(lease.entity_id) || 0) > Date.now()) {
           active.serverExecutesLocally = true;
           active.serverExecutionEpoch = lease.execution_epoch;
           active.serverExecutionLeaseKind = 'physics';
@@ -336,19 +340,9 @@ export class SpaceEntitySync {
     if (this.physicsSettleInFlight.has(id) || this.stopped) return;
     this.physicsSettleInFlight.add(id);
     try {
-      const record = this.contraptions.captureContraptionStreamingState?.(entity);
-      if (record && !this.deletedEntityIds.has(id)) {
-        await this.queueSave(record, { definitionChanged: false, releaseExecutionLease: true });
-      } else if ((this.leasedUntil.get(id) || 0) > Date.now()) {
-        await this.client.claimExecutionLeases(this.instanceId, [], { releaseEntityIds: [id] });
-      }
-      if ((this.leaseKinds.get(id) || 'physics') === 'physics' && entity.serverDesiredRunState === 'stopped') {
-        this.clearLocalLease(id);
-        entity.serverExecutesLocally = false;
-        entity.serverExecutionLeaseKind = 'none';
-        entity.serverExecutionLeaseExpiresAt = null;
-        this.enforceExecutionLeases();
-      }
+      const manager: Pick<ContraptionManager, 'captureContraptionForStreaming'> = this.contraptions;
+      const record = manager.captureContraptionForStreaming(entity);
+      await this.queueSave(record, { definitionChanged: false, releaseExecutionLease: true });
     } catch (error) {
       console.warn(`Space entity ${id} physics lease could not be released cleanly.`, error);
     } finally {
@@ -586,7 +580,19 @@ export class SpaceEntitySync {
       const localActive = (this.leasedUntil.get(id) || 0) > now;
       const localKind = localActive ? (this.leaseKinds.get(id) || 'code') : 'none';
       if (entity.serverDesiredRunState === 'running') {
-        if (localActive && localKind === 'code' && entity.serverExecutesLocally === true) return;
+        if (localActive && localKind === 'code' && entity.serverExecutesLocally === true) {
+          // An automatically resumed snapshot can fail compilation after a
+          // lease was granted. Stop only the current holder, never a replica.
+          if (entity.scriptStatus === 'stopped' && !this.stopped && (this.compileStopRetryAt.get(entity) ?? 0) <= now
+            && (entity.hasRunnableScripts?.() === false || entity.getScriptCompileFailure?.())) {
+            this.compileStopRetryAt.set(entity, Infinity);
+            void this.setRunState(entity, 'stopped').then(
+              () => this.compileStopRetryAt.delete(entity),
+              () => this.compileStopRetryAt.set(entity, Date.now() + SPACE_ENTITY_POLL_INTERVAL_MS),
+            );
+          }
+          return;
+        }
         entity.serverExecutesLocally = false;
         entity.scriptStatus = 'stopped';
         this.setEntityPhysicsEnabled(entity, false);
@@ -932,7 +938,6 @@ export class SpaceEntitySync {
       && entity.execution_mode !== 'hosted'
       && (this.leasedUntil.get(entity.id) || 0) > now
       && this.leaseKinds.get(entity.id) === 'physics'
-      && !this.physicsSettleInFlight.has(entity.id)
       && (entity.execution_epoch === undefined || entity.execution_epoch <= (this.executionEpochs.get(entity.id) || 0))
     ));
     const retainedIds = new Set([...running.map(entity => entity.id), ...activePhysics.map(entity => entity.id)]);
@@ -1000,7 +1005,8 @@ export class SpaceEntitySync {
       const hasScripts = typeof contraption.hasRunnableScripts === 'function'
         ? contraption.hasRunnableScripts()
         : true;
-      if (hasScripts && contraption.scriptStatus === 'stopped') {
+      if (!hasScripts) contraption.scriptStatus = 'stopped';
+      else if (contraption.scriptStatus === 'stopped') {
         this.contraptions.performBasicAction({
           domain: ActionDomain.ENTITY,
           action: 'start-scripts',
@@ -1213,12 +1219,12 @@ export class SpaceEntitySync {
     delete snapshot.serverSnapshotDigest;
     const position = Array.isArray(record.position) ? record.position : [0, 0, 0];
     const scriptActive = record.scriptStatus !== undefined
-      ? record.scriptStatus !== 'stopped' && record.physicsSimulationEnabled !== false
+      ? record.scriptStatus === 'running' && record.physicsSimulationEnabled !== false
       : record.physicsSimulationEnabled !== false;
     const desiredRunState = record.serverManaged
       ? (record.serverDesiredRunState === 'running' && scriptActive ? 'running' : 'stopped')
       : (record.scriptStatus !== undefined
-        ? (record.scriptStatus !== 'stopped' ? 'running' : 'stopped')
+        ? (record.scriptStatus === 'running' ? 'running' : 'stopped')
         : (record.physicsSimulationEnabled === false ? 'stopped' : 'running'));
     return {
       snapshot,
@@ -1269,7 +1275,8 @@ export class SpaceEntitySync {
     this.pendingSaves.set(key, {
       record,
       definitionChanged: previousPending?.definitionChanged === true || options.definitionChanged !== false,
-      releaseExecutionLease: previousPending?.releaseExecutionLease === true || options.releaseExecutionLease === true,
+      releaseExecutionLease: options.releaseExecutionLease === true || (previousPending?.releaseExecutionLease === true
+        && previousPending.record.serverExecutionEpoch === record.serverExecutionEpoch),
     });
     if (Date.now() < this.saveRetryAt) {
       this.schedulePendingSaves();
@@ -1287,16 +1294,18 @@ export class SpaceEntitySync {
           try {
             await this.persistRecord(pending.record, pending.definitionChanged, pending.releaseExecutionLease === true);
           } catch (error) {
-            if (error instanceof SpaceEntityApiError && error.status === 429) {
+            const retryRelease = pending.releaseExecutionLease && (!(error instanceof SpaceEntityApiError) || !error.status || error.status >= 500);
+            if (retryRelease || (error instanceof SpaceEntityApiError && error.status === 429)) {
               // The route budget is shared by all entities for this credential.
               // Retain the latest pose and any authored edits without accumulating retries.
               const latest = this.pendingSaves.get(key);
               if (!this.deletingKeys.has(key)) this.pendingSaves.set(key, {
                 record: latest?.record || pending.record,
                 definitionChanged: latest?.definitionChanged === true || pending.definitionChanged,
-                releaseExecutionLease: latest?.releaseExecutionLease === true || pending.releaseExecutionLease === true,
+                releaseExecutionLease: latest?.releaseExecutionLease === true || (pending.releaseExecutionLease === true
+                  && (!latest || latest.record.serverExecutionEpoch === pending.record.serverExecutionEpoch)),
               });
-              this.saveRetryAt = Math.max(this.saveRetryAt, Date.now() + Math.max(1000, error.retryAfterMs ?? 60_000));
+              this.saveRetryAt = Math.max(this.saveRetryAt, Date.now() + Math.max(1000, error instanceof SpaceEntityApiError && error.status === 429 ? error.retryAfterMs ?? 60_000 : 1000));
               this.schedulePendingSaves();
               break;
             }
@@ -1349,7 +1358,20 @@ export class SpaceEntitySync {
       // Retries must reuse byte-identical create input. If the first response
       // was lost after commit, changing the body would correctly trip the
       // backend's operation-id reuse guard and could orphan the created row.
-      const createRecord = this.initialCreateRecords.get(originalPublicId) || record;
+      const initial = this.initialCreateRecords.get(originalPublicId) || record;
+      let createRecord = initial;
+      if (initial.scriptStatus === 'running' && !this.createOperationIds.has(originalPublicId)) {
+        // Hammer placement can queue its first save before worker compilation
+        // finishes. Resolve that intent before sealing the create request.
+        const live: Contraption | undefined = this.contraptions.findActiveContraptionByPublicId?.(originalPublicId);
+        const version = live?.definitionVersion;
+        if (live?.scriptRuntimeClient?.compiling.size) await live.scriptRuntimeClient.ready();
+        if (live && (live.definitionVersion !== version || live.scriptStatus !== 'running'
+          || live.getScriptCompileFailure?.() || live.hasRunnableScripts?.() === false)) {
+          createRecord = { ...initial, scriptStatus: 'stopped' };
+          this.initialCreateRecords.set(originalPublicId, createRecord);
+        }
+      }
       const payload = this.snapshotPayload(createRecord);
       const snapshotJson = JSON.stringify(payload.snapshot);
       const { definition } = await this.encodeDefinition(createRecord.slot);
@@ -1367,7 +1389,7 @@ export class SpaceEntitySync {
       this.lastSnapshotJson.set(created.id, snapshotJson);
       // Coalescing can replace the queued pose while the first immutable create
       // input is retained for retries. Publish that newer state after adoption.
-      if (createRecord !== record) await this.persistRecord(record, true);
+      if (initial !== record) await this.persistRecord(record, true);
       return;
     }
 
@@ -1388,6 +1410,10 @@ export class SpaceEntitySync {
     // Live checkpoints only publish execution state: the server rejects authored
     // replacements until Stop. This also permits older saved disabled masks to
     // resume without requiring an immediate definition migration while running.
+    // A coalesced or retried release must never publish an old pose using a newer lease.
+    const releaseEpoch = record.serverExecutionEpoch;
+    if (releaseExecutionLease && (this.leaseKinds.get(serverId) !== 'physics'
+      || this.executionEpochs.get(serverId) !== releaseEpoch || (this.leasedUntil.get(serverId) || 0) <= Date.now())) return;
     const sendDefinition = record.serverDesiredRunState !== 'running'
       && (!currentDefinitionDigest || definitionDigest !== currentDefinitionDigest);
     if (record.serverDesiredRunState === 'running' && (this.leasedUntil.get(serverId) || 0) <= Date.now()) return;
@@ -1419,7 +1445,12 @@ export class SpaceEntitySync {
       }
       throw error;
     }
-    if (releaseExecutionLease) this.clearLocalLease(serverId);
+    if (this.isStale(updated)) return;
+    if (releaseExecutionLease) {
+      if (this.executionEpochs.get(serverId) !== releaseEpoch) return;
+      this.clearLocalLease(serverId);
+      if (updated.execution_epoch !== undefined) this.latestEpochs.set(serverId, updated.execution_epoch);
+    }
     this.applyServerMetadata(serverId, updated);
     this.lastSnapshotJson.set(serverId, snapshotJson);
   }
@@ -1458,7 +1489,9 @@ export class SpaceEntitySync {
     else this.contraptions.updateDormantServerEntity?.(entityId, this.dormantMetadata(entity));
   }
 
-  private queueDelete(publicId: string, reportErrors = false) {
+  private queueDelete(publicId: string, reportErrors = false, disassembly?: {
+    revision: number; epoch: number; placements: DisassemblyPlacement[];
+  }) {
     const id = String(publicId || '');
     if (!id) return;
     const key = this.queueKey(id);
@@ -1473,18 +1506,25 @@ export class SpaceEntitySync {
           if (pendingRecord) await this.persistRecord(pendingRecord, true);
         }
         const serverId = this.entityAliases.get(id) || (id.startsWith('ent_') ? null : id);
-        if (!serverId) return;
-        this.pendingDeletes.add(serverId);
-        try {
+        if (!serverId) {
+          if (disassembly) throw new Error('Entity is still syncing.');
+          return;
+        }
+        if (disassembly) {
+          // Never let the ordinary DELETE retry loop adopt this operation.
+          await this.client.disassemble(serverId, disassembly.revision, disassembly.epoch, disassembly.placements);
+        } else {
+          this.pendingDeletes.add(serverId);
           try {
             await this.client.delete(serverId, this.instanceId, this.executionEpochs.get(serverId));
           } catch (error: any) {
             if (error?.status !== 404) throw error;
+          } finally {
+            this.pendingDeletes.delete(serverId);
           }
-          this.deletedEntityIds.add(serverId);
-        } finally {
-          this.pendingDeletes.delete(serverId);
         }
+        this.clearLocalLease(serverId);
+        this.deletedEntityIds.add(serverId);
         this.previousAoiIds.delete(serverId);
         this.lastAoiRecords.delete(serverId);
         this.lastSnapshotJson.delete(serverId);
@@ -1536,14 +1576,8 @@ export class SpaceEntitySync {
       if (active?.serverManaged === true
         && (this.leasedUntil.get(entityId) || 0) > now
         && this.leaseKinds.get(entityId) === 'physics') {
-        const record = this.contraptions.captureContraptionStreamingState?.(active);
-        if (record) {
-          void this.queueSave(record, { definitionChanged: false, releaseExecutionLease: true });
-        } else {
-          void this.client.claimExecutionLeases(this.instanceId, [], { releaseEntityIds: [entityId] }).catch(() => {});
-          this.clearLocalLease(entityId);
-        }
-      } else {
+        void this.settleLocalPhysicsLease(active, entityId);
+      } else if (this.leaseKinds.get(entityId) !== 'physics') {
         this.clearLocalLease(entityId);
       }
       this.poseBuffers.delete(entityId);
@@ -1570,6 +1604,13 @@ export class SpaceEntitySync {
       const key = this.queueKey(String(contraption.publicId));
       await this.saveChains.get(key);
       if (this.pendingSaves.has(key)) throw new Error('Entity code is still saving; try Start again shortly');
+      const revision = contraption.serverRevision;
+      const digest = contraption.serverDefinitionDigest;
+      if (contraption.prepareScriptStart) await contraption.prepareScriptStart();
+      if (contraption.serverRevision !== revision || contraption.serverDefinitionDigest !== digest
+        || this.deletingKeys.has(key) || this.pendingSaves.has(key)) {
+        throw new Error('Entity changed during compilation. Try Start again.');
+      }
     }
     const requestedAt = Date.now();
     const id = String(contraption.publicId);

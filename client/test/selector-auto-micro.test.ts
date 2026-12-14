@@ -125,6 +125,7 @@ test('running Entities and rejected cross-domain corners do not change the selec
   const { controller, scene, manager } = makeController();
   const entity = makeEntity(scene);
   try {
+    entity.setNodeScriptDraft(entity.rootComponentId, 'ctx.log("running");');
     entity.enableAllNodeScripts();
     focusEntityBlock(controller, entity, 1, 'micro');
     controller.handleLeftClick();

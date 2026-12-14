@@ -6,6 +6,8 @@ import type { ContraptionScene, ContraptionOptions, RuntimeVoxel } from './Entit
 import type { InventoryInput } from '../storage/InventoryTypes.ts';
 import type { ScriptInputState, ScriptRuntimeContext, ScriptPlayer } from '../scripting/ScriptProtocol.ts';
 
+export type DisassemblyPlacement = Extract<TerrainMutation, { kind: 'set_standard' | 'set_micro' | 'set_decoration' }>;
+
 interface SelectionPoint { x: number; y: number; z: number; micro?: boolean }
 interface EntityChunk { id: string; cx: number; cz: number }
 interface ChildSelection { contraption: Contraption; parentId: string; mode: string; cells: Set<string> }
@@ -14,7 +16,7 @@ interface EntitySound {
   playSteamHiss(): unknown; playWrenchClick(): unknown;
 }
 interface EntityParticles { emitSteamPuff(position: THREE.Vector3, count: number): unknown }
-interface EntityPersistence { save?(record: EntityStreamState, options: { definitionChanged: boolean }): unknown; remove?(publicId: string): unknown }
+interface EntityPersistence { save?(record: EntityStreamState, options: { definitionChanged: boolean; releaseExecutionLease?: boolean }): unknown; remove?(publicId: string): unknown }
 type RuntimeContextProvider = () => ScriptRuntimeContext;
 
 import { createWorldScriptCapabilities } from './WorldScriptApi.ts';
@@ -31,7 +33,7 @@ import {
   createEntityPublicId,
   isValidComponentId
 } from './Contraption.ts';
-import { BlockTypes } from '../voxel/BlockTypes.ts';
+import { BlockTypes, normalizeColor } from '../voxel/BlockTypes.ts';
 import { VoxelMaterialIds } from '../voxel/VoxelMaterials.ts';
 import { CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z } from '../voxel/Chunk.ts';
 import {
@@ -47,8 +49,9 @@ import {
 } from '../torus/TorusWorld.ts';
 import { ActionDomain, executeBasicAction } from '../actions/BasicActions.ts';
 import type { SpaceStorage } from '../storage/SpaceStorage.ts';
-import type { TerrainDecoration } from '../voxel/TerrainDecorationLayer.ts';
-import { MAX_ENTITY_DECORATIONS } from '../constants/SpaceConstants.ts';
+import type { TerrainMutation } from '../voxel/WorldEditPersistence.ts';
+import { normalizeWorldTerrainDecoration, terrainDecorationChunkKey, type TerrainDecoration } from '../voxel/TerrainDecorationLayer.ts';
+import { MAX_ENTITY_DECORATIONS, MAX_TERRAIN_DECORATIONS_PER_CHUNK } from '../constants/SpaceConstants.ts';
 import { anchoredDecorationCenter, normalizeDecoration, type DecorationDefinition } from './Decorations.ts';
 
 /**
@@ -260,7 +263,7 @@ export class ContraptionManager {
     return false;
   }
 
-  captureContraptionForStreaming(contraption: Contraption, chunk: { id: string }) {
+  captureContraptionForStreaming(contraption: Contraption, chunk: { id: string } = this.getContraptionChunk(contraption) ?? { id: '0,0' }) {
     return captureEntityStreamState(contraption, chunk);
   }
 
@@ -296,7 +299,8 @@ export class ContraptionManager {
     if (!record) return false;
     if (record.serverManaged) {
       if (!options.skipSave && this.entityPersistenceMode === 'remote' && record.serverCanEdit) {
-        this.remoteEntityPersistence?.save?.({ ...record }, { definitionChanged: true });
+        const release = record.serverExecutesLocally && record.serverExecutionLeaseKind === 'physics';
+        this.remoteEntityPersistence?.save?.({ ...record }, { definitionChanged: !release, releaseExecutionLease: release });
       }
       record.serverCanEdit = record.serverCanControl = record.serverExecutesLocally = false;
       record.scriptStatus = 'stopped';
@@ -2001,84 +2005,68 @@ export class ContraptionManager {
     );
   }
 
-  disassembleContraption(contraption: Contraption, options: { skipRemoteDelete?: boolean } = {}) {
-    if (!contraption || !this.world) return false;
-
-    // Ensure running entities are stopped and reset to base rest pose before converting to voxels
-    if (contraption.scriptStatus !== 'stopped') {
-      contraption.stopAllNodeScripts?.({ resetDynamicPoses: true });
-    } else {
-      contraption.resetConstructionPose?.();
-    }
+  /** Validate the entire rest pose before any terrain write or entity deletion. */
+  prepareDisassembly(contraption: Contraption): DisassemblyPlacement[] {
+    if (!this.world || !contraption?.blocks.length) throw new Error('No voxels to disassemble.');
+    if (contraption.scriptStatus !== 'stopped') contraption.stopAllNodeScripts({ resetDynamicPoses: true });
+    else contraption.resetConstructionPose();
 
     const snapOffset = this.computeDisassemblyGridOffset(contraption);
-    const affectedChunks = new Set<Chunk>();
-    const standardCells: THREE.Vector3[] = [];
-
+    const cells: THREE.Vector3[] = [];
+    const placements: DisassemblyPlacement[] = [];
+    const standard = new Set<string>();
+    const micro = new Set<string>();
+    const parents = new Set<string>();
+    const chunks = new Set<string>();
     for (const b of contraption.blocks) {
-      const blockSize = b.size || 1;
-      const localP = contraption.getBlockWorldCenter(b).add(snapOffset);
-
-      if (blockSize < 1) {
-        const targetMx = Math.floor(localP.x * MICRO_DIVISIONS + 1e-6);
-        const targetMy = Math.floor(localP.y * MICRO_DIVISIONS + 1e-6);
-        const targetMz = Math.floor(localP.z * MICRO_DIVISIONS + 1e-6);
-        // Solidifying intentionally removes recursive entity motion metadata.
-        this.world.setMicroBlock(targetMx, targetMy, targetMz, b.color, null, b.materialId);
-        continue;
+      const center = contraption.getBlockWorldCenter(b).add(snapOffset);
+      const fine = (b.size || 1) < 1;
+      const scale = fine ? MICRO_DIVISIONS : 1;
+      const raw = center.multiplyScalar(scale).addScalar(1e-6).floor();
+      if (![raw.x, raw.y, raw.z].every(Number.isSafeInteger) || raw.y < 0 || raw.y >= CHUNK_SIZE_Y * scale) {
+        throw new Error('Part of the entity is outside the world height.');
       }
-
-      const targetX = Math.floor(localP.x + 1e-6);
-      const targetY = Math.floor(localP.y + 1e-6);
-      const targetZ = Math.floor(localP.z + 1e-6);
-
-      if (targetY >= 0 && targetY < CHUNK_SIZE_Y) {
-        this.world.setBlock(targetX, targetY, targetZ, BlockTypes.COLOR_BLOCK, false, b.color, b.materialId);
-        standardCells.push(new THREE.Vector3(targetX, targetY, targetZ));
-        const { cx, cz } = this.world.worldToChunkCoords(targetX, targetZ);
-        const chunk = this.world.getChunk(cx, cz);
-        if (chunk) affectedChunks.add(chunk);
+      const x = wrapX(Math.floor(raw.x / scale)), y = Math.floor(raw.y / scale), z = wrapZ(Math.floor(raw.z / scale));
+      const key = `${x},${y},${z}`;
+      const chunk = terrainDecorationChunkKey(x, z);
+      if (!chunks.has(chunk)) {
+        const { cx, cz } = this.world.worldToChunkCoords(x, z);
+        if (contraption.serverManaged && this.world.editPersistence?.hasPendingEditsForChunk(cx, cz)) {
+          throw new Error('Wait for nearby terrain edits to finish saving.');
+        }
+        this.world.getOrCreateChunk(cx, cz);
+        chunks.add(chunk);
+      }
+      if (standard.has(key) || this.world.getBlock(x, y, z) !== BlockTypes.AIR) {
+        throw new Error('A destination block is occupied.');
+      }
+      const color = normalizeColor(b.color);
+      const material = b.materialId ?? 0;
+      if (fine) {
+        const mx = wrapMicroX(raw.x), my = raw.y, mz = wrapMicroZ(raw.z);
+        const microKey = `${mx},${my},${mz}`;
+        if (micro.has(microKey) || this.world.getMicroBlock(mx, my, mz) != null) {
+          throw new Error('A destination microblock is occupied.');
+        }
+        micro.add(microKey);
+        parents.add(key);
+        placements.push({ kind: 'set_micro', mx, my, mz, color, material });
+      } else {
+        if (parents.has(key) || this.world.hasMicroInStandardCell(x, y, z)) {
+          throw new Error('A destination block contains microblocks.');
+        }
+        standard.add(key);
+        cells.push(raw); // Keep unwrapped coordinates for decoration offsets across the seam.
+        placements.push({ kind: 'set_standard', x, y, z, block: BlockTypes.COLOR_BLOCK, color, material });
       }
     }
 
-    for (const chunk of affectedChunks) {
-      chunk.isDirty = true;
-      this.world.dirtyChunks.add(chunk);
-    }
-
-    if (this.sound) {
-      this.sound.playDisassemblySound?.();
-      this.sound.playSteamHiss?.();
-    }
-    if (this.particles) {
-      this.particles.emitSteamPuff?.(contraption.position, 35);
-    }
-
-    this.lastDisassemblyDecorations = this.bindDecorationsToTerrain(contraption, standardCells, snapOffset);
-
-    this.removeContraption(contraption, {
-      skipRemoteDelete: options.skipRemoteDelete === true
-    });
-    return true;
-  }
-
-  /** Outcome of the latest disassembly's decoration transfer, for player feedback. */
-  lastDisassemblyDecorations = { placed: 0, skipped: 0 };
-
-  /**
-   * Keep authored decorations when an entity becomes terrain: each one binds to
-   * the nearest standard voxel just written, preserving its world pose. Values
-   * beyond the terrain offset/dimension bound, or without a standard voxel, are skipped.
-   */
-  private bindDecorationsToTerrain(contraption: Contraption, cells: THREE.Vector3[], snapOffset = new THREE.Vector3()) {
-    const world = this.world as unknown as { setTerrainDecoration?: (value: unknown) => unknown };
-    const result = { placed: 0, skipped: 0 };
-    if (typeof world?.setTerrainDecoration !== 'function') return result;
+    const counts = new Map<string, number>();
     for (const nodeId of contraption.entityNodes.keys()) {
       const decorations = contraption.getComponentDecorations(nodeId);
       if (!decorations.length) continue;
       const node = contraption.getEntityNode(nodeId);
-      if (!node) { result.skipped += decorations.length; continue; }
+      if (!node) throw new Error('Missing decoration component.');
       node.group.updateWorldMatrix(true, false);
       const nodeRotation = node.group.getWorldQuaternion(new THREE.Quaternion());
       for (const value of decorations) {
@@ -2089,23 +2077,77 @@ export class ContraptionManager {
           const distance = (cell.x + 0.5 - center.x) ** 2 + (cell.y + 0.5 - center.y) ** 2 + (cell.z + 0.5 - center.z) ** 2;
           if (distance < nearest) { nearest = distance; anchor = cell; }
         }
-        if (!anchor) { result.skipped++; continue; }
-        const rotation = nodeRotation.clone().multiply(new THREE.Quaternion().fromArray(value.rotation || [0, 0, 0, 1])).normalize();
-        try {
-          world.setTerrainDecoration({
-            id: newDecorationId(),
-            x: anchor.x, y: anchor.y, z: anchor.z, color: value.color, materialId: value.materialId ?? 0,
-            position: center.clone().sub(anchor).subScalar(0.5).toArray().map(cleanTransform),
-            rotation: rotation.toArray().map(cleanTransform),
-            ...(value.scale ? { scale: value.scale } : {}),
-          });
-          result.placed++;
-        } catch {
-          result.skipped++;
-        }
+        if (!anchor) throw new Error('Decorations need a standard block to attach to.');
+        const worldRotation = nodeRotation.clone().multiply(new THREE.Quaternion().fromArray(value.rotation || [0, 0, 0, 1])).normalize();
+        const decoration = normalizeWorldTerrainDecoration({
+          id: newDecorationId(),
+          x: anchor.x, y: anchor.y, z: anchor.z, color: value.color, materialId: value.materialId ?? 0,
+          position: center.clone().sub(anchor).subScalar(0.5).toArray().map(cleanTransform),
+          rotation: worldRotation.toArray().map(cleanTransform),
+          ...(value.scale ? { scale: value.scale } : {}),
+        });
+        const { x, y, z, id, color, materialId, position, rotation, scale } = decoration;
+        const key = terrainDecorationChunkKey(x, z);
+        const count = (counts.get(key) ?? this.world.terrainDecorations.countInChunkOf(x, z)) + 1;
+        if (count > MAX_TERRAIN_DECORATIONS_PER_CHUNK) throw new Error('Too many decorations in the destination chunk.');
+        counts.set(key, count);
+        placements.push({ kind: 'set_decoration', x, y, z, id, color, material: materialId,
+          position, rotation, scale });
       }
     }
-    return result;
+    return placements;
+  }
+
+  lastDisassemblyDecorations = { placed: 0, skipped: 0 };
+  lastDisassemblyError = '';
+
+  disassembleContraption(contraption: Contraption, options: { skipRemoteDelete?: boolean } = {}) {
+    this.lastDisassemblyError = '';
+    if (!this.world || !contraption) return false;
+    // Remote terrain and entity deletion must commit together on the server.
+    if (contraption?.serverManaged || this.entityPersistenceMode === 'remote') {
+      this.lastDisassemblyError = 'Wait for the entity to finish syncing.';
+      return false;
+    }
+    const written: DisassemblyPlacement[] = [];
+    try {
+      const placements = this.prepareDisassembly(contraption);
+      for (const edit of placements) {
+        if (edit.kind === 'set_standard') {
+          if (!this.world.setBlock(edit.x, edit.y, edit.z, edit.block, true, edit.color, edit.material)) {
+            throw new Error('Could not place a block.');
+          }
+        } else if (edit.kind === 'set_micro') {
+          if (!this.world.setMicroBlock(edit.mx, edit.my, edit.mz, edit.color, null, edit.material)) {
+            throw new Error('Could not place a microblock.');
+          }
+        } else {
+          const { kind, material, ...value } = edit;
+          this.world.setTerrainDecoration({ ...value, materialId: material });
+        }
+        written.push(edit);
+      }
+      if (this.world.editPersistence && !this.world.flushPersistedEdits()) throw new Error('Could not save the terrain.');
+    } catch (error) {
+      for (const edit of written.reverse()) {
+        if (edit.kind === 'set_standard') this.world.setBlock(edit.x, edit.y, edit.z, BlockTypes.AIR);
+        else if (edit.kind === 'set_micro') this.world.removeMicroBlock(edit.mx, edit.my, edit.mz);
+        else this.world.removeTerrainDecoration(edit);
+      }
+      this.lastDisassemblyError = error instanceof Error ? error.message : 'Could not place the entity.';
+      return false;
+    }
+    this.finishDisassembly(contraption, written, options.skipRemoteDelete);
+    return true;
+  }
+
+  /** Called only after local persistence or the server transaction succeeds. */
+  finishDisassembly(contraption: Contraption, placements: DisassemblyPlacement[], skipRemoteDelete = true) {
+    this.lastDisassemblyDecorations = { placed: placements.filter(edit => edit.kind === 'set_decoration').length, skipped: 0 };
+    this.sound?.playDisassemblySound?.();
+    this.sound?.playSteamHiss?.();
+    this.particles?.emitSteamPuff?.(contraption.position, 35);
+    this.removeContraption(contraption, { skipRemoteDelete });
   }
 
   removeContraption(contraption: Contraption, options: { preserveDormant?: boolean; skipSave?: boolean; skipRemoteDelete?: boolean } = {}) {

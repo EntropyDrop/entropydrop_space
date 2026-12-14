@@ -1409,7 +1409,7 @@ def apply_terrain_mutation_batch(
 
 
 def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_user,
-                                  *, hosted_chunks=None, external_build=False, commit=True):
+                                  *, hosted_chunks=None, external_build=False, commit=True, require_empty=False):
     """Shared transaction body; external_build requires a scoped API authorization."""
     world = _require_world_membership(db, str(world_id), current_user, for_update=True)
     batch_id = str(batch_request.batch_id)
@@ -1419,6 +1419,10 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
         models.SpaceTerrainMutationBatch.batch_id == batch_id,
     ).first()
     if receipt is not None:
+        # A disassembly retries through its entity receipt. An unrelated terrain
+        # receipt must never count as a successful placement before deletion.
+        if require_empty:
+            raise HTTPException(409, detail={"code": "ENTITY_OPERATION_ID_REUSED"})
         return _terrain_receipt_response(world.id, batch_id, receipt.result)
 
     client_created_at = _terrain_batch_client_created_at(batch_request, now)
@@ -1527,6 +1531,8 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
         if kind == "set_standard":
             x, y, z, block, color, material = values
             key = f"{x},{y},{z}"
+            if require_empty and key in standard and standard[key][3] != 0:
+                raise HTTPException(409, detail={"code": "STANDARD_CELL_OCCUPIED"})
             packed = [x, y, z, block, color]
             if material:
                 packed.append(material)
@@ -1535,8 +1541,11 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
                 effective_changes += 1
             if block == 0:
                 effective_changes += _remove_anchored_decorations(decorations, x, y, z)
-            if block != 0:
-                effective_changes += _clear_micro_parent(micro, x, y, z)
+            if block != 0 and micro:
+                cleared = _clear_micro_parent(micro, x, y, z)
+                if require_empty and cleared:
+                    raise HTTPException(409, detail={"code": "MICRO_CELL_OCCUPIED"})
+                effective_changes += cleared
         elif kind == "set_micro":
             mx, my, mz, color, part, material = values
             parent_key = (
@@ -1550,6 +1559,8 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
             if part or material:
                 packed.extend([part, material])
             key = f"{mx},{my},{mz}"
+            if require_empty and key in micro:
+                raise HTTPException(409, detail={"code": "MICRO_CELL_OCCUPIED"})
             if micro.get(key) != packed:
                 micro[key] = packed
                 effective_changes += 1
@@ -1564,6 +1575,8 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
             # proves the anchor is gone. Clients only aim at visible voxels.
             if anchor is not None and anchor[3] == 0:
                 raise HTTPException(status_code=409, detail={"code": "TERRAIN_DECORATION_ANCHOR_EMPTY"})
+            if require_empty and decoration["id"] in decorations:
+                raise HTTPException(409, detail={"code": "TERRAIN_DECORATION_ID_OCCUPIED"})
             if decoration["id"] not in decorations and len(decorations) >= MAX_TERRAIN_DECORATIONS_PER_CHUNK:
                 raise HTTPException(status_code=409, detail={
                     "code": "TERRAIN_DECORATION_LIMIT",

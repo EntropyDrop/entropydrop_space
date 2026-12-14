@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
+import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
+import { World } from '@entropydrop/space-engine/voxel/World.ts';
+import { loadRapierPhysics } from '@entropydrop/space-engine/rapier/loadRapierPhysics.ts';
 import { SpaceEntitySync } from '../src/engine/network/SpaceEntitySync.ts';
 import { SpaceEntityApiError } from '../src/bootstrap/SpaceEntityClient.ts';
 import { hostingList, hostingStatus } from './hosting-fixtures.ts';
@@ -1102,7 +1106,7 @@ test('L0 dynamic entity claims L1 physics lease only on wake, skips periodic che
   entity.angularVelocity = new THREE.Vector3(0, 0, 0);
   const rootBody = {
     id: 'root',
-    bodyType: 'dynamic',
+    type: 'dynamic',
     position: entity.position,
     quaternion: entity.quaternion,
     velocity: entity.velocity,
@@ -1111,8 +1115,9 @@ test('L0 dynamic entity claims L1 physics lease only on wake, skips periodic che
   entity.rigidBodies = new Map([['root', rootBody]]);
   internal.contraptions.findActiveContraptionByPublicId = () => entity;
   const frozenSlot = Object.freeze({});
-  internal.contraptions.captureContraptionStreamingState = () => ({
+  internal.contraptions.captureContraptionForStreaming = () => ({
     ...savedRecord(entity),
+    serverExecutionEpoch: entity.serverExecutionEpoch,
     slot: frozenSlot,
     position: entity.position.toArray(),
   });
@@ -1237,11 +1242,179 @@ test('remote L1 physics stream projects poses while keeping control and editing 
   assert.equal(entity.serverExecutionLeaseKind, 'code');
 
   entity.velocity = new THREE.Vector3(4, 0, 0);
-  entity.rigidBodies = new Map([['root', { id: 'root', bodyType: 'dynamic', velocity: entity.velocity, angularVelocity: new THREE.Vector3() }]]);
+  entity.rigidBodies = new Map([['root', { id: 'root', type: 'dynamic', velocity: entity.velocity, angularVelocity: new THREE.Vector3() }]]);
   await internal.setRunState(entity, 'stopped');
   assert.deepEqual(runStateCalls[1], { state: 'stopped', stopPose: undefined, opts: { retainPhysicsLease: true } });
   assert.equal(entity.serverDesiredRunState, 'stopped');
   assert.equal(entity.serverExecutesLocally, true);
   assert.equal(entity.serverExecutionLeaseKind, 'physics');
   assert.equal(entity.isPhysicsSimulationEnabled(), true);
+});
+
+
+for (const reason of ['sleep', 'timeout', 'exit', 'unload'] as const) {
+  test(`a moving child acquires physics and checkpoints its last pose on ${reason}`, async t => {
+    const { sync } = harness('owner-1');
+    const internal = sync as any;
+    const scene = new THREE.Scene();
+    const world = new World(scene);
+    const manager = new ContraptionManager(scene, world, null, null);
+    const physics = await loadRapierPhysics(world);
+    manager.setPhysics(physics);
+    const entity = new Contraption('rig', ['base', 'arm'].map((entityId, i) =>
+      ({ entityId, localX: i * 3, localY: 0, localZ: 0, block: 1 })), new THREE.Vector3(40, 180, 40), scene,
+      { rootComponentId: 'base', bodyType: reason === 'timeout' ? 'dynamic' : 'kinematic', useGravity: false,
+        childEntities: [{ id: 'arm', parentId: 'base', bodyType: 'dynamic', pivot: [3, 0, 0], useGravity: true }] });
+    t.after(() => {
+      sync.stop();
+      if (manager.contraptions.includes(entity)) entity.dispose();
+      physics.dispose();
+    });
+    const id = record().id;
+    Object.assign(entity, { publicId: id, serverManaged: true, serverRevision: 1, serverDesiredRunState: 'stopped',
+      serverCanEdit: true, serverCanControl: true, serverExecutionMode: 'browser', serverExecutionLeaseKind: 'none',
+      serverDefinitionDigest: definitionDigest });
+    manager.registerContraption(entity);
+    internal.contraptions = manager;
+    internal.controller.encodeInventoryItem = () => definition;
+    manager.setRemoteEntityPersistence({ save: (state, options) => internal.queueSave(state, options) });
+    const claims: any[] = [], checkpoints: any[] = [];
+    internal.client.claimExecutionLeases = async (_: string, code: string[], options: unknown) => {
+      claims.push({ code, options });
+      return [{ entity_id: id, granted: true, lease_kind: 'physics', execution_epoch: 3,
+        lease_expires_at: new Date(Date.now() + 8000).toISOString() }];
+    };
+    let submitted!: () => void;
+    const request = new Promise<void>(resolve => { submitted = resolve; });
+    let acknowledge!: () => void;
+    const receipt = new Promise<void>(resolve => { acknowledge = resolve; });
+    internal.client.checkpointBrowser = async (_: string, revision: number, payload: any) => {
+      checkpoints.push(payload);
+      submitted();
+      await receipt;
+      return { ...record(), revision: revision + 1, desired_run_state: 'stopped', can_edit: true,
+        execution_lease_kind: 'none', execution_epoch: 4 };
+    };
+    const child = entity.getRigidBody('arm')!;
+    const y = child.position.y;
+    entity.setPhysicsSimulationEnabled(false);
+    sync.enforceExecutionLeases();
+    assert.equal(entity.isPhysicsSimulationEnabled(), true);
+    manager.update(.05, null);
+    assert.ok(child.position.y < y);
+    assert.equal(entity.velocity.lengthSq(), 0);
+    sync.publishPoses();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(claims, [{ code: [], options: { physicsEntityIds: [id] } }]);
+    const expected = child.position.toArray();
+    if (reason === 'exit') {
+      internal.previousAoiIds.add(id);
+      internal.removeEntitiesOutsideAoi(new Set(), { x: 900, z: 900 }, 1000);
+    } else if (reason === 'unload') {
+      assert.equal(manager.unloadContraption(entity), true);
+    } else {
+      if (reason === 'sleep') t.mock.method(physics, 'isSleeping', () => true);
+      else internal.physicsActiveSince.set(id, Date.now() - 45_100);
+      sync.publishPoses();
+      sync.publishPoses();
+    }
+    await Promise.race([request, internal.saveChains.get(id)]);
+    assert.equal(checkpoints.length, 1);
+    assert.equal(checkpoints[0].release_execution_lease, true);
+    assert.equal(checkpoints[0].execution_epoch, 3);
+    const saved = checkpoints[0].snapshot.bodies.find((body: any) => body.id === 'arm');
+    assert.deepEqual(saved.position, expected);
+    assert.equal(saved.velocity[1] === 0, reason === 'sleep');
+    assert.equal(internal.leaseKinds.get(id), 'physics', 'retain authority until the checkpoint commits');
+    acknowledge();
+    await internal.saveChains.get(id);
+    assert.equal(internal.leaseKinds.has(id), false);
+    assert.equal(claims.length, 1, 'no separate uncheckpointed release');
+  });
+}
+
+test('a failed preflight never requests an execution lease', async t => {
+  const { sync } = harness('owner-1');
+  const internal = sync as any;
+  const entity = new Contraption('rig', [{ localX: 0, localY: 0, localZ: 0, block: 1 }],
+    new THREE.Vector3(), new THREE.Scene(), { rootComponentId: 'base' });
+  t.after(() => { sync.stop(); entity.dispose(); });
+  entity.setNodeScriptDraft('base', 'const bad: MissingType = 1;');
+  let starts = 0;
+  internal.client.setRunState = async () => { starts++; };
+  await assert.rejects(internal.setRunState(entity, 'running'), /Compile error.*base/);
+  assert.equal(starts, 0);
+  assert.equal(entity.scriptStatus, 'stopped');
+});
+
+
+test('a rejected disassembly stays separate from ordinary deletion retries during a poll', async t => {
+  const { sync } = harness('owner-1');
+  const internal = sync as any;
+  t.after(() => sync.stop());
+  let deletes = 0;
+  internal.client.delete = async () => { deletes++; };
+  internal.client.list = async () => ({ items: [], truncated: false });
+  internal.client.disassemble = async () => {
+    internal.lastCheckpointAt = 0;
+    await sync.poll();
+    throw new Error('Occupied');
+  };
+  await assert.rejects(internal.queueDelete(record().id, true, { revision: 1, epoch: 0, placements: [] }), /Occupied/);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(deletes, 0);
+  assert.equal(internal.deletedEntityIds.has(record().id), false);
+  assert.equal(internal.deletingKeys.has(record().id), false);
+});
+
+test('an automatically resumed invalid script releases the current code lease once', async t => {
+  const { sync, created } = harness('owner-1', { can_edit: true });
+  const internal = sync as any;
+  t.after(() => sync.stop());
+  await sync.poll();
+  const target = created[0];
+  Object.assign(target, { scriptStatus: 'stopped', nodeScriptErrors: new Map([['arm', 'bad type']]),
+    hasRunnableScripts: () => true, getScriptCompileFailure: () => ({ id: 'arm', message: 'bad type' }) });
+  const requests: any[] = [];
+  internal.client.setRunState = async (...args: any[]) => {
+    requests.push(args);
+    return { ...record(), desired_run_state: 'stopped', execution_lease_kind: 'none', revision: 2, execution_epoch: 4 };
+  };
+  const epoch = internal.executionEpochs.get(target.publicId);
+  sync.enforceExecutionLeases();
+  sync.enforceExecutionLeases();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][1], 'stopped');
+  assert.equal(requests[0][4], epoch);
+  assert.equal(target.serverDesiredRunState, 'stopped');
+  assert.equal(internal.leaseKinds.has(target.publicId), false);
+});
+
+
+test('Hammer cannot publish a running create while a child is failing compilation', async t => {
+  const { sync } = harness('owner-1');
+  const internal = sync as any;
+  const scene = new THREE.Scene();
+  const manager = new ContraptionManager(scene, null, null, null);
+  const entity = new Contraption('new', [0, 1].map(localX => ({ localX, localY: 0, localZ: 0, block: 1 })),
+    new THREE.Vector3(1, 32, 2), scene, { rootComponentId: 'base' });
+  t.after(() => { sync.stop(); entity.dispose(); });
+  assert.ok(entity.createChildEntity('base', [entity.blocks[1]], 'arm'));
+  manager.registerContraption(entity);
+  internal.contraptions = manager;
+  internal.controller.encodeInventoryItem = () => definition;
+  const created: any[] = [];
+  internal.client.createBrowser = async (payload: any) => {
+    created.push(payload);
+    return { ...record(), desired_run_state: 'stopped', can_edit: true };
+  };
+  entity.setNodeScript('base', 'ctx.log("parent");');
+  entity.setNodeScript('arm', 'const invalid: MissingType = 1;');
+  entity.enableAllNodeScripts();
+  await internal.queueSave(manager.captureContraptionForStreaming(entity));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].desired_run_state, 'stopped');
+  assert.equal(created[0].snapshot.scriptStatus, 'stopped');
+  assert.equal(entity.tickCount, 0);
 });

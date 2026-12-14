@@ -1492,17 +1492,42 @@ export class Contraption {
       this.compiledScript = null;
       this.scriptError = null;
     }
-    if (!this.compiledNodeScripts.size) this.scriptStatus = 'stopped';
+    this.scriptStatus = 'stopped';
     return true;
+  }
+
+  /** A failed compile has no executable module. Runtime errors keep theirs
+   * so that Stop followed by Start can retry the same valid program. */
+  getScriptCompileFailure() {
+    for (const [id, code] of this.nodeScripts) {
+      if (code.trim() && !this.pendingScriptCompilation.has(id) && !this.compiledNodeScripts.has(id)) {
+        return { id, message: this.nodeScriptErrors.get(id) || 'Compilation failed' };
+      }
+    }
+    return null;
   }
 
   private compilePendingNodeScripts() {
     for (const id of [...this.pendingScriptCompilation]) {
-      if (this.entityNodes.has(id) && this.isNodeScriptEnabled(id)) this.setNodeScript(id, this.getNodeScript(id));
+      if (this.entityNodes.has(id)) this.setNodeScript(id, this.getNodeScript(id), true);
     }
   }
 
-  setNodeScript(nodeId: string, code: string) {
+  /** Validate a whole tree without starting it or acquiring a browser lease. */
+  async prepareScriptStart() {
+    if (!this.hasRunnableScripts()) throw new Error('This entity has no runnable code.');
+    this.compilePendingNodeScripts();
+    const version = this.definitionVersion;
+    await this.scriptRuntimeClient.ready();
+    const failure = this.getScriptCompileFailure();
+    if (failure) throw new Error(`Compile error [${failure.id}]: ${failure.message}`);
+    if (this.scriptRuntimeClient.disposed || this.definitionVersion !== version
+      || this.pendingScriptCompilation.size || this.scriptRuntimeClient.compiling.size) {
+      throw new Error('Entity changed during compilation. Try Start again.');
+    }
+  }
+
+  setNodeScript(nodeId: string, code: string, prepareOnly = false) {
     this.markDefinitionChanged();
     const id = String(nodeId || this.rootComponentId);
     this.pendingScriptCompilation.delete(id);
@@ -1539,9 +1564,11 @@ export class Contraption {
       } else {
         this.compiledNodeScripts.set(id, COMPILED_SCRIPT_SENTINEL);
       }
-      this.scriptStatus = [...this.compiledNodeScripts.keys()]
-        .some(nodeId => this.isNodeScriptEnabled(nodeId)) ? 'running' : 'stopped';
-      if (this.scriptStatus === 'running') this.setPhysicsSimulationEnabled(true);
+      if (!prepareOnly) {
+        this.scriptStatus = !this.getScriptCompileFailure() && [...this.compiledNodeScripts.keys()]
+          .some(nodeId => this.isNodeScriptEnabled(nodeId)) ? 'running' : 'stopped';
+        if (this.scriptStatus === 'running') this.setPhysicsSimulationEnabled(true);
+      }
       this.latchedScriptCommands = [];
       this.scriptError = null;
       if (!compileResult?.pending) this.log(`[OK] [${id}] Script compiled and loaded successfully!`);
@@ -1555,7 +1582,7 @@ export class Contraption {
       this.compiledScript = null;
       this.scriptError = syntaxError;
     }
-    this.scriptStatus = 'error';
+    this.scriptStatus = 'stopped';
     this.compiledNodeScripts.delete(id);
     this.log(`[ERR] [${id}] Compile error: ${syntaxError}`);
     return false;
@@ -1575,7 +1602,7 @@ export class Contraption {
       this.compiledScript = null;
       this.scriptError = message;
     }
-    this.scriptStatus = 'error';
+    this.scriptStatus = 'stopped';
     this.log(`[ERR] [${id}] Compile error: ${message}`);
     return false;
   }
@@ -1618,7 +1645,7 @@ export class Contraption {
       }
     }
 
-    if (state && this.scriptStatus === 'stopped' && (this.compiledScript || this.compiledNodeScripts.size > 0)) {
+    if (state && this.scriptStatus === 'stopped' && !this.getScriptCompileFailure() && (this.compiledScript || this.compiledNodeScripts.size > 0)) {
       this.scriptStatus = 'running';
       this.setPhysicsSimulationEnabled(true);
     }
@@ -1628,6 +1655,10 @@ export class Contraption {
   }
 
   enableAllNodeScripts() {
+    if (!this.hasRunnableScripts()) {
+      this.scriptStatus = 'stopped';
+      return false;
+    }
     this.markDefinitionChanged();
     this.nodeScriptEnabled.set(this.rootComponentId, true);
     for (const id of this.entityNodes.keys()) {
@@ -1636,10 +1667,13 @@ export class Contraption {
     this.compilePendingNodeScripts();
     this.latchedScriptCommands = [];
     this.setPhysicsSimulationEnabled(true);
-    if (this.scriptStatus !== 'compiling' && this.scriptStatus !== 'error') {
-      this.scriptStatus = 'running';
+    if (this.getScriptCompileFailure()) {
+      this.scriptStatus = 'stopped';
+      return false;
     }
+    this.scriptStatus = 'running';
     this.log(`[ON] All component scripts enabled`);
+    return true;
   }
 
   disableAllNodeScripts() {
@@ -2671,6 +2705,10 @@ export class Contraption {
       const c = this.compiledNodeScripts.get(oldId)!;
       this.compiledNodeScripts.delete(oldId);
       this.compiledNodeScripts.set(cleanNewId, c);
+    }
+    if (this.nodeScriptErrors.has(oldId)) {
+      this.nodeScriptErrors.set(cleanNewId, this.nodeScriptErrors.get(oldId)!);
+      this.nodeScriptErrors.delete(oldId);
     }
     if (this.nodeScriptEnabled.has(oldId)) {
       const en = this.nodeScriptEnabled.get(oldId)!;
@@ -3944,6 +3982,11 @@ export class Contraption {
       body.appliedForces.set(0, 0, 0);
       body.appliedTorques.set(0, 0, 0);
     }
+  }
+
+  hasDrivenSurface(body: EntityRigidBody) {
+    const motion = this.kinematicCarrierMotion.get(body);
+    return !!motion && (motion.velocity.lengthSq() > 1e-10 || motion.angularVelocity.lengthSq() > 1e-10);
   }
 
   /** Scripted surface motion relative to its reacting dynamic ancestor. */
@@ -5688,7 +5731,9 @@ export class Contraption {
   }
 
   updateProgrammable(dt: number, inputState: ScriptInputState | null, runtimeContext: ScriptRuntimeContext | null) {
-    if (this.scriptStatus === 'stopped' || this.isWrenchGrabbed) {
+    // The async compiler may complete components in any order. Never tick
+    // a partial tree, including while loading a restored running snapshot.
+    if (this.scriptStatus !== 'running' || this.isWrenchGrabbed || this.scriptRuntimeClient.compiling.size) {
       this.appliedForces.set(0, 0, 0);
       this.appliedTorques.set(0, 0, 0);
       return;
@@ -5705,7 +5750,7 @@ export class Contraption {
 
     this.powerUtilization = 0;
     this.applyScriptRuntimeResult(this.scriptRuntimeClient.takePendingResult(), runtimeContext);
-    if (this.scriptStatus === 'stopped'
+    if (this.scriptStatus !== 'running'
       || ![...this.compiledNodeScripts.keys()].some(nodeId => this.isNodeScriptEnabled(nodeId))) return;
 
     const nextTime = this.scriptRuntime + dt;

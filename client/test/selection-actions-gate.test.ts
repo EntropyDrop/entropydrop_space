@@ -17,6 +17,7 @@ function fixture() {
     { localX: 0, localY: 0, localZ: 0, block: BlockTypes.COLOR_BLOCK, color: 0xff0000 },
     { localX: 2, localY: 0, localZ: 0, block: BlockTypes.COLOR_BLOCK, color: 0xff0000 }
   ], new THREE.Vector3(0, 50, 0), scene, { rootComponentId: 'root' });
+  entity.setNodeScriptDraft('root', 'ctx.log("running");');
   entity.stopAllNodeScripts();
   manager.registerContraption(entity);
   const controller: any = Object.create(PlayerController.prototype);
@@ -185,6 +186,7 @@ test('changing targets and repeating attempts never stops an entity', () => {
   const { controller, entity, manager, toasts } = fixture();
   const other = new Contraption(2, [{ localX: 0, localY: 0, localZ: 0, block: BlockTypes.COLOR_BLOCK }],
     new THREE.Vector3(10, 50, 0), new THREE.Scene());
+  other.setNodeScriptDraft(other.rootComponentId, 'ctx.log("running");');
   manager.registerContraption(other);
   for (const target of [entity, other, entity, other]) {
     target.enableAllNodeScripts();

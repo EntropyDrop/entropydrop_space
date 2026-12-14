@@ -304,7 +304,8 @@ export function CodeEditorModal() {
     .map((node: any) => node.id)
     .sort(compareComponentIds);
   const runtimeTitle = `Runtime: #${contraption.id} (${contraption.blocks.length} blocks) · ${String(contraption.bodyType).toUpperCase()}${childIds.length ? ` · children: ${childIds.join(', ')}` : ' · no children'}`;
-  const status = contraption.scriptRuntimeClient?.compiling?.size ? 'compiling' : playback === 'play' ? 'running' : 'stopped';
+  const status = contraption.scriptRuntimeClient?.compiling?.size ? 'compiling'
+    : playback === 'play' ? 'running' : contraption.getScriptCompileFailure?.() ? 'error' : 'stopped';
   const backendManaged = contraption.serverManaged === true;
   const persistenceLabel = SPACE_TUTORIAL ? 'temporary tutorial' : backendManaged ? 'backend' : SPACE_LOCAL_SESSION ? 'browser save' : 'session';
   const sourceLabel = backendManaged ? 'world entity' : 'local';

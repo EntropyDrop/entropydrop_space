@@ -300,3 +300,40 @@ test('hosting responses validate budgets, safe teleport poses, and the fixed glo
   response = hostingList({ items: [hostingStatus({ state: 'unavailable' })] });
   assert.equal((await client.listHosting()).items[0].state, 'unavailable');
 });
+
+
+test('disassembly retries a lost receipt using the same operation and never falls back to DELETE', async () => {
+  const requests: string[] = [];
+  const client = new SpaceEntityClient('https://api.test', 'token', 'world-1', async (url, options) => {
+    assert.match(String(url), /entities\/test-id\/disassemble$/);
+    assert.equal(options?.method, 'POST');
+    requests.push(String(options.body));
+    if (requests.length === 1) throw new Error('Lost reply');
+    return Response.json({ deleted: true, entity_id: 'test-id', applied: 1, terrain_revision: 8 });
+  });
+  const edits = [{ kind: 'set_micro' as const, mx: 1, my: 200, mz: 3, color: 0, material: 1 }];
+  await client.disassemble('test-id', 4, 2, edits);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  const payload = JSON.parse(requests[0]);
+  assert.equal(payload.expected_revision, 4);
+  assert.equal(payload.execution_epoch, 2);
+  assert.deepEqual(payload.mutations, edits);
+});
+
+test('a physics release retries the identical checkpoint after losing its acknowledgement', async () => {
+  const requests: Uint8Array[] = [];
+  const client = new SpaceEntityClient('https://api.test', 'token', 'world-1', async (_url, options) => {
+    requests.push(options?.body as Uint8Array);
+    if (requests.length === 1) throw new Error('Lost reply');
+    return Response.json(entity({ desired_run_state: 'stopped' }));
+  });
+  await client.checkpointBrowser(entity().id, 3, {
+    position: { x_cm: 100, y_cm: 3200, z_cm: 200 }, snapshot: { position: [1, 32, 2] },
+    desired_run_state: 'stopped', execution_epoch: 7, release_execution_lease: true,
+    execution_instance_id: '55437452-a51f-4d26-93b9-24c6a41f5e1a',
+  });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(CheckpointEntityRequest.decode(requests[0]).releaseExecutionLease, true);
+});

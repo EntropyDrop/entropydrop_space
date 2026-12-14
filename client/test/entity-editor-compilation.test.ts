@@ -37,7 +37,13 @@ test('empty component scripts stay empty through editor navigation, structure re
     store.closeAllModals();
     store.openCodeEditor(entity);
     assert.equal(store.getSnapshot().scriptDraft, '');
+    const messages: string[] = [];
+    store.showToast = message => { messages.push(String(message)); };
     await store.setGlobalPlayback('play');
+    assert.ok(messages.some(message => message.includes('no runnable code')));
+    assert.equal(entity.scriptStatus, 'stopped');
+    assert.equal(entity.canEditInternalSelection(), true);
+    assert.equal(entity.isPhysicsSimulationEnabled(), true);
     assert.deepEqual(compiled, [], 'placeholder instructions never become compiled source');
     assert.equal(entity.getNodeScript('root'), '');
     assert.equal(entity.getNodeScript('arm'), '');
@@ -163,3 +169,31 @@ test('renaming a component preserves its pending draft and clearing it never rev
     assert.equal(compiled.length, 1);
   } finally { entity.dispose(); }
 });
+
+
+for (const [badId, source] of [['root', 'const x = ;'], ['arm', 'const x: MissingType = 1;']]) {
+  test(`one invalid ${badId} script blocks the entire tree until fixed`, async t => {
+    const { entity, store } = fixture();
+    t.after(() => entity.dispose());
+    const goodId = badId === 'arm' ? 'root' : 'arm';
+    entity.setNodeScriptDraft(goodId, 'ctx.log("sibling ran");');
+    entity.setNodeScriptDraft(badId, source);
+    store.openCodeEditor(entity);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await store.setGlobalPlayback('play');
+      entity.update(.05, null, {});
+      assert.equal(entity.getScriptCompileFailure()?.id, badId);
+      assert.equal(entity.scriptStatus, 'stopped');
+      assert.equal(entity.tickCount, 0);
+      assert.ok(!entity.output.entries.some(entry => entry.text === 'sibling ran'));
+    }
+    store.selectComponentTreeNode(badId);
+    store.setScriptDraft('ctx.log("fixed");');
+    await store.setGlobalPlayback('play');
+    entity.update(.05, null, {});
+    assert.equal(entity.getScriptCompileFailure(), null);
+    assert.equal(entity.scriptStatus, 'running');
+    assert.ok(entity.output.entries.some(entry => entry.text === 'sibling ran'));
+    assert.ok(entity.output.entries.some(entry => entry.text === 'fixed'));
+  });
+}

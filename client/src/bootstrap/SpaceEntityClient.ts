@@ -1,4 +1,5 @@
 import { SPACE_HOSTING_UI_ENABLED } from './SpaceFeatures.ts';
+import type { DisassemblyPlacement } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { ScriptClickedBlock } from '@entropydrop/space-engine/scripting/ScriptProtocol.ts';
 import { INVENTORY_PROTOBUF_SCHEMA_VERSION } from '@entropydrop/space-engine/storage/InventoryProtobuf.ts';
 import {
@@ -535,6 +536,17 @@ export class SpaceEntityClient {
     }
   }
 
+  /** Retry only messages with a stable operation ID. A lost acknowledgement
+   * may follow a successful commit, so both attempts use identical bytes. */
+  private async requestWithReceipt(path: string, options: RequestInit) {
+    try {
+      return await this.request(path, options);
+    } catch (error) {
+      if (error instanceof SpaceEntityApiError && error.status > 0 && error.status < 500) throw error;
+      return this.request(path, options);
+    }
+  }
+
   async checkpointBrowser(
     entityId: string,
     expectedRevision: number,
@@ -556,12 +568,22 @@ export class SpaceEntityClient {
       snapshotJson: encodeSnapshotJson(payload.snapshot),
       ...(payload.release_execution_lease ? { releaseExecutionLease: true } : {}),
     }).finish();
-    const body = await this.request(`/${encodeURIComponent(entityId)}/checkpoint`, {
-      method: 'PUT',
-      headers: { 'Content-Type': PROTOBUF_CONTENT_TYPE },
-      body: envelope,
-    });
+    const path = `/${encodeURIComponent(entityId)}/checkpoint`;
+    const options = { method: 'PUT', headers: { 'Content-Type': PROTOBUF_CONTENT_TYPE }, body: envelope };
+    const body = payload.release_execution_lease
+      ? await this.requestWithReceipt(path, options)
+      : await this.request(path, options);
     return parseEntity(body);
+  }
+
+  async disassemble(entityId: string, revision: number, epoch: number, mutations: DisassemblyPlacement[]): Promise<void> {
+    const path = `/${encodeURIComponent(entityId)}/disassemble`;
+    const body = JSON.stringify({ batch_id: operationId(), dedupe_epoch: 1, created_at_ms: Date.now(),
+      expected_revision: revision, execution_epoch: epoch, mutations });
+    const result = await this.requestWithReceipt(path, { method: 'POST', body });
+    if (result?.deleted !== true || result.entity_id !== entityId || result.applied !== mutations.length) {
+      throw new SpaceEntityApiError(0, 'ENTITY_API_INVALID_RESPONSE', 'Invalid disassembly receipt.', result);
+    }
   }
 
   async delete(entityId: string, instanceId?: string, epoch?: number): Promise<void> {

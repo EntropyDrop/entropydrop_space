@@ -217,17 +217,18 @@ test('an entity without scripts keeps physics active across start and stop scrip
     action: 'start-scripts',
     target: { contraption }
   });
-  assert.equal(started.ok, true);
+  assert.equal(started.ok, false);
+  assert.equal(started.reason, 'no_scripts');
   assert.equal(started.physicsEnabled, true);
-  assert.equal(contraption.scriptStatus, 'running');
-  assert.equal(contraption.canEditInternalSelection(), false);
+  assert.equal(contraption.scriptStatus, 'stopped');
+  assert.equal(contraption.canEditInternalSelection(), true);
 
   const stopped = executeBasicAction({ contraption }, {
     domain: ActionDomain.ENTITY,
     action: 'stop-scripts',
     target: { contraption }
   });
-  assert.equal(stopped.ok, true);
+  assert.equal(stopped.reason, 'already_stopped');
   assert.equal(stopped.physicsEnabled, true);
   assert.equal(contraption.scriptStatus, 'stopped');
   assert.equal(contraption.canEditInternalSelection(), true);

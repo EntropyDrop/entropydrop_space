@@ -560,3 +560,43 @@ test('string-keyed cell and material maps keep their exact historical key semant
   assert.equal(layer.cells.has(`${periodX - 1},40,3`), false); assert.equal(layer.materials.size, 0);
   assert.equal(layer.get(-1, 40, 3), null); assert.equal(layer.get(5, 0, 6), 0x445566);
 });
+
+
+test('disassembly rejects collisions and height violations before writing and rolls back a rejected write', t => {
+  const scene = new THREE.Scene();
+  const world = new World(scene);
+  const manager = new ContraptionManager(scene, world, null, null);
+  for (const x of [3, 4]) world.setBlock(x, 180, 3, BlockTypes.COLOR_BLOCK, false, 0x48dbfb);
+  manager.setCornerA({ x: 3, y: 180, z: 3 });
+  manager.setCornerB({ x: 4, y: 180, z: 3 });
+  const entity = manager.assembleSelection()!;
+  const retained = () => {
+    assert.equal(manager.disassembleContraption(entity), false);
+    assert.equal(world.getBlock(3, 180, 3), BlockTypes.AIR);
+    assert.ok(manager.contraptions.includes(entity));
+    assert.equal(entity.blocks.length, 2);
+  };
+  world.setMicroBlock(32, 1440, 24, 0);
+  retained();
+  assert.equal(world.getMicroBlock(32, 1440, 24)?.color, 0);
+  world.removeMicroBlock(32, 1440, 24);
+  world.setBlock(4, 180, 3, BlockTypes.COLOR_BLOCK, false, 0x123456);
+  retained();
+  assert.equal(world.getBlockColor(4, 180, 3), 0x123456);
+  world.setBlock(4, 180, 3, BlockTypes.AIR);
+  entity.position.y += 300;
+  entity.updateTransform();
+  retained();
+  entity.position.y -= 300;
+  entity.updateTransform();
+  const set = world.setBlock.bind(world);
+  let writes = 0;
+  t.mock.method(world, 'setBlock', (...args: Parameters<World['setBlock']>) => {
+    if (args[3] !== BlockTypes.AIR && ++writes === 2) return false;
+    return set(...args);
+  });
+  retained();
+  assert.equal(writes, 2);
+  assert.equal(world.getBlock(4, 180, 3), BlockTypes.AIR);
+  assert.equal(manager.disassembleContraption(entity), true);
+});

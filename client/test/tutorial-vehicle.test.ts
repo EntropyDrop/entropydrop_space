@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
+import { loadRapierPhysics } from '@entropydrop/space-engine/rapier/loadRapierPhysics.ts';
 import { ContraptionPhysics } from '@entropydrop/space-engine/physics/ContraptionPhysics.ts';
 import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
 import { computeSelectionCells } from '../src/engine/controls/SelectorShapes.ts';
@@ -297,8 +298,14 @@ test('the player programs one wheel, installs it once, then drives the completed
     'the chassis and all mounted wheels clear the narrow assembly workbench');
     assert.ok(box.minY > 17, 'the mounted wheels also clear the floor');
   }
-  // Carry the finished car off the workbench to the driving lane.
-  chassis.position.add(new THREE.Vector3(0, 2, 0).sub(frameOrigin));
+  // Use the actual chapter 12 road and the same solver and fixed ticks as the game.
+  const station = tutorialVehicleStation(12);
+  for (let cx = Math.floor((station.x - 48) / 16); cx <= Math.floor((station.x + 24) / 16); cx++) {
+    for (let cz = Math.floor((station.z - 16) / 16); cz <= Math.floor((station.z + 24) / 16); cz++) {
+      world.getOrCreateChunk(cx, cz);
+    }
+  }
+  chassis.position.add(new THREE.Vector3(station.x - 4.5, 19, station.z - 2.125).sub(frameOrigin));
   // The wrench aligns the car with the lane. Its chassis has no drive script.
   chassis.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(27, 158));
   chassis.updateTransform();
@@ -306,23 +313,15 @@ test('the player programs one wheel, installs it once, then drives the completed
   assert.equal(chassis.useGravity, false);
   assert.equal(await controller.performEntityMenuAction(chassis, 'set-dynamic'), true);
   assert.equal(chassis.useGravity, true, 'chapter 12 enables gravity by changing the root type');
-  const physics = new ContraptionPhysics({
-    getBlock: (_x, y, _z) => y < 0 ? 1 : 0,
-    raycast: point => ({ hit: true, distance: point.y }),
-    raycastMicro: () => ({ hit: false }),
-  });
+  const physics = await loadRapierPhysics(world);
+  t.after(() => physics.dispose());
+  manager.setPhysics(physics);
   const start = chassis.position.clone();
-  for (let i = 0; i < 5; i++) {
-    chassis.update(0.05, null, { gravity: [0, -18, 0], world: null });
-    physics.update(chassis, 0.05);
-  }
+  for (let i = 0; i < 5; i++) manager.update(.05, null);
   assert.ok(chassis.position.y < start.y - .25, 'switching to dynamic immediately lets gravity pull the car down before starting code');
   chassis.enableAllNodeScripts();
   await chassis.scriptRuntimeClient.ready();
-  for (let i = 0; i < 95; i++) {
-    chassis.update(0.05, null, { gravity: [0, -18, 0], world: null });
-    physics.update(chassis, 0.05);
-  }
+  for (let i = 0; i < 95; i++) manager.update(.05, null);
   assert.equal(chassis.bodyType, 'dynamic', 'chapter 12 switches the chassis to dynamic');
   assert.equal(chassis.entityNodes.size, 5);
   assert.equal(chassis.nodeScriptErrors.size, 0);
@@ -336,7 +335,7 @@ test('the player programs one wheel, installs it once, then drives the completed
   assert.ok(chassis.position.z > start.z + .75, 'the vehicle follows the course toward positive Z');
   assert.ok(Math.abs(chassis.position.z - start.z - (start.x - chassis.position.x) * 205 / 1200) < 1,
     'the car stays inside the seven-metre-wide straight test lane');
-  const lowestPoint = chassis.getVisualWorldBounds().min.y;
+  const lowestPoint = chassis.getVisualWorldBounds().min.y - 17;
   assert.ok(lowestPoint > -.2 && lowestPoint < .3, 'the completed car stays on its wheels');
   chassis.stopAllNodeScripts();
   assert.equal(chassis.scriptStatus, 'stopped');

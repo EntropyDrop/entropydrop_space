@@ -28,7 +28,7 @@ def test_world_operations_are_equal_but_execution_account_is_not_creator(client,
     assert client.get(url + '/configuration').status_code == 200
     edited = client.patch(url + '/configuration', json={
         'operation_id': str(uuid.uuid4()), 'expected_revision': stopped['revision'],
-        'components': [{'id': 'root', 'name': 'Shared entity', 'script': ''}],
+        'components': [{'id': 'root', 'name': 'Shared entity', 'script': 'ctx.log("shared");'}],
     })
     assert edited.status_code == 200, edited.text
     checkpoint = client.put(url + '/checkpoint', json={
@@ -565,3 +565,100 @@ def test_hosting_fingerprint_ignores_physics_only_neighbor_revisions(client, db)
     db.commit()
     after = fingerprint([actor_row, neighbor_row], actors={str(actor_row.id)})
     assert before == after, 'L1 physics pose checkpoints on a neighbor must not starve hosted simulation commits'
+
+
+def test_disassembly_checks_revision_and_occupancy_then_commits_once(client, db):
+    _, world, base, entity = setup_entity(client, db)
+    url = f'{base}/{entity["id"]}'
+    stopped = client.put(url + '/run-state', json={
+        'operation_id': str(uuid.uuid4()), 'desired_run_state': 'stopped',
+    }).json()
+    cell = dict(kind='set_standard', x=1, y=30, z=1, block=1, color=0xF2A93B)
+    payload = dict(batch_id=str(uuid.uuid4()), expected_revision=stopped['revision'],
+                   execution_epoch=stopped['execution_epoch'], mutations=[cell])
+    endpoint = url + '/disassemble'
+    assert client.post(endpoint, json={**payload, 'execution_epoch': stopped['execution_epoch'] + 1}).status_code == 409
+    assert client.post(endpoint, json={**payload, 'mutations': [cell, cell]}).status_code == 422
+    terrain = f'/space/api/v2/worlds/{world}/terrain-edits/batches'
+    prior = dict(batch_id=str(uuid.uuid4()), mutations=[
+        dict(kind='set_micro', mx=8, my=240, mz=8, color=0), dict(cell, x=2),
+    ])
+    response = client.post(terrain, json=prior)
+    assert response.status_code == 200, response.text
+    for x, code in [(1, 'MICRO_CELL_OCCUPIED'), (2, 'STANDARD_CELL_OCCUPIED')]:
+        rejected = client.post(endpoint, json={**payload, 'mutations': [dict(cell, x=x)]})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()['detail']['code'] == code
+    payload['mutations'] = [dict(cell, x=3)]
+    assert client.post(endpoint, json={**payload, 'batch_id': prior['batch_id']}).status_code == 409
+    assert client.get(url).json()['revision'] == stopped['revision']
+    committed = client.post(endpoint, json=payload)
+    assert committed.status_code == 200, committed.text
+    assert committed.json()['applied'] == 1
+    assert committed.json()['terrain_revision'] == response.json()['terrain_revision'] + 1
+    assert client.get(url).status_code == 404
+    assert client.post(endpoint, json=payload).json() == committed.json()
+    assert client.post(endpoint, json={**payload, 'mutations': [dict(cell, x=4)]}).status_code == 409
+
+
+def test_physics_release_persists_for_next_endpoint_and_fences_late_writers(client, db):
+    _, _, base, entity = setup_entity(client, db)
+    url = f'{base}/{entity["id"]}'
+    instance = str(uuid.uuid4())
+    lease = client.put(base + '/execution-leases', json={
+        'instance_id': instance, 'entity_ids': [], 'physics_entity_ids': [entity['id']],
+    }).json()['items'][0]
+    pose = {'position': [4.5, 21.5, 7.5], 'constructorOrigin': [1, 20, 1],
+            'quaternion': [0, 0, 0, 1], 'velocity': [1.5, 0, 0]}
+    release = dict(operation_id=str(uuid.uuid4()), expected_revision=entity['revision'],
+                   execution_instance_id=instance, execution_epoch=lease['execution_epoch'],
+                   desired_run_state='stopped', release_execution_lease=True, snapshot=pose,
+                   position=dict(x_cm=450, y_cm=2150, z_cm=750))
+    saved = client.put(url + '/checkpoint', json=release)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['execution_lease_kind'] == 'none'
+    assert client.put(url + '/checkpoint', json=release).json()['revision'] == saved.json()['revision']
+    late = dict(release, operation_id=str(uuid.uuid4()), expected_revision=saved.json()['revision'])
+    assert client.put(url + '/checkpoint', json=late).status_code == 409
+    reader = _user(db, 'next-physics-reader')
+    app.dependency_overrides[get_current_user] = lambda: reader
+    assert client.post('/space/api/v2/bootstrap').status_code == 200
+    reloaded = client.get(url + '/snapshot').json()
+    assert reloaded['position'] == pose['position']
+    assert reloaded['velocity'] == pose['velocity']
+
+
+def test_browser_cannot_acquire_code_for_empty_tree_or_discard_child_on_disassembly(client, db):
+    _, _, base, _ = setup_entity(client, db)
+    definition = _entity()
+    definition['root']['script'] = ''
+    definition['root']['children'] = [{
+        'id': 'arm', 'name': 'arm', 'body': {'type': 'kinematic', 'useGravity': False},
+        'blocks': [dict(dx=2, dy=0, dz=0, mx=1, my=2, mz=3, block=1, color=0, material_id=2)],
+        'script': '', 'scriptLanguage': 'assemblyscript', 'seats': [], 'children': [],
+        'decorations': [dict(id='light', color=0xFFAA00, materialId=1)],
+    }]
+    created = client.post(base, json={
+        'operation_id': str(uuid.uuid4()), 'position': {'x_cm': 100, 'y_cm': 2000, 'z_cm': 100},
+        'definition_base64': base64.b64encode(encode_inventory_resource('entity', definition)).decode(),
+    })
+    assert created.status_code in (200, 201), created.text
+    entity = created.json()
+    url = f'{base}/{entity["id"]}'
+    rejected = client.put(url + '/run-state', json={
+        'operation_id': str(uuid.uuid4()), 'expected_revision': entity['revision'],
+        'desired_run_state': 'running', 'execution_instance_id': str(uuid.uuid4()),
+    })
+    assert rejected.status_code == 409 and rejected.json()['detail']['code'] == 'ENTITY_NO_SCRIPTS'
+    payload = dict(batch_id=str(uuid.uuid4()), expected_revision=entity['revision'],
+                   execution_epoch=entity['execution_epoch'], mutations=[
+                       dict(kind='set_standard', x=3, y=30, z=1, block=1, color=0xF2A93B),
+                   ])
+    assert client.post(url + '/disassemble', json=payload).status_code == 422
+    payload['mutations'].extend([
+        dict(kind='set_micro', mx=41, my=242, mz=11, color=0, material=2),
+        dict(kind='set_decoration', id='light', x=3, y=30, z=1, color=0xFFAA00, material=1),
+    ])
+    committed = client.post(url + '/disassemble', json=payload)
+    assert committed.status_code == 200, committed.text
+    assert committed.json()['applied'] == 3

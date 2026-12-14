@@ -1,6 +1,7 @@
 import datetime
 import base64
 import binascii
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
@@ -31,6 +32,9 @@ from routers.space import (
     MIN_PLAYER_Y_CM,
     SPACE_CHUNK_SIZE,
     SPACE_WORLD_HEIGHT,
+    TerrainMutation,
+    TerrainMutationBatchRequest,
+    _apply_terrain_mutation_batch,
     _require_world_membership,
 )
 from routers.space_market import (
@@ -1672,6 +1676,13 @@ def checkpoint_browser_world_entity(
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     expiry = _utc(entity.execution_lease_expires_at)
     active_lease = entity.execution_instance_id is not None and expiry is not None and expiry > now_utc
+    if payload.release_execution_lease and (
+        not active_lease or entity.execution_lease_kind != "physics"
+        or entity.execution_user_id != current_user.id
+        or str(entity.execution_instance_id) != str(payload.execution_instance_id)
+        or entity.execution_epoch != payload.execution_epoch
+    ):
+        raise HTTPException(409, detail={"code": "ENTITY_EXECUTION_LEASE_REQUIRED"})
     if entity.desired_run_state == "running" or payload.desired_run_state == "running":
         if (entity.desired_run_state != "running"
                 or getattr(entity, "execution_lease_kind", "code") not in ("code", None)
@@ -1769,6 +1780,84 @@ def checkpoint_browser_world_entity(
     db.commit()
     db.refresh(entity)
     return _entity_response(entity, current_user)
+
+
+class DisassembleEntityRequest(TerrainMutationBatchRequest):
+    expected_revision: StrictInt = Field(ge=1)
+    execution_epoch: StrictInt = Field(ge=0)
+    mutations: list[TerrainMutation] = Field(min_length=1, max_length=SPACE_MARKET_MAX_BLOCKS + MAX_DECORATIONS)
+
+
+def _stored_components(entity):
+    _, definition = decode_inventory_resource(bytes(entity.definition))
+    stack = [definition["root"]]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.get("children", []))
+        yield node
+
+
+def _validate_disassembly(entity, mutations):
+    # Every component must survive conversion, including repeated colors and
+    # materials. The browser supplies the grid transform of the current pose.
+    expected = Counter()
+    for node in _stored_components(entity):
+        for block in node.get("blocks", []):
+            kind = "set_micro" if block.get("mx") is not None else "set_standard"
+            expected[kind, block["color"], block.get("material_id", 0)] += 1
+        for decoration in node.get("decorations", []):
+            expected["set_decoration", decoration["color"], decoration.get("materialId", 0)] += 1
+    anchors = set()
+    for edit in mutations:
+        key = (edit.kind, edit.color, edit.material or 0)
+        if (not expected[key] or edit.part is not None
+                or (edit.kind == "set_standard" and edit.block != 1)
+                or (edit.kind == "set_decoration" and (edit.x, edit.y, edit.z) not in anchors)):
+            raise HTTPException(422, detail={"code": "ENTITY_DISASSEMBLY_MISMATCH"})
+        if edit.kind == "set_standard":
+            anchors.add((edit.x, edit.y, edit.z))
+        expected[key] -= 1
+    if any(expected.values()):
+        raise HTTPException(422, detail={"code": "ENTITY_DISASSEMBLY_MISMATCH"})
+
+
+@router.post("/{entity_id}/disassemble")
+@limiter.limit(SPACE_ENTITY_WRITE_RATE_LIMIT, key_func=get_authenticated_or_remote_address)
+def disassemble_world_entity(request: Request, world_id: str, entity_id: str,
+                             payload: DisassembleEntityRequest, db: Session = Depends(get_db),
+                             current_user: models.User = Depends(auth.get_current_user)):
+    world = _require_world_membership(db, world_id, current_user, for_update=True)
+    operation_id = str(payload.batch_id)
+    digest = hashlib.sha256(json.dumps(
+        [entity_id, current_user.id, "disassemble", payload.model_dump(mode="json", exclude_unset=True)],
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).digest()
+    receipt = db.get(models.SpaceEntityOperation, (str(world.id), operation_id))
+    if receipt is not None:
+        if bytes(receipt.request_digest) != digest:
+            raise HTTPException(409, detail={"code": "ENTITY_OPERATION_ID_REUSED"})
+        return receipt.result
+
+    entity = _world_entity_for_update(db, world, entity_id)
+    if entity.execution_mode == "hosted":
+        raise HTTPException(409, detail={"code": "ENTITY_HOSTED_EDIT_FORBIDDEN"})
+    if entity.desired_run_state != "stopped":
+        raise HTTPException(409, detail={"code": "ENTITY_MUST_BE_STOPPED"})
+    if entity.revision != payload.expected_revision or entity.execution_epoch != payload.execution_epoch:
+        raise HTTPException(409, detail={"code": "ENTITY_REVISION_CONFLICT"})
+    _require_execution_holder(entity, None, None, current_user.id, allow_preempt_physics=True)
+    _validate_disassembly(entity, payload.mutations)
+    terrain = _apply_terrain_mutation_batch(request, world_id, payload, db, current_user,
+                                            commit=False, require_empty=True)
+    result = {"deleted": True, "entity_id": entity_id, "terrain_revision": terrain["terrain_revision"],
+              "applied": terrain["applied"]}
+    db.add(models.SpaceEntityOperation(world_id=str(world.id), operation_id=operation_id,
+                                       request_digest=digest, result=result))
+    db.delete(entity)
+    db.commit()
+    from routers.space_realtime import realtime_hub
+    realtime_hub.notify_terrain_from_thread(str(world.id), terrain["terrain_revision"])
+    return result
 
 
 @router.delete("/{entity_id}")
@@ -1961,6 +2050,9 @@ def set_world_entity_run_state(
     if (payload.desired_run_state == "running" and payload.execution_instance_id is not None
             and creator.api_key_scopes is not None):
         raise HTTPException(403, detail={"code": "ENTITY_EXECUTION_CLAIM_FORBIDDEN"})
+    if (payload.desired_run_state == "running" and payload.execution_instance_id is not None
+            and not any((node.get("script") or "").strip() for node in _stored_components(entity))):
+        raise HTTPException(409, detail={"code": "ENTITY_NO_SCRIPTS", "message": "This entity has no runnable code."})
     if payload.stop_pose is not None:
         if payload.desired_run_state != "stopped":
             raise HTTPException(422, detail={"code": "ENTITY_STOP_POSE_REQUIRES_STOP"})
