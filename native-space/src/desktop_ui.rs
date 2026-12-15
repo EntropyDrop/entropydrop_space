@@ -1875,25 +1875,8 @@ impl Game {
             )
             .clicked()
         {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let r = (|| {
-                if !root.join("data/worlds/tutorial/manifest.json").exists() {
-                    let output = space_native::node_command()
-                        .arg(root.join("tools/terrain.ts"))
-                        .arg("--world=tutorial")
-                        .arg("--radius=0")
-                        .output()?;
-                    anyhow::ensure!(
-                        output.status.success(),
-                        "{}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                self.pending_world = Some("tutorial".into());
-                self.interface.modal = Modal::None;
-                Ok(())
-            })();
-            self.result(r);
+            self.pending_world = Some("tutorial".into());
+            self.interface.modal = Modal::None;
         }
     }
     fn load_skin(&mut self) -> Result<()> {

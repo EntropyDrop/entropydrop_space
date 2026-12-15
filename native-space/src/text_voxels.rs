@@ -86,6 +86,7 @@ pub fn create(
         content: Some(pb::inventory_resource::Content::BlockSet(pb::BlockSet {
             name: "Text".into(),
             blocks,
+            decorations: Vec::new(),
         })),
     };
     protocol::validate(&resource)?;

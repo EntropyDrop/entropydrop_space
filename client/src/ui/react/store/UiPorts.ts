@@ -65,6 +65,7 @@ export type UiPlayerController = Pick<PlayerController,
   | 'selectedInventoryIndex'
   | 'selectedMaterialId'
   | 'selectedSubtree'
+  | 'selectorRange'
   | 'selectorMicroMode'
   | 'hammerMicroMode'
   | 'hammerPlacement'
@@ -113,7 +114,8 @@ export type UiWorld = Pick<World,
 >;
 
 export type UiContraptionManager = Pick<ContraptionManager,
-  'connectedSelection'
+  'childSelection'
+  | 'connectedSelection'
   | 'contraptions'
   | 'getChildSelectionInfo'
   | 'getSelectionBlockCount'

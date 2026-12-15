@@ -4,7 +4,7 @@ import type { IconType } from 'react-icons';
 import { FaPlay, FaStop, FaUndo } from 'react-icons/fa';
 import {
   LiaCheckSolid, LiaCodeSolid, LiaCopySolid, LiaCutSolid, LiaEllipsisHSolid,
-  LiaHourglassHalfSolid, LiaIdCardSolid, LiaObjectUngroupSolid, LiaPauseSolid,
+  LiaHourglassHalfSolid, LiaIdCardSolid, LiaLockSolid, LiaObjectUngroupSolid, LiaPauseSolid,
   LiaServerSolid, LiaTimesSolid, LiaTrashAltSolid, LiaVectorSquareSolid
 } from 'react-icons/lia';
 import { SPACE_HOSTING_UI_ENABLED, SPACE_LOCAL_SESSION, SPACE_TUTORIAL } from '../../../bootstrap/SpaceFeatures.ts';
@@ -146,31 +146,46 @@ export function EntityNameplates() {
   }, [sceneRenderer, contraptions, hidden, controller]);
   if (hidden) return null;
   return <div id="entity-nameplates" className="entity-nameplates" ref={rootRef}>
-    {entityLabels.map(({ entity, status, name, canControl }) => {
+    {entityLabels.map(({ entity, status, name, canControl, canEdit, hasCode, brief }) => {
+      const id = String(entity.publicId || entity.id);
+      const codeTitle = status.errorNodeId
+        ? `Compile error · ${entity.getComponentName?.(status.errorNodeId) || status.errorNodeId}` : 'Add code';
+      const showCode = !!status.errorNodeId || (!hasCode && !status.running && canEdit);
       const open = (event: React.MouseEvent) => {
         event.preventDefault();
         event.stopPropagation();
         const rect = event.currentTarget.getBoundingClientRect();
         spaceUiStore.showEntityContextMenu(entity, { x: rect.left + rect.width / 2, y: rect.bottom + 8 });
       };
-      return <div key={entity.publicId || entity.id} className="entity-nameplate" style={{ display: 'none' }}
+      return <div key={id} className={brief ? 'entity-nameplate is-assembled' : 'entity-nameplate'} style={{ display: 'none' }}
         ref={element => { if (element) elements.current.set(entity, element); else elements.current.delete(entity); }}>
-        <EntityStatusBadge
+        {!brief && showCode && <button type="button" tabIndex={-1}
+          className={`entity-menu-trigger entity-code-trigger${status.errorNodeId ? ' has-error' : ''}`}
+          data-entity-code-id={id} data-entity-nameplate-control="code" disabled={!canEdit}
+          aria-label={codeTitle} title={codeTitle}
+          onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
+          onMouseUp={event => event.stopPropagation()}
+          onClick={event => { event.stopPropagation(); spaceUiStore.openEntityCodeFromHud(entity); }}>
+          <LiaCodeSolid size={18} aria-hidden="true" />
+          {status.errorNodeId && <span>Compile error</span>}
+        </button>}
+        {!status.errorNodeId && (hasCode || status.running) && <EntityStatusBadge
           status={status}
           showCaption={status.tone !== 'running'}
           nameplate
           canControl={canControl}
-          entityId={String(entity.publicId || entity.id)}
+          entityId={id}
           onToggle={() => void spaceUiStore.toggleEntityRun(entity)}
-        />
+        />}
         <div className="entity-nameplate-labels">
           <span className="entity-nameplate-name" title={name}>{name}</span>
           {status.tone === 'running' && <span className="entity-nameplate-executor" title={`Executor: ${status.caption}`}>{status.caption}</span>}
         </div>
-        <button type="button" tabIndex={-1} className="entity-menu-trigger" data-entity-menu-id={String(entity.publicId || entity.id)} data-entity-nameplate-control="menu"
+        {status.tone === 'running' && !canControl && <LiaLockSolid size={15} role="img" aria-label={`In use by ${status.caption}`} />}
+        {!brief && <button type="button" tabIndex={-1} className="entity-menu-trigger" data-entity-menu-id={id} data-entity-nameplate-control="menu"
           aria-label={`Entity actions: ${name}`} title="Entity actions · works with any tool"
           onMouseDown={event => { event.stopPropagation(); event.preventDefault(); }}
-          onMouseUp={event => event.stopPropagation()} onClick={open} onContextMenu={open}><LiaEllipsisHSolid size={22} aria-hidden="true" /></button>
+          onMouseUp={event => event.stopPropagation()} onClick={open} onContextMenu={open}><LiaEllipsisHSolid size={22} aria-hidden="true" /></button>}
       </div>;
     })}
     {hammerPlacement.active && <div
@@ -265,7 +280,9 @@ export function EntityContextMenu() {
   }, [entityContextMenu]);
   if (!entityContextMenu) return null;
   const entity = entityContextMenu.contraption;
-  const status = entityLabels.find(view => view.entity === entity)?.status ?? entityRunStatus(entity, currentUserName);
+  const label = entityLabels.find(view => view.entity === entity);
+  const status = label?.status ?? entityRunStatus(entity, currentUserName);
+  const hasCode = label?.hasCode ?? (entity.hasRunnableScripts?.() !== false);
   const canControl = !entity.serverManaged || entity.serverCanControl === true;
   const canEdit = !entity.serverManaged || entity.serverCanEdit === true;
   const hostingBusy = busy || hostingBusyIds.includes(String(entity.publicId));
@@ -316,7 +333,7 @@ export function EntityContextMenu() {
         <div><div className="selector-context-kicker">ENTITY MENU</div><div className="selector-context-title">{entityDisplayName(entity)}</div></div>
         <button type="button" className="selector-context-close" aria-label="Close entity menu" title="Close entity menu" disabled={busy} onClick={close}><LiaTimesSolid size={18} aria-hidden="true" /></button>
       </div>
-      <EntityStatusBadge status={status} compact={false} />
+      {(hasCode || status.running) && <EntityStatusBadge status={status} compact={false} />}
       <div className="selector-context-details">ID: {entity.publicId || entity.id}{!canControl ? ' · read only' : ''}</div>
       {componentId && <div className="selector-context-details">Selected component: {componentName}</div>}
       {entity.serverHostingCoreId != null && <div className="selector-context-details">Dedicated core {entity.serverHostingCoreId + 1}</div>}
@@ -343,14 +360,14 @@ export function EntityContextMenu() {
         </div>
       </div>
       <div className="entity-context-actions">
-        <EntityActionButton label="Start entity" caption="Start" icon={FaPlay} className="entity-action-start" disabled={busy || !canControl || status.running
+        {hasCode && <EntityActionButton label="Start entity" caption="Start" icon={FaPlay} className="entity-action-start" disabled={busy || !canControl || status.running
           || (entity.serverExecutionMode === 'hosted' && !SPACE_HOSTING_UI_ENABLED)}
           title={entity.serverExecutionMode === 'hosted' && !SPACE_HOSTING_UI_ENABLED
             ? 'Server hosting is currently unavailable' : 'Start entity · run component scripts'}
-          onClick={() => void run('start')} />
-        <EntityActionButton label="Stop entity" caption="Stop" icon={FaStop} className="entity-action-stop"
+          onClick={() => void run('start')} />}
+        {(hasCode || status.running) && <EntityActionButton label="Stop entity" caption="Stop" icon={FaStop} className="entity-action-stop"
           title="Stop entity · halt component scripts and restore BodyConfig defaults"
-          disabled={busy || !canControl || !status.running} onClick={() => void run('stop')} />
+          disabled={busy || !canControl || !status.running} onClick={() => void run('stop')} />}
         <EntityActionButton label="Reset entity rotation" caption="Reset rotation" icon={FaUndo} disabled={busy || !canResetRotation}
           title={isHosted ? 'Hosted entities cannot be rotated from this client' : 'Stops scripts and resets orientation and component poses while keeping position'}
           onClick={() => void run('reset-rotation')} />

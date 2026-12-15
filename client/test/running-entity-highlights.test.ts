@@ -38,6 +38,18 @@ function makeHoverController(tool: string, micro: boolean) {
   return { controller, entity, hit };
 }
 
+test('ordinary aim gives hidden codeless entities a subtle outline until selected', t => {
+  const { controller, entity } = makeHoverController(SpecialTool.SELECTOR, false);
+  t.after(() => entity.dispose());
+  controller.ui = { getSnapshot: () => ({ hideCodelessEntityHud: true }) };
+  controller.updateAimRaycast();
+  const material = [...entity.focusHighlightMaterials!.values()][0];
+  assert.ok(material.opacity > 0 && material.opacity < 0.5);
+  controller.selectedSubtree = { contraption: entity, rootId: 'arm' };
+  controller.updateAimRaycast();
+  assert.ok(material.opacity >= 0.7);
+});
+
 const runStates = {
   scripts(entity: Contraption) { entity.scriptStatus = 'running'; },
   physics(entity: Contraption) {

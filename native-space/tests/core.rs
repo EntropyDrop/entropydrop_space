@@ -271,6 +271,7 @@ fn paste_preflight_is_atomic_when_a_chunk_is_missing() {
                     ..Default::default()
                 },
             ],
+            decorations: Vec::new(),
         })),
     };
     assert!(
@@ -537,6 +538,7 @@ fn continuous_strokes_and_fractional_micro_paste_preserve_undo() {
                     color_rgb: 0xabcdef,
                     ..Default::default()
                 }],
+                decorations: Vec::new(),
             },
         )),
     };

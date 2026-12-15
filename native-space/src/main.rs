@@ -4,6 +4,28 @@ mod app;
 mod metal_renderer;
 #[cfg(target_os = "macos")]
 mod render_benchmark;
+fn default_root() -> std::path::PathBuf {
+    let in_app_bundle = std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "Contents"));
+    if !in_app_bundle {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if manifest_dir.join("data/worlds").exists() {
+            return manifest_dir;
+        }
+    }
+    if std::path::Path::new("native-space/data/worlds").exists() {
+        return std::path::PathBuf::from("native-space");
+    }
+    if std::path::Path::new("data/worlds").exists() {
+        return std::path::PathBuf::from(".");
+    }
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library/Application Support/EntropyDrop/SpaceNative")
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -14,7 +36,7 @@ fn main() -> anyhow::Result<()> {
     };
     let root = value("--root=")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        .unwrap_or_else(default_root);
     let world = value("--world=").unwrap_or_else(|| "aether-archipelago".into());
     if args.iter().any(|a| a == "--validate-sky") {
         return metal_renderer::Renderer::new(None)?.validate_sky(&root.join("results"));
@@ -118,14 +140,19 @@ fn smoke(
         geometry,
         world::{Cell, World, WorldSource, color},
     };
-    let source = WorldSource::open(root.join("data/worlds").join(name))?;
+    let source = WorldSource::ensure(root.join("data/worlds"), name)?;
+    let generator = space_native::worldgen::TerrainGenerator::new(
+        source.manifest.seed,
+        source.manifest.generator,
+    );
     let spawn = DVec3::from_array(source.manifest.spawn);
     let mut world = World::new(source.clone());
     let cx = (spawn.x / 16.0).floor() as i32;
     let cz = (spawn.z / 16.0).floor() as i32;
     for z in cz - 3..=cz + 3 {
         for x in cx - 3..=cx + 3 {
-            world.insert((x, z), source.load((x, z))?);
+            let key = (x.rem_euclid(1024), z.rem_euclid(128));
+            world.insert(key, source.load_or_generate(&generator, key)?);
         }
     }
     let mut editor = Editor::default();
@@ -138,8 +165,12 @@ fn smoke(
     editor.redo(&mut world);
     // Exercise the actual Rust -> worker -> Rust contract, then submit returned
     // component geometry and poses to Metal in the same scene as terrain.
-    let resource =
-        space_native::protocol::decode(&std::fs::read(root.join("examples/entity.edpb"))?)?;
+    let example_path = root.join("examples/entity.edpb");
+    let resource = if example_path.is_file() {
+        space_native::protocol::decode(&std::fs::read(example_path)?)?
+    } else {
+        space_native::protocol::decode(include_bytes!("../examples/entity.edpb"))?
+    };
     editor.place(&mut world, &resource, spawn)?;
     let mut runtime = space_native::runtime::Runtime::new(&source.root);
     runtime.submit(
@@ -244,6 +275,7 @@ fn smoke(
         return render_benchmark::profile(&mut renderer, uniform, root, name, lod_stats, mode == 1);
     }
     let suffix = if lod_zones > 0 { "lod-smoke" } else { "smoke" };
+    std::fs::create_dir_all(root.join("results"))?;
     let path = root.join("results").join(format!("{name}-{suffix}.png"));
     let timing = if lod_zones > 0 {
         let (gpu, wall) = renderer.benchmark(uniform, [1280, 720], 24, 120)?;

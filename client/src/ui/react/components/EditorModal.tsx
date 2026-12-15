@@ -331,9 +331,9 @@ export function CodeEditorModal() {
         <div className="editor-header">
           <div className="editor-title-group"><div className="editor-title">Entity Editor</div><button id="editor-entity-id" className="editor-tag" title={runtimeTitle} onClick={() => { void navigator.clipboard?.writeText?.(String(contraption.publicId)); spaceUiStore.showToast(`Entity ID copied: ${contraption.publicId}`); }}>ID: {contraption.publicId}</button><div id="editor-status-badge" title={`Component scripts: ${state.telemetry.status}`} className={`status-badge ${status}`}>{status.toUpperCase()}</div><div id="editor-exec-time" className="exec-time">{state.telemetry.executionTime}</div></div>
           <div className="editor-actions">
-            <div className="pb-radio-group" id="global-playback-group" title="Entity script control">
+            {(playback === 'play' || contraption.hasRunnableScripts?.() !== false) && <div className="pb-radio-group" id="global-playback-group" title="Entity script control">
               {([['play', '▶', 'Start: compile latest code and run component scripts'], ['stop', '⏹', 'Stop: stop component scripts, clear state and runtime decorations, and restore PB BodyConfig defaults while physics continues']] as const).map(([value, label, title]) => <React.Fragment key={value}><input type="radio" id={`pb-global-${value}`} name="pb-global" value={value} checked={playback === value} onChange={() => { void spaceUiStore.setGlobalPlayback(value); }} /><label htmlFor={`pb-global-${value}`} className={`pb-option ${value}`} title={title}>{label}</label></React.Fragment>)}
-            </div>
+            </div>}
             <button id="api-docs-btn" className="editor-btn" title="Open entityAPI docs for entity code, with links to spaceAPI for Agent HTTP requests" onClick={() => spaceUiStore.toggleApiDocs(true)}>📖 entityAPI Docs</button>
             <button id="close-code-btn" className="icon-btn" style={{ width: 28, height: 28, fontSize: 13 }} aria-label="Close entity editor" title="Close terminal (ESC)" onClick={() => spaceUiStore.toggleCodeEditorModal(false)}>✕</button>
           </div>

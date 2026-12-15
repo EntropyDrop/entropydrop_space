@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PackedFace>(), 16);
         let anchor = Vec3::new(-512.0, -128.0, 15872.0);
         for axis in 0..6 {
-            for material in 1..=102 {
+            for material in 1..=213 {
                 for flags in 0..4 {
                     let f = Face {
                         origin: (anchor + Vec3::new(0.125, 8191.875, 511.875)).to_array(),

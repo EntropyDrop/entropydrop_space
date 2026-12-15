@@ -85,6 +85,7 @@ pub struct Game {
     runtime: Runtime,
     runtime_error: Option<String>,
     runtime_frame: Option<Frame>,
+    checkpoints: Vec<space_native::simulation::physics::EntityCheckpoint>,
     simulation_elapsed: f64,
     driver: Option<Driver>,
     decoration_colors: HashMap<String, (u32, u32)>,
@@ -123,15 +124,14 @@ pub enum Panel {
 }
 impl Game {
     pub fn open(root: &Path, name: &str) -> Result<Self> {
-        let source = WorldSource::open(root.join("data/worlds").join(name)).with_context(|| {
-            format!("Prepare world first: node native-space/tools/terrain.ts --world={name}")
-        })?;
+        let source = WorldSource::ensure(root.join("data/worlds"), name)?;
         let mut world = World::new(source.clone());
         let mut camera = Camera::overlooking(DVec3::from_array(source.manifest.spawn));
         let mut editor = Editor::default();
         let save_path = root.join("saves").join(format!("{name}.json.gz"));
         let mut perspective = 0;
         let mut interface = space_native::ui_state::UiState::default();
+        let mut checkpoints = Vec::new();
         if save_path.exists() && name != "tutorial" {
             let s = storage::load(&save_path, name, &source.manifest.source_hash)?;
             camera.position = DVec3::from_array(s.position);
@@ -148,6 +148,7 @@ impl Game {
                 preferences.normalize();
                 interface.preferences = preferences;
             }
+            checkpoints = s.checkpoints;
         }
         if name == "tutorial" {
             space_native::tutorial::load(&mut world, &mut editor, &mut camera)?;
@@ -157,7 +158,8 @@ impl Game {
             .num_threads(2)
             .thread_name(|i| format!("space-mesher-{i}"))
             .build()?;
-        let runtime = Runtime::new(&source.root);
+        let mut runtime = Runtime::new(&source.root);
+        runtime.restore_checkpoints(checkpoints.clone());
         let avatar = interface
             .preferences
             .skin_path
@@ -214,6 +216,7 @@ impl Game {
             runtime,
             runtime_error: None,
             runtime_frame: None,
+            checkpoints,
             simulation_elapsed: 0.0,
             driver: None,
             decoration_colors: HashMap::new(),
@@ -263,6 +266,7 @@ impl Game {
             backpack_state: Some(self.editor.backpack.clone()),
             perspective: self.perspective,
             preferences: Some(self.interface.preferences.clone()),
+            checkpoints: self.checkpoints.clone(),
         };
         storage::save(&self.save_path, &save)?;
         self.saved_revision = self.editor.revision;
@@ -540,6 +544,7 @@ impl Game {
                     {
                         self.driver = None;
                     }
+                    self.checkpoints = frame.checkpoints.clone();
                     self.runtime_frame = Some(frame);
                 }
             }
@@ -780,8 +785,13 @@ impl Application {
         }
         if self.captured && game.driver.is_none() {
             let pressed = |key| if self.keys.contains(&key) { 1.0 } else { 0.0 };
-            game.camera.update(
+            let colliders = space_native::camera::collect_entity_colliders(
+                &game.editor.entities,
+                game.runtime_frame.as_ref(),
+            );
+            game.camera.update_with_entities(
                 &game.world,
+                &colliders,
                 DVec3::new(
                     pressed(KeyCode::KeyD) - pressed(KeyCode::KeyA),
                     pressed(KeyCode::Space)

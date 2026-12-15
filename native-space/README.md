@@ -2,7 +2,7 @@
 
 Space 的 Rust 桌面客户端，当前使用 **winit + egui + 直接 Metal 渲染**，先面向 Apple Silicon macOS。当前按单机游戏运行：无需登录，世界、背包和编辑保存在本地；本阶段不接入联网服务。
 
-**这是可以运行、编辑和执行实体的第一阶段实现，尚未完成所有功能移植，也还不是纯 Rust 引擎。** 完整功能范围和缺口见 [MIGRATION.md](MIGRATION.md)。地形生成、实体物理和 AssemblyScript 执行目前通过独立 Node 进程复用现有引擎；窗口、GPU 渲染、网格生成、地形编辑、文件协议和本地存档由 Rust 实现。
+Space 的纯 Rust 单机桌面客户端，使用 **winit + egui + 直接 Metal 渲染** 面向 Apple Silicon macOS。离线游玩：无需登录、无需 Node 运行时；世界生成、体积远景 LOD、物理约束、AssemblyScript 离线编译（`JavaScriptCore.framework`）与 WASM 沙箱（`wasmi`）、本地背包与存档（含运行检查点）全部内置于 Rust 原生进程。详见 [MIGRATION.md](MIGRATION.md)。
 
 ## 启动
 
@@ -25,20 +25,20 @@ Space 的 Rust 桌面客户端，当前使用 **winit + egui + 直接 Metal 渲�
 
 阴影按输入精确缓存：静止和原地转头可以复用，相机位置、地形/实体几何、实体姿态、投影或远近遮罩变化时更新。可见列表与 UI 使用三帧独立 Metal 缓冲，GPU 完成后才覆写；未变化的列表在对应帧槽内免重复复制。每帧公共参数按绘制通道绑定一次。Apple GPU 上的 4× MSAA 临时附件使用片上 memoryless 存储，仍保留原分辨率和颜色/深度 resolve。
 
-脚本会安装隔离在 `.toolchain/` 中的 Rust 工具链、下载锁定的 Cargo 依赖、准备出生点地形，再构建和打开 `build/Space Native.app`。已有构建时可以直接打开该应用。
+脚本会安装隔离在 `.toolchain/` 中的 Rust 工具链、下载锁定的 Cargo 依赖，再构建和打开 `build/Space Native.app`。编译阶段会通过 `esbuild` 打包离线 AssemblyScript 编译器嵌入二进制中；**运行时不依赖 Node 或仓库源码**。
 
-依赖：Apple Silicon macOS、Xcode Command Line Tools、仓库已安装的 npm 依赖、Node（与 engine 要求一致：24.22.1 或 26.12.1 系列）、`protoc`。本机已用 Rust 1.99.1 和 Apple M1 Pro 构建验证。Metal 着色器在运行时编译，不需要完整 Xcode 的离线 Metal 编译器。
+编译依赖：Apple Silicon macOS、Xcode Command Line Tools、`protoc` 以及仓库已安装的 `node_modules/.bin/esbuild`（仅构建期使用）。本机已用 Rust 1.99.1 和 Apple M1 Pro 验证。Metal 着色器在运行时编译，不需要完整 Xcode。
 
-这是开发应用包，仍依赖当前仓库中的 `engine/`、Node 和生成数据，**不能把 `.app` 单独拷走当作发行包**。构建时记录 Node 的绝对位置，解决 Finder 缺少 shell PATH 的问题；运行时可通过 `SPACE_NODE` 覆盖。
+打包后的 `build/Space Native.app` 可以独立复制到任意位置或 `/Applications` 下运行；当未传 `--root=` 且在应用包内启动时，默认把世界与存档保存在 `~/Library/Application Support/EntropyDrop/SpaceNative`。
 
 ## 可以操作的功能
 
 - 三个现有世界的近处地形按需加载；标准方块、0.125 m 微方块、精确环面近场修正、体积远景、Ultra 灯光和材质。
-- 建造、擦除、涂色、取色、两角点矩形选区，复制、剪切、填充、删除、旋转复制的方块、地形撤销/重做。
-- 导入和导出 inventory v8 `.edpb`：BlockSet、Entity、Item、ColorSet；本地背包。
-- Assemble terrain selections in place with G into stopped, kinematic entities; C opens the entity under the crosshair. Assembly has atomic undo/redo. Place, copy, move, rotate and delete entities; edit component names, body configuration and scripts.
-- Run/Stop、共享引擎的地形/实体物理与约束、AssemblyScript 沙箱、编译错误和脚本日志、座位驾驶输入。几何在变化时上传，运行中更新组件矩阵。
-- 独立原生存档、自动保存、PNG 截图。保存的是地形编辑、构造态实体、背包和相机；尚未保存脚本变量和完整模拟检查点。
+- 纯 Rust 建造、擦除、涂色、取色，`Box`/`Cylinder`/`Sphere`/`Stairs`/`Line` 及连通选区边界轮廓，复制、剪切、填充、删除、旋转与原子撤销/重做。
+- 导入和导出 inventory v8 `.edpb`：BlockSet（含装饰与 212 材质）、Entity、Item、ColorSet；99 槽本地背包。
+- 本地装配与实体编辑：G 原地组装为停止态实体，C 编辑准星所指实体，Wrench 拖拽、旋转、启停、查看；Web 同参数行走碰撞（0.6×1.8 AABB、1.62 m 眼高、`<= 0.5 m` 台阶自动上台、移动实体搭载、安全下车）。
+- Run/Stop、纯 Rust 刚体/约束物理与 SAT 碰撞、`JavaScriptCore` + `wasmi` AssemblyScript 沙箱（燃料/时间/内存限制、实例复用、组件/世界交互、本地消息、座位驾驶）。
+- 独立原生存档、自动保存、PNG 截图：保存地形编辑、构造态与运行中实体检查点、背包和相机。
 
 简单体验：Backpack → **Load example entity** → 点击背包条目装备 → Enter 进入控制 → 左键放置 → Esc → Entities → 选择实体 → **Run physics & scripts**。示例含两个组件、铰链、座位、发光装饰和脚本。
 
@@ -67,7 +67,7 @@ sh native-space/tools/bootstrap-rust.sh --checks
 sh native-space/tools/check.sh
 ```
 
-检查包含 Rust 格式、Clippy、单元/集成测试、适配器 TypeScript 严格类型检查以及真实共享引擎的 Node 集成测试。测试覆盖跨语言 protobuf 字节、微格覆盖/撤销、接缝选区、原子粘贴、存档、Rust/Node IPC、刚体落地、脚本执行/错误和组件座位。
+检查纯 Rust 离线闭环：`cargo fmt --check`、`clippy --all-targets -- -D warnings` 与 70 项单元/集成测试（worldgen、distant LOD、protobuf、编辑撤销、physics/wasmi 模拟与检查点、行走碰撞、选区轮廓）。
 
 GPU 验证需要本机 Metal 访问权限：
 

@@ -435,6 +435,13 @@
   gap: 16px;
 }
 
+.settings-checkbox-row, .settings-checkbox-row input { cursor: pointer; }
+.settings-checkbox-row input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent-active);
+}
+
 .settings-label-group {
   display: flex;
   flex-direction: column;

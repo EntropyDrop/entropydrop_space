@@ -185,6 +185,12 @@ test('offline build isolates IndexedDB names, preference keys, and renders the 3
 
   const settingsMarkup = render(GlobalSettingsModal, { activeModal: 'settings' });
   assert.match(settingsMarkup, /OFFLINE WORLDS/);
+  assert.match(settingsMarkup, /Hide HUD for entities without code/);
+  assert.match(settingsMarkup, /type="checkbox" id="setting-hide-codeless-entity-hud"[^>]*checked/);
+  store.setHideCodelessEntityHud(false);
+  assert.equal(stored.get(`${OFFLINE_PREFERENCE_KEY_PREFIX}space_setting_hide_codeless_entity_hud`), 'false');
+  assert.equal(new SpaceUiStore().getSnapshot().hideCodelessEntityHud, false);
+  assert.equal(stored.has('space_setting_hide_codeless_entity_hud'), false);
   assert.match(settingsMarkup, /Aether Archipelago/);
   assert.match(settingsMarkup, /Nature/);
   assert.match(settingsMarkup, /Copper Metropolis/);

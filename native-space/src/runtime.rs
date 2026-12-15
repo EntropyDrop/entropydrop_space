@@ -1,39 +1,31 @@
-//! Temporary process boundary for the shared Space physics and script runtime.
-//! Rust owns the window, renderer, terrain editing and persistence. This adapter
-//! can be replaced by native simulation without changing the render interface.
+//! Pure-Rust in-process physics and AssemblyScript simulation boundary.
+
 use crate::{
     editor::PlacedEntity,
     geometry::Face,
     protocol,
+    simulation::physics::{EntityCheckpoint, SimEntityInput, SimStepInput, SimulationWorld},
     world::{Cell, World, color},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
+    collections::{BTreeMap, HashSet},
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    sync::Arc,
     thread,
-    time::Duration,
 };
 
-#[derive(Clone, Serialize)]
-pub struct EntityRequest {
-    id: String,
-    bytes: Vec<u8>,
-    position: [f64; 3],
-    rotation: [f64; 4],
-    running: bool,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Driver {
     pub id: String,
     pub component: String,
     pub seat: usize,
 }
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Click {
@@ -48,19 +40,7 @@ pub struct Click {
     pub point: [f64; 3],
     pub local_point: [f64; 3],
 }
-#[derive(Serialize)]
-pub struct Request {
-    pub epoch: u64,
-    pub chunks: Vec<[i32; 2]>,
-    pub edits: Vec<(Cell, u32)>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entities: Option<Vec<EntityRequest>>,
-    pub steps: usize,
-    pub down: Vec<String>,
-    pub clicks: Vec<Click>,
-    pub player: [f64; 3],
-    pub driver: Option<Driver>,
-}
+
 pub struct Input {
     pub steps: usize,
     pub down: Vec<String>,
@@ -68,7 +48,8 @@ pub struct Input {
     pub player: [f64; 3],
     pub driver: Option<Driver>,
 }
-#[derive(Debug, Deserialize)]
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Seat {
     #[serde(default, rename = "fixedOrientation")]
     pub fixed_orientation: bool,
@@ -76,7 +57,8 @@ pub struct Seat {
     pub position: [f64; 3],
     pub rotation: [f64; 4],
 }
-#[derive(Debug, Deserialize)]
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Decoration {
     pub id: String,
     #[serde(default)]
@@ -89,7 +71,8 @@ pub struct Decoration {
     #[serde(default, rename = "materialId")]
     pub material: u32,
 }
-#[derive(Debug, Deserialize)]
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Node {
     pub id: String,
     pub model: [f32; 16],
@@ -97,7 +80,8 @@ pub struct Node {
     pub decorations: Vec<Decoration>,
     pub seats: Vec<Seat>,
 }
-#[derive(Debug, Deserialize)]
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct EntityState {
     pub id: String,
     pub nodes: Vec<Node>,
@@ -108,123 +92,50 @@ pub struct EntityState {
     pub position: [f64; 3],
     pub velocity: [f64; 3],
 }
-#[derive(Debug, Deserialize)]
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Frame {
     pub epoch: u64,
     pub entities: Vec<EntityState>,
     pub mutations: Vec<(Cell, u32)>,
-}
-#[derive(Deserialize)]
-struct Envelope {
-    ok: bool,
-    error: Option<String>,
-    #[serde(flatten)]
-    frame: Option<Frame>,
+    #[serde(default)]
+    pub checkpoints: Vec<EntityCheckpoint>,
 }
 
-struct Process {
-    child: Child,
-    input: ChildStdin,
-    output: Receiver<Result<Vec<u8>>>,
-}
-impl Process {
-    fn start(world_dir: &Path) -> Result<Self> {
-        let mut child = crate::node_command()
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tools/runtime-worker.ts"
-            ))
-            .arg(format!("--world-dir={}", world_dir.display()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("Start shared entity simulation adapter")?;
-        let input = child.stdin.take().context("Runtime stdin")?;
-        let stdout = child.stdout.take().context("Runtime stdout")?;
-        let (tx, output) = bounded(1);
-        thread::Builder::new()
-            .name("space-runtime-output".into())
-            .spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let result = (|| -> Result<Vec<u8>> {
-                        let mut line = Vec::new();
-                        (&mut reader)
-                            .take(128 * 1024 * 1024 + 1)
-                            .read_until(b'\n', &mut line)?;
-                        ensure!(!line.is_empty(), "Entity runtime exited");
-                        ensure!(
-                            line.len() <= 128 * 1024 * 1024 && line.ends_with(b"\n"),
-                            "Runtime response exceeds limit"
-                        );
-                        Ok(line)
-                    })();
-                    let failed = result.is_err();
-                    if tx.send(result).is_err() || failed {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            child,
-            input,
-            output,
-        })
-    }
-    fn exchange(&mut self, request: &Request) -> Result<Frame> {
-        serde_json::to_writer(&mut self.input, request)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
-        let bytes = self
-            .output
-            .recv_timeout(Duration::from_secs(30))
-            .context("Entity runtime timed out; rendering remains independent")??;
-        let envelope: Envelope =
-            serde_json::from_slice(&bytes).context("Decode entity runtime reply")?;
-        ensure!(
-            envelope.ok,
-            "Entity runtime: {}",
-            envelope.error.unwrap_or_default()
-        );
-        envelope.frame.context("Entity runtime returned no frame")
-    }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+enum WorkerCommand {
+    Step(SimStepInput),
+    RestoreCheckpoints(Vec<EntityCheckpoint>),
 }
 
 pub struct Runtime {
-    requests: Sender<Request>,
+    requests: Sender<WorkerCommand>,
     pub responses: Receiver<Result<Frame>>,
     pub busy: bool,
     pub sent_edits: BTreeMap<Cell, u32>,
+    sent_chunks: HashSet<(i32, i32)>,
     sent_revision: Option<u64>,
 }
+
 impl Runtime {
     pub fn new(world_dir: &Path) -> Self {
-        let (requests, input) = bounded::<Request>(1);
+        let (requests, input) = bounded::<WorkerCommand>(4);
         let (output, responses) = bounded(1);
         let world_dir = world_dir.to_owned();
         thread::Builder::new()
             .name("space-simulation".into())
             .spawn(move || {
-                let mut process = None;
-                while let Ok(request) = input.recv() {
-                    let result = (|| {
-                        if process.is_none() {
-                            process = Some(Process::start(&world_dir)?);
+                let mut sim = SimulationWorld::new(&world_dir);
+                while let Ok(cmd) = input.recv() {
+                    match cmd {
+                        WorkerCommand::RestoreCheckpoints(cps) => {
+                            sim.restore_checkpoints(cps);
                         }
-                        process.as_mut().unwrap().exchange(&request)
-                    })();
-                    // A failed worker is discarded; the UI must explicitly restart
-                    // it and resend complete authored state, never partial deltas.
-                    let failed = result.is_err();
-                    if output.send(result).is_err() || failed {
-                        break;
+                        WorkerCommand::Step(step_input) => {
+                            let frame = sim.step(step_input);
+                            if output.send(Ok(frame)).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             })
@@ -234,9 +145,19 @@ impl Runtime {
             responses,
             busy: false,
             sent_edits: BTreeMap::new(),
+            sent_chunks: HashSet::new(),
             sent_revision: None,
         }
     }
+
+    pub fn restore_checkpoints(&mut self, checkpoints: Vec<EntityCheckpoint>) {
+        if !checkpoints.is_empty() {
+            let _ = self
+                .requests
+                .send(WorkerCommand::RestoreCheckpoints(checkpoints));
+        }
+    }
+
     pub fn submit(
         &mut self,
         world: &World,
@@ -251,17 +172,28 @@ impl Runtime {
             Some(
                 entities
                     .iter()
-                    .map(|e| -> Result<_> {
-                        Ok(EntityRequest {
-                            id: e.id.clone(),
-                            bytes: protocol::encode(&protocol::inventory::InventoryResource {
-                                schema_version: 8,
-                                content: Some(
-                                    protocol::inventory::inventory_resource::Content::Entity(
-                                        e.definition.clone(),
-                                    ),
+                    .map(|e| -> Result<SimEntityInput> {
+                        let encoded = protocol::encode(&protocol::inventory::InventoryResource {
+                            schema_version: 8,
+                            content: Some(
+                                protocol::inventory::inventory_resource::Content::Entity(
+                                    e.definition.clone(),
                                 ),
-                            })?,
+                            ),
+                        })?;
+                        let mut h = Sha256::new();
+                        h.update(&encoded);
+                        for v in e.position {
+                            h.update(v.to_le_bytes());
+                        }
+                        for v in e.rotation {
+                            h.update(v.to_le_bytes());
+                        }
+                        let signature: [u8; 32] = h.finalize().into();
+                        Ok(SimEntityInput {
+                            id: e.id.clone(),
+                            definition: e.definition.clone(),
+                            signature,
                             position: e.position,
                             rotation: e.rotation,
                             running: e.running,
@@ -272,16 +204,35 @@ impl Runtime {
         } else {
             None
         };
+
+        let mut chunk_updates = Vec::new();
+        for (&key, chunk) in &world.chunks {
+            if self.sent_chunks.insert(key) {
+                chunk_updates.push((key, Some(Arc::clone(chunk))));
+            }
+        }
+        let removed: Vec<(i32, i32)> = self
+            .sent_chunks
+            .iter()
+            .copied()
+            .filter(|k| !world.chunks.contains_key(k))
+            .collect();
+        for key in removed {
+            self.sent_chunks.remove(&key);
+            chunk_updates.push((key, None));
+        }
+
         let edits = world
             .edits
             .iter()
             .filter(|(c, v)| self.sent_edits.get(c) != Some(v))
             .map(|(c, v)| (*c, *v))
             .collect();
+
         self.requests
-            .try_send(Request {
+            .try_send(WorkerCommand::Step(SimStepInput {
                 epoch: revision,
-                chunks: world.chunks.keys().map(|k| [k.0, k.1]).collect(),
+                chunk_updates,
                 edits,
                 entities: definitions,
                 steps: input.steps,
@@ -289,7 +240,7 @@ impl Runtime {
                 clicks: input.clicks,
                 player: input.player,
                 driver: input.driver,
-            })
+            }))
             .context("Send entity runtime frame")?;
         self.sent_revision = Some(revision);
         self.sent_edits.clone_from(&world.edits);
@@ -340,9 +291,9 @@ pub fn voxel_faces(voxels: &[[f64; 6]]) -> Vec<Face> {
     }
     faces
 }
+
 pub fn decoration_mesh(d: &Decoration, parent: Mat4) -> (Vec<Face>, Mat4) {
     let mut faces = voxel_faces(&[[-0.5, -0.5, -0.5, 1.0, d.color as f64, d.material as f64]]);
-    // Decorations are centered cubes, not construction-grid voxels.
     for f in &mut faces {
         f.origin = Vec3::from_array(f.origin).to_array();
     }

@@ -262,7 +262,7 @@ function OnlineSpaceApiKeysSettings() {
 
 export function GlobalSettingsModal() {
   const state = useSpaceUiFields(
-    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'graphicsBenchmarkRecord', 'graphicsBenchmarkRunning', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
+    'activeModal', 'isAdmin', 'currentSkin', 'skinWarning', 'fov', 'perspective', 'cameraDistance', 'minimapEnabled', 'hideCodelessEntityHud', 'particlesEnabled', 'lightingQuality', 'shadowsEnabled', 'graphicsBenchmarkRecord', 'graphicsBenchmarkRunning', 'resolutionTargetFps', 'resolutionScale', 'resolutionPixelRatio', 'resolutionScaleMode', 'renderDistance', 'distantSurfaceEnabled', 'distantSurfaceCacheState', 'distantSurfaceSettings', 'worldProjection', 'world', 'musicEnabled', 'effectsEnabled', 'touchControlsPreference', 'touchMode'
   );
   const [tab, setTab] = React.useState<'character' | 'graphics' | 'sound' | 'api'>(() =>
     onlinePanelSettingsTab(typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('panel'))
@@ -461,6 +461,15 @@ export function GlobalSettingsModal() {
                   ))}
                 </div>
               </div>
+              <label className="settings-row settings-checkbox-row">
+                <span className="settings-label-group">
+                  <span className="settings-label" id="setting-hide-codeless-entity-hud-label">Hide HUD for entities without code</span>
+                  <span className="settings-desc" id="setting-hide-codeless-entity-hud-desc">Select an entity or aim the Wrench at it to see its name and actions.</span>
+                </span>
+                <input type="checkbox" id="setting-hide-codeless-entity-hud" checked={state.hideCodelessEntityHud}
+                  aria-labelledby="setting-hide-codeless-entity-hud-label" aria-describedby="setting-hide-codeless-entity-hud-desc"
+                  onChange={event => spaceUiStore.setHideCodelessEntityHud(event.currentTarget.checked)} />
+              </label>
               <div className="settings-row">
                 <div className="settings-label-group"><span className="settings-label">Screenshot</span><span className="settings-desc">Save the current view as a PNG without HUD, player arms, or tools</span></div>
                 <div className="settings-control-group">

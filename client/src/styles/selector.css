@@ -329,6 +329,15 @@
   white-space: nowrap;
 }
 
+.entity-nameplate.is-assembled {
+  padding-inline: 8px;
+  animation: entity-assembled 1.5s linear forwards;
+}
+@keyframes entity-assembled {
+  0%, 80% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
 .entity-nameplate-labels { display: flex; flex-direction: column; justify-content: center; gap: 1px; min-width: 20px; }
 .entity-nameplate-name { overflow: hidden; text-overflow: ellipsis; font-weight: 600; line-height: 22px; transform: translateY(1.5px); }
 .entity-nameplate-executor { overflow: hidden; text-overflow: ellipsis; color: #b7becb; font-size: 10px; line-height: 13px; }
@@ -374,6 +383,20 @@
   background: #f87171;
   box-shadow: 0 0 4px rgba(248, 113, 113, 0.4);
 }
+.entity-nameplate .entity-run-status.stopped.is-clickable .entity-status-dot {
+  width: 10px;
+  height: 11px;
+  flex-basis: 10px;
+  background: currentColor;
+  clip-path: polygon(10% 0, 100% 50%, 10% 100%);
+}
+.entity-nameplate .entity-run-status.stopped.is-clickable .entity-playback-icon {
+  color: #e2e8f0;
+  --entity-control-hover-background: rgba(60, 133, 39, .4);
+}
+.entity-nameplate .entity-run-status.running.is-clickable .entity-playback-icon {
+  --entity-control-hover-background: rgba(153, 27, 27, .4);
+}
 .entity-playback-icon.play { --entity-control-hover-background: rgba(60, 133, 39, 0.4); }
 .entity-playback-icon.stop { --entity-control-hover-background: rgba(153, 27, 27, 0.4); }
 .entity-run-status.waiting .entity-playback-icon { --entity-control-hover-background: rgba(161, 98, 7, 0.4); }
@@ -405,6 +428,15 @@
 }
 .entity-nameplates:not(.is-pointer-locked) .entity-menu-trigger:hover,
 .entity-nameplates .entity-menu-trigger.is-aimed { background: rgba(255, 255, 255, .32); box-shadow: 0 0 0 1px rgba(255, 255, 255, .6), 0 0 10px rgba(255, 255, 255, .2); }
+.entity-code-trigger.has-error {
+  flex-basis: auto;
+  padding-inline: 5px;
+  gap: 4px;
+  color: #ff9696;
+  background: rgba(153, 27, 27, .35);
+  font-size: 11px;
+}
+.entity-code-trigger:disabled { cursor: default; }
 .entity-nameplate.hammer-placement-hud {
   flex-direction: column;
   align-items: stretch;

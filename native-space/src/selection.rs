@@ -317,3 +317,125 @@ impl SelectionShape {
         (first, last)
     }
 }
+
+/// Extract merged exterior/crease wireframe segments for any discrete set of grid cells.
+pub fn boundary_segments(cells: &[IVec3], step: f64) -> Vec<[glam::DVec3; 2]> {
+    let set: std::collections::HashSet<IVec3> = cells.iter().copied().collect();
+    if set.is_empty() {
+        return Vec::new();
+    }
+    let has = |x: i32, y: i32, z: i32| set.contains(&IVec3::new(x, y, z));
+    let mut visited = std::collections::HashSet::<(u8, IVec3)>::new();
+    let mut grouped = std::collections::HashMap::<(u8, i32, i32), Vec<i32>>::new();
+
+    for &c in &set {
+        for axis in 0_u8..3 {
+            let (u, v) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            for du in 0..=1 {
+                for dv in 0..=1 {
+                    let mut p = c;
+                    p[u] += du;
+                    p[v] += dv;
+                    if !visited.insert((axis, p)) {
+                        continue;
+                    }
+                    let (c00, c10, c01, c11) = match axis {
+                        0 => (
+                            has(p.x, p.y - 1, p.z - 1),
+                            has(p.x, p.y, p.z - 1),
+                            has(p.x, p.y - 1, p.z),
+                            has(p.x, p.y, p.z),
+                        ),
+                        1 => (
+                            has(p.x - 1, p.y, p.z - 1),
+                            has(p.x, p.y, p.z - 1),
+                            has(p.x - 1, p.y, p.z),
+                            has(p.x, p.y, p.z),
+                        ),
+                        _ => (
+                            has(p.x - 1, p.y - 1, p.z),
+                            has(p.x, p.y - 1, p.z),
+                            has(p.x - 1, p.y, p.z),
+                            has(p.x, p.y, p.z),
+                        ),
+                    };
+                    if ((c00 != c10) != (c01 != c11)) || ((c00 != c01) != (c10 != c11)) {
+                        grouped
+                            .entry((axis, p[u], p[v]))
+                            .or_default()
+                            .push(p[axis as usize]);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((axis, pu, pv), mut coords) in grouped {
+        coords.sort_unstable();
+        coords.dedup();
+        let (u, v) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        let mut i = 0;
+        while i < coords.len() {
+            let start = coords[i];
+            let mut end = start + 1;
+            while i + 1 < coords.len() && coords[i + 1] == end {
+                i += 1;
+                end += 1;
+            }
+            let mut a = glam::DVec3::ZERO;
+            let mut b = glam::DVec3::ZERO;
+            a[u] = f64::from(pu) * step;
+            a[v] = f64::from(pv) * step;
+            a[axis as usize] = f64::from(start) * step;
+            b[u] = f64::from(pu) * step;
+            b[v] = f64::from(pv) * step;
+            b[axis as usize] = f64::from(end) * step;
+            out.push([a, b]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_segments_merge_boxes_and_preserve_non_box_creases() {
+        let single = boundary_segments(&[IVec3::ZERO], 1.0);
+        assert_eq!(single.len(), 12);
+
+        let box2 = SelectionShape::default()
+            .cells(IVec3::ZERO, IVec3::ONE, 64)
+            .unwrap();
+        assert_eq!(boundary_segments(&box2, 1.0).len(), 12);
+
+        let l_shape = vec![
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 0, 0),
+            IVec3::new(0, 1, 0),
+        ];
+        let l_segs = boundary_segments(&l_shape, 1.0);
+        assert!(l_segs.len() > 12, "L-shape must include inner step creases");
+
+        let stairs = SelectionShape {
+            shape: Shape::Stairs,
+            cylinder_axis: 1,
+            stairs: None,
+        }
+        .cells(IVec3::ZERO, IVec3::new(3, 3, 2), 1024)
+        .unwrap();
+        let stair_segs = boundary_segments(&stairs, 1.0);
+        assert!(stair_segs.len() > 12);
+    }
+}

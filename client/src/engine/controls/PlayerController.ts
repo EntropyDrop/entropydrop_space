@@ -2034,7 +2034,7 @@ export class PlayerController {
     }
   }
 
-  openCodeEditorForTarget(target = this.hoveredContraption) {
+  openCodeEditorForTarget(target = this.hoveredContraption, nodeId?: string) {
     if (this.touchMode) {
       this.ui?.showToast?.('Entity coding and the component editor are recommended on PC.', { tone: 'warning' });
       return false;
@@ -2049,7 +2049,7 @@ export class PlayerController {
     }
 
     this.contraptions.activeProgrammingContraption = target;
-    if (this.ui) this.ui.openCodeEditor(target);
+    if (this.ui) this.ui.openCodeEditor(target, nodeId);
     return true;
   }
 
@@ -5374,8 +5374,8 @@ export class PlayerController {
     const entity = this.hoveredContraptionHit?.contraption || this.hoveredContraption;
     if (!entity || !this.contraptions?.contraptions?.includes(entity)) return false;
     if (this.entityPlaybackPending) return true;
-    // Stopped entities keep ordinary Selector A/B clicks; only Wrench can start them.
-    if (isSelector && !this.isEntityRunning(entity)) return false;
+    // Let selection and lifting handle both taps when there is nothing to start.
+    if (!this.isEntityRunning(entity) && (isSelector || entity.hasRunnableScripts?.() === false)) return false;
     const time = Number.isFinite(e.timeStamp) ? e.timeStamp : performance.now();
     if (previous && previous.entity === entity && time >= previous.time && time - previous.time <= 350) {
       this.releaseWrenchGrab();
@@ -7343,6 +7343,7 @@ export class PlayerController {
   }
 
   private showAssemblyToast(contraption: Contraption) {
+    if (contraption.hasRunnableScripts?.() === false) contraption.flashAssemblyHighlight();
     const decorations = this.contraptions.lastAssemblyDecorations ?? { placed: 0, skipped: 0 };
     const bodyLabel = contraption.bodyType === BodyType.KINEMATIC ? 'kinematic contraption' : 'dynamic contraption';
     this.ui?.showToast?.(`${contraption.blocks.length} blocks assembled into a ${bodyLabel} · aim at it and press C to open the editor`
@@ -7604,6 +7605,12 @@ export class PlayerController {
     }
 
     if (this.hoveredContraption) {
+      const subtle = this.ui?.getSnapshot?.()?.hideCodelessEntityHud === true
+        && this.hoveredContraption.hasRunnableScripts?.() === false
+        && this.selectedBlockSelection?.contraption !== this.hoveredContraption
+        && this.selectedSubtree?.contraption !== this.hoveredContraption
+        && this.selectorRange?.contraption !== this.hoveredContraption
+        && this.contraptions.childSelection?.contraption !== this.hoveredContraption;
       if (this.isEntityActivelySimulating(this.hoveredContraption)
         || this.activeTool === SpecialTool.WRENCH || this.activeTool === SpecialTool.MODELING) {
         this.hoveredContraption.setHighlighted(false);
@@ -7612,9 +7619,8 @@ export class PlayerController {
         this.hoveredContraption.setHighlighted(true);
         this.hoveredContraption.clearFocusHighlight();
       } else if (this.activeTool === SpecialTool.SELECTOR || this.activeTool === SpecialTool.SUPER_GLUE) {
-        // Selector: do NOT highlight parent components (setHighlighted(false)).
-        // Only highlight the hovered component and all its subcomponents via setFocusHighlight!
-        this.hoveredContraption.setHighlighted(false);
+        // Selector outlines the hovered subtree, without its parent.
+        this.hoveredContraption.setHighlighted(false, subtle);
         if (this.hoveredContraptionHit) {
           const hitNodeId = this.hoveredContraptionHit.entityId ?? contraptionRootId(this.hoveredContraption);
           if (!this.contraptions.hasChildSelection() || this.contraptions.childSelection?.contraption !== this.hoveredContraption) {
@@ -7622,7 +7628,7 @@ export class PlayerController {
           }
         }
       } else {
-        this.hoveredContraption.setHighlighted(true);
+        this.hoveredContraption.setHighlighted(true, subtle);
         if (this.hoveredContraptionHit) {
           const hitNodeId = this.hoveredContraptionHit.entityId ?? contraptionRootId(this.hoveredContraption);
           if (!this.contraptions.hasChildSelection() || this.contraptions.childSelection?.contraption !== this.hoveredContraption) {

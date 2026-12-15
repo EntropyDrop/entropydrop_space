@@ -63,6 +63,20 @@ function fixture(t: test.TestContext, tool = SpecialTool.WRENCH) {
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
+test('empty scripts leave both wrench taps available for lifting until a child has code', async t => {
+  const f = fixture(t);
+  f.entity.setNodeScriptDraft('base', '  ');
+  f.down(1000); f.up(1050);
+  f.down(1150); f.up(1200); await settle();
+  assert.equal(f.controller.lastEntityPlaybackClick, null);
+  assert.deepEqual(f.actions, []);
+  assert.equal(f.scriptClicks(), 2);
+  f.entity.setNodeScriptDraft('wheel', 'ctx.log("wheel");');
+  f.down(2000); f.up(2050);
+  f.down(2150); f.up(2200); await settle();
+  assert.deepEqual(f.actions, ['start-scripts']);
+});
+
 test('two quick component taps start and stop the whole entity, and second mouseup preserves the result', async t => {
   const f = fixture(t);
   f.down(1000, f.entity, 'wheel'); f.up(1050);

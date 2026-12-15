@@ -120,7 +120,7 @@ test('UI consumes clicks first, suspended picking ignores clicks, and server rep
   controller.handleLeftClick();
   assert.equal(entity.pendingClickedBlocks.length, 0);
   controller.worldPickingSuspended = false;
-  controller.ui.tryToggleEntityPlaybackAtPointer = () => true;
+  controller.ui.tryActivateEntityNameplateAtPointer = () => true;
   controller.handleLeftClick();
   assert.equal(entity.pendingClickedBlocks.length, 0);
   controller.ui = {};

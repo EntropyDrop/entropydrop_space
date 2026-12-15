@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { executeBasicAction } from '@entropydrop/space-engine/actions/BasicActions.ts';
+import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
 import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
 
 const originalAnimationFrame = globalThis.requestAnimationFrame;
@@ -24,6 +25,79 @@ function fixture() {
   store.showToast = () => {};
   return { entity, store, compiled, saves: () => saves };
 }
+
+test('only authored code anywhere in the hierarchy keeps an idle HUD after assembly', async t => {
+  const { entity, store } = fixture();
+  t.after(() => entity.dispose());
+  const labels = () => store.getSnapshot().entityLabels;
+  assert.equal(labels().length, 0);
+  const controller = Object.assign(Object.create(PlayerController.prototype), {
+    contraptions: store.getSnapshot().contraptions, ui: store,
+  });
+  controller.showAssemblyToast(entity);
+  store.refresh();
+  assert.equal(labels()[0].brief, true);
+  assert.ok(entity.highlightBox.material.opacity > 0);
+  entity.assemblyHighlightUntil = performance.now() - 1;
+  entity.update(.01);
+  store.refresh();
+  assert.equal(entity.highlightBox.material.opacity, 0);
+  assert.equal(labels().length, 0);
+  assert.equal(await store.toggleEntityRun(entity), false);
+
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  } });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+  store.setHideCodelessEntityHud(false);
+  assert.equal(labels()[0].hasCode, false);
+  assert.equal(new SpaceUiStore().getSnapshot().hideCodelessEntityHud, false);
+  store.setHideCodelessEntityHud(true);
+  assert.equal(labels().length, 0);
+  assert.equal(new SpaceUiStore().getSnapshot().hideCodelessEntityHud, true);
+
+  store.openCodeEditor(entity, 'arm');
+  store.setScriptDraft('ctx.log("child");');
+  assert.equal(labels()[0].hasCode, true);
+  assert.equal(entity.getNodeScript('root'), '');
+  assert.equal(entity.getNodeScript('arm'), 'ctx.log("child");');
+  store.setScriptDraft('   ');
+  assert.equal(labels().length, 0);
+});
+
+test('pointer-locked Code opens the selected child and compile errors take priority over aim', async t => {
+  const { entity, store } = fixture();
+  t.after(() => entity.dispose());
+  const originalWindow = globalThis.window, originalDocument = globalThis.document;
+  t.after(() => { globalThis.window = originalWindow; globalThis.document = originalDocument; });
+  globalThis.window = { innerWidth: 800, innerHeight: 500 } as any;
+  globalThis.document = { elementFromPoint(x: number, y: number) {
+    assert.deepEqual([x, y], [400, 250]);
+    return { closest: () => ({ dataset: { entityCodeId: String(entity.publicId || entity.id) } }) };
+  } } as any;
+  const controller = { activeTool: SpecialTool.WRENCH, isLocked: true,
+    wrenchPivotTarget: { contraption: entity, nodeId: 'arm' },
+    contraptions: store.getSnapshot().contraptions, ui: store,
+    openCodeEditorForTarget: PlayerController.prototype.openCodeEditorForTarget };
+  (store as any).patch({ controller });
+  const clickCode = () => store.tryActivateEntityNameplateAtPointer({ clientX: 7, clientY: 9 });
+  assert.equal(clickCode(), true);
+  assert.equal(store.getSnapshot().selectedComponentNodeId, 'arm');
+  store.setScriptDraft('const invalid = ;');
+  await store.setGlobalPlayback('play');
+  store.closeAllModals();
+  controller.wrenchPivotTarget.nodeId = 'root';
+  assert.equal(store.getSnapshot().entityLabels[0].status.errorNodeId, 'arm');
+  assert.equal(clickCode(), true);
+  assert.equal(store.getSnapshot().selectedComponentNodeId, 'arm');
+  assert.equal(store.getSnapshot().scriptDraft, 'const invalid = ;');
+});
 
 test('empty component scripts stay empty through editor navigation, structure refresh and Start', async () => {
   const { entity, store, compiled } = fixture();

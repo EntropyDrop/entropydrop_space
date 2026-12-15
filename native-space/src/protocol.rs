@@ -20,12 +20,12 @@ pub fn validate(value: &inventory::InventoryResource) -> Result<()> {
     use inventory::inventory_resource::Content;
     ensure!(value.schema_version == 8, "Expected inventory schema v8");
     match value.content.as_ref() {
-        Some(Content::BlockSet(b)) => validate_voxels(&b.blocks),
+        Some(Content::BlockSet(b)) => validate_block_set(b),
         Some(Content::Entity(e)) => validate_entity(e),
         Some(Content::Item(i)) => {
             let mut count = i.block_set.as_ref().map_or(0, |b| b.blocks.len());
             if let Some(b) = &i.block_set {
-                validate_voxels(&b.blocks)?;
+                validate_block_set(b)?;
             }
             ensure!(i.entity_list.len() <= 1024, "Too many item entities");
             for e in &i.entity_list {
@@ -42,7 +42,7 @@ pub fn validate(value: &inventory::InventoryResource) -> Result<()> {
             );
             for e in &c.entries {
                 ensure!(
-                    e.material_id <= 101 && !e.stops.is_empty() && e.stops.len() <= 5,
+                    e.material_id <= 212 && !e.stops.is_empty() && e.stops.len() <= 5,
                     "Invalid palette entry"
                 );
                 let mut previous = 0;
@@ -65,7 +65,7 @@ pub fn validate_voxels(v: &[inventory::Voxel]) -> Result<()> {
     ensure!(v.len() <= MAX_VOXELS, "Too many voxels");
     for b in v {
         ensure!(
-            b.color_rgb <= 0xffffff && b.material_id <= 101,
+            b.color_rgb <= 0xffffff && b.material_id <= 212,
             "Invalid voxel material"
         );
         ensure!(
@@ -78,6 +78,43 @@ pub fn validate_voxels(v: &[inventory::Voxel]) -> Result<()> {
             !b.is_micro || (b.micro_x < 8 && b.micro_y < 8 && b.micro_z < 8),
             "Invalid micro offset"
         );
+    }
+    Ok(())
+}
+pub fn validate_block_set(b: &inventory::BlockSet) -> Result<()> {
+    validate_voxels(&b.blocks)?;
+    ensure!(
+        b.decorations.len() <= 4096,
+        "Too many block set decorations"
+    );
+    let anchors: HashSet<(i32, i32, i32)> = b
+        .blocks
+        .iter()
+        .filter(|v| !v.is_micro)
+        .map(|v| (v.dx, v.dy, v.dz))
+        .collect();
+    for d in &b.decorations {
+        ensure!(
+            anchors.contains(&(d.dx, d.dy, d.dz)),
+            "BlockSet decoration anchor missing standard voxel"
+        );
+        ensure!(
+            d.color_rgb <= 0xffffff && d.material_id <= 212,
+            "Invalid block set decoration material"
+        );
+        if let Some(p) = &d.position {
+            validate_vector(p, 16.0)?;
+        }
+        if let Some(q) = &d.rotation {
+            validate_quaternion(q)?;
+        }
+        if let Some(s) = &d.scale {
+            validate_vector(s, 16.0)?;
+            ensure!(
+                s.x > 0.0 && s.y > 0.0 && s.z > 0.0,
+                "Invalid decoration scale"
+            );
+        }
     }
     Ok(())
 }
@@ -158,7 +195,7 @@ pub fn validate_entity(e: &inventory::Entity) -> Result<()> {
                 "Invalid decoration id"
             );
             ensure!(
-                d.color_rgb <= 0xffffff && d.material_id <= 101,
+                d.color_rgb <= 0xffffff && d.material_id <= 212,
                 "Invalid decoration material"
             );
             if let Some(p) = &d.position {
@@ -386,13 +423,84 @@ pub fn canonicalize(value: &mut inventory::InventoryResource) {
             }
         }
     }
+    fn block_set(b: &mut inventory::BlockSet) {
+        voxels(&mut b.blocks);
+        for d in &mut b.decorations {
+            vector(&mut d.position);
+            vector(&mut d.scale);
+            quaternion(&mut d.rotation, true);
+            if d.position
+                .as_ref()
+                .is_some_and(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0)
+            {
+                d.position = None;
+            }
+            if d.scale
+                .as_ref()
+                .is_some_and(|s| s.x == 1.0 && s.y == 1.0 && s.z == 1.0)
+            {
+                d.scale = None;
+            }
+            if identity(&d.rotation) {
+                d.rotation = None;
+            }
+        }
+        b.decorations.sort_by(|a, b| {
+            let pa = a
+                .position
+                .as_ref()
+                .map_or([0.0, 0.0, 0.0], |p| [p.x, p.y, p.z]);
+            let pb = b
+                .position
+                .as_ref()
+                .map_or([0.0, 0.0, 0.0], |p| [p.x, p.y, p.z]);
+            let ra = a
+                .rotation
+                .as_ref()
+                .map_or([0.0, 0.0, 0.0, 1.0], |q| [q.x, q.y, q.z, q.w]);
+            let rb = b
+                .rotation
+                .as_ref()
+                .map_or([0.0, 0.0, 0.0, 1.0], |q| [q.x, q.y, q.z, q.w]);
+            let sa = a
+                .scale
+                .as_ref()
+                .map_or([1.0, 1.0, 1.0], |s| [s.x, s.y, s.z]);
+            let sb = b
+                .scale
+                .as_ref()
+                .map_or([1.0, 1.0, 1.0], |s| [s.x, s.y, s.z]);
+            (a.dx, a.dy, a.dz)
+                .cmp(&(b.dx, b.dy, b.dz))
+                .then_with(|| {
+                    pa[0]
+                        .total_cmp(&pb[0])
+                        .then_with(|| pa[1].total_cmp(&pb[1]))
+                        .then_with(|| pa[2].total_cmp(&pb[2]))
+                })
+                .then_with(|| {
+                    ra[0]
+                        .total_cmp(&rb[0])
+                        .then_with(|| ra[1].total_cmp(&rb[1]))
+                        .then_with(|| ra[2].total_cmp(&rb[2]))
+                        .then_with(|| ra[3].total_cmp(&rb[3]))
+                })
+                .then_with(|| {
+                    sa[0]
+                        .total_cmp(&sb[0])
+                        .then_with(|| sa[1].total_cmp(&sb[1]))
+                        .then_with(|| sa[2].total_cmp(&sb[2]))
+                })
+                .then_with(|| (a.color_rgb, a.material_id).cmp(&(b.color_rgb, b.material_id)))
+        });
+    }
     use inventory::inventory_resource::Content;
     match &mut value.content {
-        Some(Content::BlockSet(b)) => voxels(&mut b.blocks),
+        Some(Content::BlockSet(b)) => block_set(b),
         Some(Content::Entity(e)) => entity(e),
         Some(Content::Item(i)) => {
             if let Some(b) = &mut i.block_set {
-                voxels(&mut b.blocks);
+                block_set(b);
             }
             for e in &mut i.entity_list {
                 if let Some(root) = &mut e.root {
@@ -449,9 +557,64 @@ mod tests {
                         color_rgb: 0,
                         ..Default::default()
                     }],
+                    decorations: Vec::new(),
                 },
             )),
         };
         assert_eq!(decode(&encode(&value).unwrap()).unwrap(), value);
+    }
+    #[test]
+    fn validates_and_canonicalizes_block_set_decorations_and_materials() {
+        let mut res = inventory::InventoryResource {
+            schema_version: 8,
+            content: Some(inventory::inventory_resource::Content::BlockSet(
+                inventory::BlockSet {
+                    name: "decorated".into(),
+                    blocks: vec![inventory::Voxel {
+                        dx: 1,
+                        dy: 2,
+                        dz: 3,
+                        color_rgb: 0xabcdef,
+                        material_id: 209,
+                        ..Default::default()
+                    }],
+                    decorations: vec![inventory::AnchoredDecoration {
+                        dx: 1,
+                        dy: 2,
+                        dz: 3,
+                        position: Some(inventory::Vector3 {
+                            x: -0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        }),
+                        rotation: Some(inventory::Quaternion {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: -1.0,
+                        }),
+                        scale: Some(inventory::Vector3 {
+                            x: 1.0,
+                            y: 1.0,
+                            z: 1.0,
+                        }),
+                        color_rgb: 0xffaa00,
+                        material_id: 151,
+                    }],
+                },
+            )),
+        };
+        let bytes = encode(&res).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        let Some(inventory::inventory_resource::Content::BlockSet(b)) = decoded.content else {
+            panic!("expected block set");
+        };
+        assert!(b.decorations[0].position.is_none());
+        assert!(b.decorations[0].rotation.is_none());
+        assert!(b.decorations[0].scale.is_none());
+        if let Some(inventory::inventory_resource::Content::BlockSet(ref mut b)) = res.content {
+            b.decorations[0].dx = 99;
+        }
+        assert!(validate(&res).is_err());
     }
 }

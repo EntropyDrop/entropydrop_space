@@ -8,6 +8,5 @@ world=aether-archipelago
 for argument in "$@"; do
   case "$argument" in --world=*) world=${argument#--world=} ;; esac
 done
-node "$NATIVE_SPACE_ROOT/tools/terrain.ts" "--world=$world" --radius=4
 sh "$NATIVE_SPACE_ROOT/tools/bundle.sh"
 open "$NATIVE_SPACE_ROOT/build/Space Native.app" --args "$@"

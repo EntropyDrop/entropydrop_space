@@ -55,6 +55,7 @@ fn resource(name: &str) -> pb::InventoryResource {
         content: Some(pb::inventory_resource::Content::BlockSet(pb::BlockSet {
             name: name.into(),
             blocks: component("block").blocks,
+            decorations: Vec::new(),
         })),
     }
 }
@@ -588,6 +589,7 @@ fn script_shortcuts_match_web_and_attached_items_undo_atomically() {
                 color_rgb: 0xffffff,
                 ..Default::default()
             }],
+            decorations: Vec::new(),
         })),
     };
     editor

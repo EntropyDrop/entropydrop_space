@@ -13,7 +13,7 @@ import { spacePreferenceKey } from '../../bootstrap/SpaceStorageNamespace.ts';
 // Keep the existing key. Payload versions are validated separately, and
 // fully configured users keep their choices until they request another test.
 export const GRAPHICS_BENCHMARK_STORAGE_KEY = 'space_graphics_benchmark_v1';
-export const GRAPHICS_BENCHMARK_VERSION = 2;
+export const GRAPHICS_BENCHMARK_VERSION = 3;
 
 export const GRAPHICS_SETTING_STORAGE_KEYS = Object.freeze({
   lightingQuality: LIGHTING_QUALITY_SETTING_KEY,
@@ -128,14 +128,20 @@ const MAX_DEVICE_PIXEL_RATIO = 2;
 const GPU_TARGET_SIZE = 768;
 const GPU_QUAD_INSTANCES = 2048;
 const GPU_TERRAIN_FACES = 256 * 256 * 4;
-const GPU_TIMEOUT_MS = 1200;
+const GPU_TIMEOUT_MS = 1500;
 const GPU_MAX_BATCH_PASSES = 32;
+const GPU_QUERY_PAIRS = 3;
+const GPU_QUERY_COUNT = GPU_QUERY_PAIRS * 2;
 const GPU_TARGET_BATCH_MS = 15;
 const GPU_MAX_TOTAL_MS = 280;
+const GPU_MAX_WALL_MS = 1000;
 // Even at the smallest mobile viewport a 28 ms fill pass scores below
 // Medium, including the maximum CPU contribution to the composite score.
 const GPU_SLOW_PROBE_MS = 28;
 const GPU_BYTES_PER_ROW_ALIGNMENT = 256;
+// A quarter-million unculled back-to-front torus-bent quads take ~2.5-4x longer
+// than the 2,048-quad HDR shading pass on balanced desktop and Apple Silicon GPUs.
+const GEOMETRY_PASS_SCORE_SCALE = 0.4;
 
 const CPU_CHUNK_EDGE = 16;
 const CPU_CELL_COUNT = CPU_CHUNK_EDGE * CPU_CHUNK_EDGE * CPU_CHUNK_EDGE;
@@ -338,9 +344,108 @@ export function hasAllGraphicsPreferencesSaved(
   }
 }
 
+export function hasStaleBenchmarkRecord(
+  storage: BenchmarkStorageLike | null = resolveDefaultStorage(),
+): boolean {
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(spacePreferenceKey(GRAPHICS_BENCHMARK_STORAGE_KEY));
+    if (raw === null) return false;
+    return readStoredBenchmarkRecord(storage) === null;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * First-entry gate: returns true only when no completed benchmark record exists
- * and at least one graphics rendering setting has not been explicitly saved yet.
+ * Identifies saved graphics preference keys that still match an outdated
+ * auto-benchmark preset so recalibration upgrades old miscalibrated defaults
+ * without clobbering settings the user subsequently customized by hand.
+ */
+export function staleBenchmarkOwnedKeys(
+  storage: BenchmarkStorageLike | null = resolveDefaultStorage(),
+  fallbackDeviceClass: DeviceClass = 'desktop',
+): ReadonlySet<string> {
+  const owned = new Set<string>();
+  if (!storage || !hasStaleBenchmarkRecord(storage)) return owned;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const raw = storage.getItem(spacePreferenceKey(GRAPHICS_BENCHMARK_STORAGE_KEY));
+    const candidate = raw ? JSON.parse(raw) : null;
+    if (candidate && typeof candidate === 'object') parsed = candidate as Record<string, unknown>;
+  } catch {
+    return owned;
+  }
+  if (!parsed || !VALID_TIERS.includes(parsed.tier as PerformanceTier)) return owned;
+  const oldTier = parsed.tier as PerformanceTier;
+  const oldTerrainTier = VALID_TIERS.includes(parsed.terrainTier as PerformanceTier)
+    ? (parsed.terrainTier as PerformanceTier)
+    : oldTier;
+  const oldDevice = VALID_DEVICE_CLASSES.includes(parsed.deviceClass as DeviceClass)
+    ? (parsed.deviceClass as DeviceClass)
+    : fallbackDeviceClass;
+
+  const read = (key: string): string | null => {
+    try {
+      return storage.getItem(spacePreferenceKey(key));
+    } catch {
+      return null;
+    }
+  };
+
+  const expectedLighting = oldDevice === 'mobile'
+    ? ({ low: 'low', medium: 'medium', high: 'medium', ultra: 'high' } as const)[oldTier]
+    : oldTier;
+  if (read(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality) === expectedLighting) {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.lightingQuality);
+  }
+  if (read(GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled) === String(oldTier === 'high' || oldTier === 'ultra')) {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.shadowsEnabled);
+  }
+  if (read(GRAPHICS_SETTING_STORAGE_KEYS.particlesEnabled) === String(oldTier !== 'low')) {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.particlesEnabled);
+  }
+  const savedScale = read(GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale);
+  const autoScales = oldTier === 'low'
+    ? (Number(parsed.geometryPassMs) > 0 ? ['0.25', '0.5', '1'] : ['0.25', '0.5'])
+    : oldTier === 'medium' || oldDevice === 'mobile'
+      ? ['0.5', '1']
+      : ['1'];
+  if (savedScale !== null && autoScales.includes(savedScale)) {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.resolutionScale);
+  }
+  if (read(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance) === String(TERRAIN_PRESETS[oldDevice][oldTerrainTier].radius)) {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.renderDistance);
+  }
+  if (read(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled) === 'true') {
+    owned.add(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceEnabled);
+  }
+  const savedDistant = read(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings);
+  if (savedDistant) {
+    try {
+      const distant = JSON.parse(savedDistant) as Partial<DistantSurfaceSettings>;
+      const presetTerrain = TERRAIN_PRESETS[oldDevice][oldTerrainTier];
+      const expectedAreas = oldDevice === 'desktop' && oldTerrainTier === 'medium'
+        ? [64, 80]
+        : [presetTerrain.area];
+      if (
+        typeof distant?.subdivisionSizePx2 === 'number'
+        && expectedAreas.includes(distant.subdivisionSizePx2)
+        && distant?.geometryBudgetMiB === presetTerrain.geometry
+      ) {
+        owned.add(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings);
+      }
+    } catch {
+      owned.add(GRAPHICS_SETTING_STORAGE_KEYS.distantSurfaceSettings);
+    }
+  }
+  return owned;
+}
+
+/**
+ * First-entry gate: returns true when an older/corrupt benchmark record needs
+ * recalibration, or when no completed benchmark record exists and at least one
+ * graphics rendering setting has not been explicitly saved yet.
  * Second and subsequent game entries skip the benchmark completely.
  */
 export function needsFirstEntryGraphicsBenchmark(
@@ -348,6 +453,7 @@ export function needsFirstEntryGraphicsBenchmark(
 ): boolean {
   if (!storage) return true;
   if (readStoredBenchmarkRecord(storage) !== null) return false;
+  if (hasStaleBenchmarkRecord(storage)) return true;
   if (hasAllGraphicsPreferencesSaved(storage)) return false;
   return true;
 }
@@ -659,8 +765,8 @@ export async function measureWebGpuPerformance(
     });
 
     if (device.features?.has('timestamp-query') && device.createQuerySet) {
-      query = device.createQuerySet({ type: 'timestamp', count: 2 });
-      resolve = device.createBuffer({ label: 'Space.PerfBench.Resolve', size: 16,
+      query = device.createQuerySet({ type: 'timestamp', count: GPU_QUERY_COUNT });
+      resolve = device.createBuffer({ label: 'Space.PerfBench.Resolve', size: GPU_QUERY_COUNT * 8,
         usage: BufferUsage.QUERY_RESOLVE | BufferUsage.COPY_SRC });
     }
     const uniformInit = new Float32Array(uniformBytes / 4);
@@ -690,112 +796,267 @@ export async function measureWebGpuPerformance(
 
     const colorView = colorTexture.createView();
     const depthView = depthTexture.createView();
+    let gpuWorkMs = 0;
 
-    const runBatch = async (passCount: number, terrain: boolean) => {
+    interface SubmissionResult {
+      readonly wallMs: number;
+      readonly gpuBatchMs: number[];
+      readonly clockActive: boolean;
+      readonly count: number;
+    }
+
+    const runSubmission = async (
+      passCount: number,
+      terrain: boolean,
+      batchCount = 1,
+      useTimestamps = Boolean(query && resolve),
+    ): Promise<SubmissionResult | null> => {
       if (!isVisible()) return null;
       const count = Math.max(1, Math.min(GPU_MAX_BATCH_PASSES, passCount));
+      const batches = Math.max(1, Math.min(GPU_QUERY_PAIRS, batchCount));
+      const recordTs = Boolean(useTimestamps && query && resolve);
       pushScope('validation');
       const encoder = device.createCommandEncoder({ label: 'Space.PerfBench.Encoder' });
-      for (let i = 0; i < count; i++) {
-        const pass = encoder.beginRenderPass({
-          timestampWrites: query && (i === 0 || i === count - 1) ? {
-            querySet: query,
-            beginningOfPassWriteIndex: i === 0 ? 0 : undefined,
-            endOfPassWriteIndex: i === count - 1 ? 1 : undefined,
-          } : undefined,
-          colorAttachments: [{
-            view: colorView,
-            clearValue: { r: 0.08, g: 0.12, b: 0.18, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          }],
-          depthStencilAttachment: {
-            view: depthView,
-            depthClearValue: 1,
-            depthLoadOp: 'clear',
-            depthStoreOp: 'discard',
-          },
-        });
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, bindGroup, [(i + (terrain ? GPU_MAX_BATCH_PASSES : 0)) * stride]);
-        pass.draw(6, terrain ? GPU_TERRAIN_FACES : GPU_QUAD_INSTANCES, 0, 0);
-        pass.end();
+      for (let b = 0; b < batches; b++) {
+        for (let i = 0; i < count; i++) {
+          const writeBegin = recordTs && i === 0 ? b * 2 : undefined;
+          const writeEnd = recordTs && i === count - 1 ? b * 2 + 1 : undefined;
+          const pass = encoder.beginRenderPass({
+            timestampWrites: query && (writeBegin !== undefined || writeEnd !== undefined) ? {
+              querySet: query,
+              beginningOfPassWriteIndex: writeBegin,
+              endOfPassWriteIndex: writeEnd,
+            } : undefined,
+            colorAttachments: [{
+              view: colorView,
+              clearValue: { r: 0.08, g: 0.12, b: 0.18, a: 1 },
+              loadOp: 'clear',
+              storeOp: 'store',
+            }],
+            depthStencilAttachment: {
+              view: depthView,
+              depthClearValue: 1,
+              depthLoadOp: 'clear',
+              depthStoreOp: 'discard',
+            },
+          });
+          pass.setPipeline(pipeline);
+          const slot = ((b * count + i) % GPU_MAX_BATCH_PASSES) + (terrain ? GPU_MAX_BATCH_PASSES : 0);
+          pass.setBindGroup(0, bindGroup, [slot * stride]);
+          pass.draw(6, terrain ? GPU_TERRAIN_FACES : GPU_QUAD_INSTANCES, 0, 0);
+          pass.end();
+        }
       }
-      // Force tile-based mobile GPUs to complete color output before synchronization.
+      // Force tile-based GPUs to complete color output before synchronization.
       encoder.copyTextureToBuffer(
         { texture: colorTexture, origin: [GPU_TARGET_SIZE >> 1, GPU_TARGET_SIZE >> 1, 0] },
         { buffer: readbackBuffer, bytesPerRow: GPU_BYTES_PER_ROW_ALIGNMENT, rowsPerImage: 1 },
         [1, 1, 1],
       );
-      if (query && resolve) {
-        encoder.resolveQuerySet(query, 0, 2, resolve, 0);
+      if (recordTs && query && resolve) {
+        encoder.resolveQuerySet(query, 0, batches * 2, resolve, 0);
         // One RGBA16F pixel occupies bytes 0..7. Reuse the aligned readback.
-        encoder.copyBufferToBuffer(resolve, 0, readbackBuffer, 8, 16);
+        encoder.copyBufferToBuffer(resolve, 0, readbackBuffer, 8, batches * 16);
       }
       const commandBuffer = encoder.finish();
       const startedAt = now();
       device.queue.submit([commandBuffer]);
       const validationPromise = popScope();
-      let gpuMs = 0;
+      let gpuBatchMs: number[] = [];
+      let clockActive = false;
       if (typeof readbackBuffer.mapAsync === 'function') {
         // mapAsync already waits for this command buffer. A separate queue
         // drain includes other work and adds an unnecessary browser round trip.
         await bounded(readbackBuffer.mapAsync(MapMode.READ));
-        if (query) {
-          const times = new BigUint64Array(readbackBuffer.getMappedRange(8, 16));
-          if (times[1] > times[0]) gpuMs = Number(times[1] - times[0]) / 1e6;
+        if (recordTs && query) {
+          const times = new BigUint64Array(readbackBuffer.getMappedRange(8, batches * 16));
+          for (let b = 0; b < batches; b++) {
+            const t0 = times[b * 2];
+            const t1 = times[b * 2 + 1];
+            if (t0 > 0n || t1 > 0n) clockActive = true;
+            if (t1 > t0) gpuBatchMs.push(Number(t1 - t0) / 1e6);
+            else if (t1 === t0 && t0 > 0n) gpuBatchMs.push(0.05);
+            else gpuBatchMs.push(0);
+          }
         }
         readbackBuffer.unmap();
       } else if (device.queue.onSubmittedWorkDone) await bounded(device.queue.onSubmittedWorkDone());
       else return null;
       const wallMs = now() - startedAt;
-      // A single warm-up or sizing pass can finish within one clock tick.
-      // Only the timed batches below need a positive duration.
       if (await bounded(validationPromise) || !isVisible() || !Number.isFinite(wallMs) || wallMs < 0) return null;
-      return { wallMs, gpuMs: gpuMs <= wallMs + 1 ? gpuMs : 0 };
+      if (gpuBatchMs.length > 0) {
+        const totalGpuMs = gpuBatchMs.reduce((sum, ms) => sum + ms, 0);
+        const plausibleWallLimit = Math.max(wallMs + 20, wallMs * 1.25);
+        if (totalGpuMs > plausibleWallLimit || gpuBatchMs.some(ms => !Number.isFinite(ms) || ms >= GPU_TIMEOUT_MS)) {
+          gpuBatchMs = [];
+          clockActive = false;
+        } else {
+          gpuWorkMs += totalGpuMs;
+        }
+      }
+      return { wallMs, gpuBatchMs, clockActive, count };
     };
 
     const started = now();
-    const sample = async (terrain: boolean) => {
-      if (!await runBatch(1, terrain)) return null; // cold pipeline and frequency warm-up
-      await bounded(yieldToMain());
-      const probe = await runBatch(1, terrain);
+    const withinBudget = () => gpuWorkMs < GPU_MAX_TOTAL_MS && now() - started < GPU_MAX_WALL_MS;
+
+    // Differential queue timing cancels fixed per-readback IPC / polling latency
+    // (such as Safari queue waits or Firefox ~80-100 ms buffer-map timers) when
+    // hardware timestamp queries are unavailable or zeroed.
+    const sampleQueue = async (
+      terrain: boolean,
+      initialProbe?: SubmissionResult | null,
+    ): Promise<{ mode: 'queue'; samples: number[] } | null> => {
+      let probe = initialProbe ?? await runSubmission(1, terrain, 1, false);
       if (!probe) return null;
-      const count = probe.wallMs >= GPU_SLOW_PROBE_MS ? 1
-        : Math.min(GPU_MAX_BATCH_PASSES, Math.max(2, Math.round(GPU_TARGET_BATCH_MS / Math.max(.4, probe.wallMs))));
-      const rows = count === 1 ? [probe] : [];
-      let limit = count === 1 ? 2 : 3;
-      while (rows.length < limit && (!rows.length || now() - started < GPU_MAX_TOTAL_MS)) {
+      gpuWorkMs += Math.min(probe.wallMs, GPU_SLOW_PROBE_MS);
+
+      let hiCount: number;
+      let initialSample: number | null = null;
+      if (probe.wallMs >= GPU_SLOW_PROBE_MS) {
         await bounded(yieldToMain());
-        const row = await runBatch(count, terrain);
-        if (!row) return null;
-        rows.push(row);
-        // Cold GPUs may still be raising their clock speed. Take at most
-        // two extra batches when the first three disagree by over 20%.
-        if (rows.length === 3) {
-          const useGpu = rows.every(r => r.gpuMs > 0);
-          const times = rows.map(r => useGpu ? r.gpuMs : r.wallMs);
-          if (Math.max(...times) > Math.min(...times) * 1.2) limit = 5;
+        const probe2 = await runSubmission(2, terrain, 1, false);
+        if (!probe2) return null;
+        const delta = probe2.wallMs - probe.wallMs;
+        gpuWorkMs += Math.max(0, Math.min(delta, GPU_SLOW_PROBE_MS * 2));
+        if (delta >= GPU_SLOW_PROBE_MS * 0.5) {
+          return { mode: 'queue', samples: [probe.wallMs, delta] };
+        }
+        const estPassMs = delta > 0 ? delta : 0.8;
+        hiCount = Math.min(GPU_MAX_BATCH_PASSES, Math.max(8, Math.round(GPU_TARGET_BATCH_MS / Math.max(0.4, estPassMs))));
+      } else if (probe.wallMs >= 4) {
+        await bounded(yieldToMain());
+        const cal = await runSubmission(4, terrain, 1, false);
+        if (!cal) return null;
+        const deltaPerPass = (cal.wallMs - probe.wallMs) / 3;
+        gpuWorkMs += Math.max(0, cal.wallMs - probe.wallMs);
+        const estPassMs = deltaPerPass > 0 ? deltaPerPass : 0.6;
+        hiCount = Math.min(GPU_MAX_BATCH_PASSES, Math.max(4, Math.round(GPU_TARGET_BATCH_MS / Math.max(0.4, estPassMs))));
+        if (hiCount === 4 && deltaPerPass > 0) initialSample = deltaPerPass;
+      } else {
+        hiCount = Math.min(GPU_MAX_BATCH_PASSES, Math.max(2, Math.round(GPU_TARGET_BATCH_MS / Math.max(0.4, probe.wallMs))));
+      }
+
+      const diffPassMs = (lowMs: number, highMs: number, n: number): number => (
+        lowMs > 0 ? (highMs - lowMs) / (n - 1) : highMs / n
+      );
+
+      const samples: number[] = initialSample !== null ? [initialSample] : [];
+      let limit = 3;
+      let pairIndex = 0;
+      while (samples.length < limit && (!samples.length || withinBudget())) {
+        let lowMs = probe.wallMs;
+        if (pairIndex > 0 && probe.wallMs >= 4) {
+          await bounded(yieldToMain());
+          const low = await runSubmission(1, terrain, 1, false);
+          if (!low) return null;
+          lowMs = low.wallMs;
+        }
+        await bounded(yieldToMain());
+        const high = await runSubmission(hiCount, terrain, 1, false);
+        if (!high) return null;
+        pairIndex++;
+        // Refresh the 1-pass baseline if GPU frequency boosted below the initial probe.
+        if (probe.wallMs > 0 && probe.wallMs < 4 && high.wallMs / hiCount < lowMs * 0.85) {
+          await bounded(yieldToMain());
+          const refreshedLow = await runSubmission(1, terrain, 1, false);
+          if (!refreshedLow) return null;
+          probe = refreshedLow;
+          lowMs = refreshedLow.wallMs;
+        }
+        const passMs = diffPassMs(lowMs, high.wallMs, hiCount);
+        if (passMs > 0) gpuWorkMs += passMs * hiCount;
+        samples.push(passMs);
+        if (samples.length === 3 && samples.every(ms => ms > 0)) {
+          if (Math.max(...samples) > Math.min(...samples) * 1.2) limit = 5;
         }
       }
-      return rows.map(row => ({ wall: row.wallMs / count, gpu: row.gpuMs / count }));
+      const validSamples = samples.filter(ms => Number.isFinite(ms) && ms > 0);
+      if (validSamples.length === 0 || median(samples) <= 0) return null;
+      return { mode: 'queue', samples: validSamples };
     };
-    const color = await sample(false);
+
+    const sampleTimestamp = async (
+      terrain: boolean,
+    ): Promise<{ mode: 'timestamp' | 'queue'; samples: number[] } | null> => {
+      const probe = await runSubmission(1, terrain, 1, true);
+      if (!probe) return null;
+      const probeGpuMs = probe.gpuBatchMs[0] ?? 0;
+      if (!probe.clockActive || !(probeGpuMs > 0)) {
+        return sampleQueue(terrain, probe);
+      }
+      if (probeGpuMs >= GPU_SLOW_PROBE_MS) {
+        await bounded(yieldToMain());
+        const verify = await runSubmission(1, terrain, 1, true);
+        if (!verify || !(verify.gpuBatchMs[0] > 0)) return null;
+        return { mode: 'timestamp', samples: [probeGpuMs, verify.gpuBatchMs[0]] };
+      }
+      const count = Math.min(
+        GPU_MAX_BATCH_PASSES,
+        Math.max(2, Math.round(GPU_TARGET_BATCH_MS / Math.max(0.4, probeGpuMs))),
+      );
+      await bounded(yieldToMain());
+      // Record three back-to-back timed batches in one submission so GPU clocks
+      // stay active and slow mapAsync browsers only wait for a single readback.
+      const main = await runSubmission(count, terrain, GPU_QUERY_PAIRS, true);
+      if (!main || main.gpuBatchMs.length < GPU_QUERY_PAIRS || main.gpuBatchMs.some(ms => !(ms > 0))) {
+        return null;
+      }
+      const samples = main.gpuBatchMs.map(ms => ms / count);
+      if (Math.max(...samples) > Math.min(...samples) * 1.2 && withinBudget()) {
+        await bounded(yieldToMain());
+        const extra = await runSubmission(count, terrain, 2, true);
+        if (extra && extra.gpuBatchMs.length === 2 && extra.gpuBatchMs.every(ms => ms > 0)) {
+          samples.push(...extra.gpuBatchMs.map(ms => ms / count));
+        }
+      }
+      return { mode: 'timestamp', samples };
+    };
+
+    const samplePhase = async (terrain: boolean, warmupPasses: number) => {
+      const warm = await runSubmission(warmupPasses, terrain, 1, Boolean(query && resolve));
+      if (!warm) return null;
+      await bounded(yieldToMain());
+      if (warm.clockActive || (warm.gpuBatchMs[0] ?? 0) > 0) {
+        return sampleTimestamp(terrain);
+      }
+      return sampleQueue(terrain);
+    };
+
+    const color = await samplePhase(false, 2);
     if (!color) return unavailable;
+    const colorMedian = median(color.samples);
     // A clearly slow fill probe is already sufficient for Low. Avoid a
     // large vertex workload on a device that is struggling to enter.
-    const skipGeometry = median(color.map(r => r.gpu || r.wall)) >= GPU_SLOW_PROBE_MS;
-    if (!skipGeometry && now() - started >= GPU_MAX_TOTAL_MS) return unavailable;
-    const geometry = skipGeometry ? [] : await sample(true);
+    const skipGeometry = colorMedian >= GPU_SLOW_PROBE_MS;
+    if (!skipGeometry && !withinBudget()) return unavailable;
+    const geometryWarmupPasses = colorMedian < 8 ? 4 : 1;
+    const geometry = skipGeometry
+      ? { mode: color.mode, samples: [] as number[] }
+      : await samplePhase(true, geometryWarmupPasses);
     if (!geometry || !isVisible()) return unavailable;
-    // Never mix queue and GPU time in a score, even if one counter was zero.
-    const timed = [...color, ...geometry].every(r => r.gpu > 0);
-    const samples = color.map(r => timed ? r.gpu : r.wall);
-    const geometrySamples = geometry.map(r => timed ? r.gpu : r.wall);
+    // Never mix queue and GPU time in a score, even if one phase degraded.
+    let finalColor = color;
+    if (!skipGeometry && geometry.mode !== color.mode) {
+      if (geometry.mode === 'queue') {
+        const retried = await sampleQueue(false);
+        if (!retried) return unavailable;
+        finalColor = retried;
+      } else {
+        return unavailable;
+      }
+    }
+    const samples = finalColor.samples;
+    const geometrySamples = geometry.samples;
     if (samples.some(ms => ms <= 0) || geometrySamples.some(ms => ms <= 0)) return unavailable;
-    return { gpuPassMs: median(samples), samples, measured: true,
-      geometryPassMs: geometrySamples.length ? median(geometrySamples) : 0, geometrySamples,
-      timingSource: timed ? 'timestamp' : 'queue' };
+    return {
+      gpuPassMs: median(samples),
+      samples,
+      measured: true,
+      geometryPassMs: geometrySamples.length ? median(geometrySamples) : 0,
+      geometrySamples,
+      timingSource: finalColor.mode,
+    };
   } catch {
     return unavailable;
   } finally {
@@ -867,7 +1128,7 @@ export function computeBenchmarkMetrics(input: {
   environment: BenchmarkEnvironment;
 }): PerformanceBenchmarkMetrics {
   const targetPixels = computeEffectiveTargetPixels(input.environment);
-  const pixelFactor = 0.35 + 0.65 * (targetPixels / REFERENCE_PIXELS);
+  const pixelFactor = 0.5 + 0.5 * (targetPixels / REFERENCE_PIXELS);
   const cpuTaskMs = Number.isFinite(input.cpuTaskMs) && input.cpuTaskMs > 0 ? input.cpuTaskMs : 40;
   const cpuScore = scoreCpuTaskMs(cpuTaskMs);
   const gpuMeasured = input.gpuMeasured && Number.isFinite(input.gpuPassMs) && input.gpuPassMs > 0;
@@ -879,11 +1140,12 @@ export function computeBenchmarkMetrics(input: {
   let score = estimateFallbackScore(cpuScore, input.environment);
   let terrainScore = score;
   if (gpuMeasured) {
-    // The grid has a fixed face count independent of DPR. Reserve roughly
-    // 2 ms of an 8.33 ms frame for a quarter-million faces on a fast GPU.
-    const geometryScore = geometryPassMs ? scoreGpuPassMs(geometryPassMs * .85) : pixelScore;
+    // The grid has a fixed face count independent of DPR. Scale the 262k-quad
+    // unculled geometry pass onto the shading score curve so Apple Silicon and
+    // desktop GPUs reach Ultra while vertex-bound iGPUs lower terrain detail.
+    const geometryScore = geometryPassMs ? scoreGpuPassMs(geometryPassMs * GEOMETRY_PASS_SCORE_SCALE) : pixelScore;
     terrainScore = clampScore(Math.min(.72 * geometryScore + .28 * cpuScore, geometryScore + 8, cpuScore + 22));
-    score = clampScore(Math.min(pixelScore * .78 + cpuScore * .22, pixelScore + 12, cpuScore + 22, terrainScore + 14));
+    score = clampScore(Math.min(pixelScore * .78 + cpuScore * .22, pixelScore + 12, cpuScore + 22, terrainScore + 18));
   }
 
   return {

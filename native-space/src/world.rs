@@ -82,6 +82,85 @@ impl WorldSource {
         ensure!(manifest.schema == 1, "Unsupported native world data schema");
         Ok(Self { root, manifest })
     }
+    pub fn ensure(worlds_root: impl AsRef<Path>, name: &str) -> Result<Self> {
+        let dir = worlds_root.as_ref().join(name);
+        if dir.join("manifest.json").is_file() {
+            return Self::open(dir);
+        }
+        let spec = crate::worldgen::world_spec(name)?;
+        fs::create_dir_all(dir.join("chunks"))?;
+        let manifest = Manifest {
+            schema: 1,
+            world: spec.world.to_owned(),
+            seed: spec.seed,
+            generator: spec.generator,
+            spawn: spec.spawn,
+            source_hash: crate::worldgen::NATIVE_SOURCE_HASH.to_owned(),
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        let mut with_nl = bytes;
+        with_nl.push(b'\n');
+        let tmp = dir.join(format!("manifest.{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, &with_nl)?;
+        fs::rename(&tmp, dir.join("manifest.json"))?;
+        Ok(Self {
+            root: dir,
+            manifest,
+        })
+    }
+    pub fn save_chunk(
+        &self,
+        key: (i32, i32),
+        generated: &crate::worldgen::GeneratedChunk,
+    ) -> Result<()> {
+        let cx = key.0.rem_euclid(1024);
+        let cz = key.1.rem_euclid(128);
+        let dir = self.root.join("chunks");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{cx}_{cz}.bin.gz"));
+        if path.is_file() {
+            return Ok(());
+        }
+        let mut raw = Vec::with_capacity(16 + CHUNK_CELLS * 4 + generated.details.len() * 16);
+        raw.extend_from_slice(b"SPC1");
+        raw.extend_from_slice(&(cx as u32).to_le_bytes());
+        raw.extend_from_slice(&(cz as u32).to_le_bytes());
+        raw.extend_from_slice(&(generated.details.len() as u32).to_le_bytes());
+        for &c in &generated.chunk.cells {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+        for d in &generated.details {
+            raw.extend_from_slice(&d[0].to_le_bytes());
+            raw.extend_from_slice(&d[1].to_le_bytes());
+            raw.extend_from_slice(&d[2].to_le_bytes());
+            let packed = (d[3] & 0x00ff_ffff) | (((d[3] >> 24) + 1) << 24);
+            raw.extend_from_slice(&packed.to_le_bytes());
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &raw)?;
+        let compressed = encoder.finish()?;
+        let tmp = dir.join(format!("{cx}_{cz}.{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(err) = fs::write(&tmp, &compressed).and_then(|()| fs::rename(&tmp, &path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+    pub fn load_or_generate(
+        &self,
+        generator: &crate::worldgen::TerrainGenerator,
+        key: (i32, i32),
+    ) -> Result<Chunk> {
+        let key = (key.0.rem_euclid(1024), key.1.rem_euclid(128));
+        if self.available(key)
+            && let Ok(chunk) = self.load(key)
+        {
+            return Ok(chunk);
+        }
+        let generated = generator.generate_chunk_full(key.0, key.1, true)?;
+        let _ = self.save_chunk(key, &generated);
+        Ok(generated.chunk)
+    }
     pub fn load(&self, key: (i32, i32)) -> Result<Chunk> {
         let path = self
             .root

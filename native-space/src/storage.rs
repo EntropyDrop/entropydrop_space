@@ -24,6 +24,8 @@ pub struct Save {
     pub perspective: u8,
     #[serde(default)]
     pub preferences: Option<crate::ui_state::Preferences>,
+    #[serde(default)]
+    pub checkpoints: Vec<crate::simulation::physics::EntityCheckpoint>,
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
@@ -80,9 +82,29 @@ pub fn load(path: &Path, world: &str, source_hash: &str) -> Result<Save> {
     ensure!(
         value.edits.len() <= 2_000_000
             && value.entities.len() <= 4096
+            && value.checkpoints.len() <= 4096
             && value.backpack.len() <= 4096,
         "Save exceeds object limits"
     );
+    for cp in &value.checkpoints {
+        ensure!(
+            cp.nodes.len() <= 1024,
+            "Saved checkpoint node limit exceeded"
+        );
+        for node in &cp.nodes {
+            ensure!(
+                node.mass.is_finite()
+                    && node.mass > 0.0
+                    && node.position.iter().all(|v| v.is_finite())
+                    && node.quaternion.iter().all(|v| v.is_finite())
+                    && node.velocity.iter().all(|v| v.is_finite())
+                    && node.angular_velocity.iter().all(|v| v.is_finite())
+                    && node.local_pos.iter().all(|v| v.is_finite())
+                    && node.local_rot.iter().all(|v| v.is_finite()),
+                "Invalid saved checkpoint transform"
+            );
+        }
+    }
     for e in &value.entities {
         crate::protocol::validate_entity(&e.definition)?;
         ensure!(
@@ -107,7 +129,7 @@ pub fn load(path: &Path, world: &str, source_hash: &str) -> Result<Save> {
             "Invalid saved cell coordinate"
         );
         ensure!(
-            *packed == 0 || (1..=102).contains(&(packed >> 24)),
+            *packed == 0 || (1..=213).contains(&(packed >> 24)),
             "Invalid saved material"
         );
         ensure!(cells.insert(*cell), "Duplicate saved cell");

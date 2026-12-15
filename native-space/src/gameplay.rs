@@ -1099,7 +1099,19 @@ impl Game {
                         }
                     }
                 }
-                self.camera.position = center + right * (radius + 0.85);
+                let colliders = space_native::camera::collect_entity_colliders(
+                    &self.editor.entities,
+                    self.runtime_frame.as_ref(),
+                );
+                let seat_pos = seat
+                    .map(|s| DVec3::from_array(s.position) + DVec3::Y * 1.15)
+                    .unwrap_or(center);
+                self.camera.dismount_safely(
+                    &self.world,
+                    &colliders,
+                    center + right * (radius + 0.85),
+                    seat_pos + DVec3::Y * 1.5,
+                );
                 self.camera.velocity = DVec3::from_array(state.velocity);
                 self.camera.grounded = false;
             }

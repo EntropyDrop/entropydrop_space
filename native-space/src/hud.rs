@@ -170,23 +170,66 @@ impl Game {
                 }
             }
         };
-        if let Some((a, b)) = self.editor.selection {
-            let a = a.position();
-            let mut b = if self.selecting {
+        let draw_segments = |segments: &[[DVec3; 2]], model: glam::DMat4, color| {
+            for &[sa, sb] in segments {
+                let pa =
+                    interaction::project(model.transform_point3(sa), eye, clip, self.torus, rect);
+                let pb =
+                    interaction::project(model.transform_point3(sb), eye, clip, self.torus, rect);
+                if let (Some(a), Some(b)) = (pa, pb) {
+                    p.line_segment([a, b], Stroke::new(1.5_f32, color));
+                }
+            }
+        };
+        if let Some(connected) = &self.editor.connected_selection {
+            if let Some(first) = connected.first() {
+                let step = first.scale();
+                if connected.len() <= 16_384 {
+                    let cells: Vec<_> = connected
+                        .iter()
+                        .map(|c| glam::IVec3::new(c.x, c.y, c.z))
+                        .collect();
+                    let segments = space_native::selection::boundary_segments(&cells, step);
+                    draw_segments(&segments, glam::DMat4::IDENTITY, ACCENT);
+                } else {
+                    let (min, max) = connected.iter().fold(
+                        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                        |(mn, mx), c| {
+                            let pos = c.position();
+                            (mn.min(pos), mx.max(pos + DVec3::splat(step)))
+                        },
+                    );
+                    if min.is_finite() {
+                        draw_box(min, max, glam::DMat4::IDENTITY, ACCENT);
+                    }
+                }
+            }
+        } else if let Some((a, b)) = self.editor.selection {
+            let a_pos = a.position();
+            let mut b_pos = if self.selecting {
                 hit.map_or(b.position(), |h| {
                     interaction::snap(h.point - h.normal * 0.002, b.micro)
                 })
             } else {
                 b.position()
             };
-            b.x = geometry::wrap_near(b.x, a.x, 16384.0);
-            b.z = geometry::wrap_near(b.z, a.z, 2048.0);
-            draw_box(
-                a.min(b),
-                a.max(b) + DVec3::splat(self.editor.selection.unwrap().0.scale()),
-                glam::DMat4::IDENTITY,
-                ACCENT,
-            );
+            b_pos.x = geometry::wrap_near(b_pos.x, a_pos.x, 16384.0);
+            b_pos.z = geometry::wrap_near(b_pos.z, a_pos.z, 2048.0);
+            let step = a.scale();
+            let ia = glam::IVec3::new(a.x, a.y, a.z);
+            let ib = (b_pos / step).round().as_ivec3();
+            let non_box = self.editor.selection_shape.shape != space_native::selection::Shape::Box;
+            if non_box && let Ok(cells) = self.editor.selection_shape.cells(ia, ib, 16_384) {
+                let segments = space_native::selection::boundary_segments(&cells, step);
+                draw_segments(&segments, glam::DMat4::IDENTITY, ACCENT);
+            } else {
+                draw_box(
+                    a_pos.min(b_pos),
+                    a_pos.max(b_pos) + DVec3::splat(step),
+                    glam::DMat4::IDENTITY,
+                    ACCENT,
+                );
+            }
         } else if let Some(hit) = hit
             && matches!(
                 self.active_tool,
@@ -236,26 +279,31 @@ impl Game {
                     .floor()
                     .as_ivec3();
             }
-            let (min, max) = if selection.all {
-                component.blocks.iter().map(interaction::voxel).fold(
+            if selection.all {
+                let (min, max) = component.blocks.iter().map(interaction::voxel).fold(
                     (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
                     |(min, max), v| {
                         let p = DVec3::new(v[0], v[1], v[2]);
                         (min.min(p), max.max(p + DVec3::splat(v[3])))
                     },
-                )
+                );
+                if min.is_finite() {
+                    draw_box(min, max, model, ACCENT);
+                }
+            } else if (self.editor.selection_shape.shape != space_native::selection::Shape::Box
+                || !selection.extra.is_empty())
+                && let Ok(mut cells) = self.editor.selection_shape.cells(selection.a, b, 16_384)
+            {
+                cells.extend(selection.extra.iter().copied());
+                let segments = space_native::selection::boundary_segments(&cells, step);
+                draw_segments(&segments, model, ACCENT);
             } else {
-                (
+                draw_box(
                     selection.a.min(b).as_dvec3() * step,
                     (selection.a.max(b).as_dvec3() + DVec3::ONE) * step,
-                )
-            };
-            if min.is_finite() {
-                draw_box(min, max, model, ACCENT);
-            }
-            for extra in selection.extra.iter().take(1024) {
-                let min = extra.as_dvec3() * step;
-                draw_box(min, min + DVec3::splat(step), model, ACCENT);
+                    model,
+                    ACCENT,
+                );
             }
         }
         if self.active_tool == HotbarTool::Model

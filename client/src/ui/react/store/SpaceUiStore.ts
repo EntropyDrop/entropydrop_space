@@ -80,6 +80,7 @@ import {
   readStoredBenchmarkRecord,
   runGraphicsPerformanceBenchmark,
   saveStoredBenchmarkRecord,
+  staleBenchmarkOwnedKeys,
   type BenchmarkStorageLike,
   type GraphicsBenchmarkResult,
   type GraphicsPreset,
@@ -125,6 +126,7 @@ export type ResolutionScaleSetting = `${typeof RESOLUTION_SCALE_PRESETS[number]}
 export const MOBILE_CODE_EDITOR_NOTICE = 'Entity coding and the component editor are recommended on PC.';
 export const MOBILE_TUTORIAL_NOTICE = 'The interactive tutorial is designed for PC keyboard and mouse. Please try it on PC.';
 
+const HIDE_CODELESS_ENTITY_HUD_KEY = 'space_setting_hide_codeless_entity_hud';
 const MUSIC_ENABLED_SETTING_KEY = 'space_setting_music_enabled';
 const EFFECTS_ENABLED_SETTING_KEY = 'space_setting_effects_enabled';
 const LEGACY_MUTED_SETTING_KEY = 'space_setting_muted';
@@ -135,6 +137,11 @@ function storedBoolean(value: string | null, fallback: boolean): boolean {
   if (value === 'true') return true;
   if (value === 'false') return false;
   return fallback;
+}
+
+function readHideCodelessEntityHud(): boolean {
+  try { return storedBoolean(readPreference(HIDE_CODELESS_ENTITY_HUD_KEY), true); }
+  catch { return true; }
 }
 
 function normalizeResolutionScaleSetting(value: unknown): ResolutionScaleSetting {
@@ -346,6 +353,7 @@ export interface SpaceUiSnapshot {
   cameraDistance: number;
   renderDistance: number;
   minimapEnabled: boolean;
+  hideCodelessEntityHud: boolean;
   particlesEnabled: boolean;
   distantSurfaceEnabled: boolean;
   distantSurfaceCacheState: 'unavailable' | 'ready' | 'clearing';
@@ -563,6 +571,7 @@ export class SpaceUiStore {
     cameraDistance: 4,
     renderDistance: 12,
     minimapEnabled: false,
+    hideCodelessEntityHud: readHideCodelessEntityHud(),
     particlesEnabled: true,
     distantSurfaceEnabled: !SPACE_TUTORIAL,
     distantSurfaceCacheState: 'unavailable',
@@ -612,6 +621,32 @@ export class SpaceUiStore {
 
   getSnapshot = (): SpaceUiSnapshot => this.snapshot;
 
+  private buildEntityLabels(state: SpaceUiSnapshot): EntityLabelView[] {
+    const { controller, contraptions, hideCodelessEntityHud } = state;
+    const wrench = controller?.activeTool === SpecialTool.WRENCH;
+    const wrenchSelection = wrench ? controller.wrenchGrab?.contraption || controller.wrenchPivotTarget?.contraption : null;
+    const selection = controller?.selectedBlockSelection?.contraption || controller?.selectedSubtree?.contraption
+      || controller?.selectorRange?.contraption || contraptions?.childSelection?.contraption;
+    const now = performance.now();
+    const labels: EntityLabelView[] = [];
+    for (const entity of contraptions?.contraptions || []) {
+      const hasCode = entity.hasRunnableScripts?.() !== false;
+      const status = entityRunStatus(entity, state.currentUserName);
+      // Keep live remote execution visible even if its source is unavailable here.
+      const focused = selection === entity || wrenchSelection === entity || (wrench && state.wrenchTarget === entity);
+      const brief = hideCodelessEntityHud && !hasCode && !status.running && !status.errorNodeId && !focused;
+      if (brief && !(entity.assemblyHighlightUntil > now)) continue;
+      labels.push({
+        entity, name: entityDisplayName(entity), status, hasCode, brief,
+        canControl: !entity.serverManaged || entity.serverCanControl === true,
+        canEdit: !entity.serverManaged || entity.serverCanEdit === true,
+        executionMode: entity.serverExecutionMode,
+        hostingCoreId: (entity as Contraption & { serverHostingCoreId?: number }).serverHostingCoreId ?? null,
+      });
+    }
+    return labels;
+  }
+
   private patch(partial: Partial<SpaceUiSnapshot>): void {
     const previous = this.snapshot;
     const next = { ...previous, ...partial, revision: previous.revision + 1 };
@@ -619,13 +654,7 @@ export class SpaceUiStore {
     next.nearbyEntities = retainView(previous.nearbyEntities, next.nearbyEntities);
     next.telemetry = retainView(previous.telemetry, next.telemetry);
     next.wrenchTarget = next.controller?.hoveredContraptionHit?.contraption || next.controller?.hoveredContraption || null;
-    next.entityLabels = retainView(previous.entityLabels, (next.contraptions?.contraptions || []).map((entity: Contraption) => ({
-      entity, name: entityDisplayName(entity), status: entityRunStatus(entity, next.currentUserName),
-      canControl: !entity.serverManaged || entity.serverCanControl === true,
-      canEdit: !entity.serverManaged || entity.serverCanEdit === true,
-      executionMode: entity.serverExecutionMode,
-      hostingCoreId: (entity as Contraption & { serverHostingCoreId?: number }).serverHostingCoreId ?? null,
-    })));
+    next.entityLabels = retainView(previous.entityLabels, this.buildEntityLabels(next));
     const tool = next.controller?.modeling;
     const selection = tool?.getDisplaySelection?.();
     // Terrain decorations follow terrain edit rules; entity ones need edit access.
@@ -1338,6 +1367,7 @@ export class SpaceUiStore {
   async toggleEntityRun(contraption: any): Promise<boolean> {
     if (!contraption) return false;
     const status = entityRunStatus(contraption, this.snapshot.currentUserName);
+    if (!status.running && contraption.hasRunnableScripts?.() === false) return false;
     const action = status.running ? 'stop' : 'start';
     const success = await this.snapshot.controller?.performEntityMenuAction?.(contraption, action);
     this.refresh();
@@ -1391,21 +1421,34 @@ export class SpaceUiStore {
     return true;
   }
 
-  tryToggleEntityPlaybackAtPointer(event: any): boolean {
+  openEntityCodeFromHud(entity: Contraption): void {
+    const { controller } = this.snapshot;
+    if (!controller) return;
+    const target = controller.activeTool === SpecialTool.WRENCH
+      ? controller.wrenchPivotTarget : controller.selectedBlockSelection || controller.selectorRange;
+    const selectedId = target?.contraption === entity ? target.nodeId
+      : controller.selectedSubtree?.contraption === entity ? controller.selectedSubtree.rootId
+      : controller.hoveredContraptionHit?.contraption === entity ? controller.hoveredContraptionHit.entityId : undefined;
+    controller.openCodeEditorForTarget(entity, entityRunStatus(entity).errorNodeId || selectedId);
+  }
+
+  tryActivateEntityNameplateAtPointer(event: any): boolean {
     if (!event || typeof document === 'undefined' || !document.elementFromPoint
       || this.hasAnyModalOpen() || this.snapshot.entityContextMenu || this.snapshot.selectorContextMenu) return false;
     const locked = this.snapshot.controller?.isLocked || this.snapshot.pointerLocked || document.pointerLockElement;
     const x = locked ? window.innerWidth / 2 : Number(event.clientX);
     const y = locked ? window.innerHeight / 2 : Number(event.clientY);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
-    const button = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-entity-playback-id]');
+    const button = document.elementFromPoint(x, y)?.closest<HTMLButtonElement>('[data-entity-playback-id], [data-entity-code-id]');
     if (!button) return false;
-    const target = this.snapshot.contraptions?.contraptions?.find((entity: any) =>
-      String(entity.publicId || entity.id) === button.dataset.entityPlaybackId);
+    const id = button.dataset.entityCodeId ?? button.dataset.entityPlaybackId;
+    const target = this.snapshot.contraptions?.contraptions?.find(entity => String(entity.publicId || entity.id) === id);
     if (!target) return false;
-    void this.toggleEntityRun(target);
     event.preventDefault?.();
     event.stopPropagation?.();
+    if (button.disabled) return true;
+    if (button.dataset.entityCodeId) this.openEntityCodeFromHud(target);
+    else void this.toggleEntityRun(target);
     return true;
   }
 
@@ -1976,7 +2019,7 @@ export class SpaceUiStore {
     }
   }
 
-  openCodeEditor(contraption: any): void {
+  openCodeEditor(contraption: any, nodeId?: string): void {
     if (!contraption) return;
     if (this.snapshot.touchMode) {
       this.showToast(MOBILE_CODE_EDITOR_NOTICE, { tone: 'warning' });
@@ -1984,7 +2027,7 @@ export class SpaceUiStore {
     }
     if (this.snapshot.activeModal === 'code') this.saveCurrentDraft();
     this.resetCodeEditorSession();
-    const selectedComponentNodeId = entityRootId(contraption);
+    const selectedComponentNodeId = nodeId && contraption.getEntityNode?.(nodeId) ? nodeId : entityRootId(contraption);
     const scriptDraft = editorScriptDraft(contraption, selectedComponentNodeId);
     contraption.setHighlightedNode?.(selectedComponentNodeId);
     this.snapshot.sceneRenderer?.setEntityPreviewTarget?.(contraption);
@@ -2470,6 +2513,11 @@ export class SpaceUiStore {
     if (persist) try { writePreference('space_setting_render_dist', String(value)); } catch { }
   }
 
+  setHideCodelessEntityHud(hidden: boolean): void {
+    this.patch({ hideCodelessEntityHud: hidden });
+    try { writePreference(HIDE_CODELESS_ENTITY_HUD_KEY, String(hidden)); } catch { }
+  }
+
   setMinimapEnabled(enabled: boolean, persist = true): void {
     const value = this.snapshot.minimap?.setEnabled?.(Boolean(enabled)) ?? Boolean(enabled);
     this.patch({ minimapEnabled: value });
@@ -2585,11 +2633,13 @@ export class SpaceUiStore {
     preset: GraphicsPreset,
     options: {
       overwriteExisting?: boolean;
+      replaceableKeys?: ReadonlySet<string>;
       persist?: boolean;
       storage?: BenchmarkStorageLike | null;
     } = {},
   ): void {
     const overwriteExisting = options.overwriteExisting === true;
+    const replaceableKeys = options.replaceableKeys;
     const persist = options.persist !== false;
     let targetStorage: BenchmarkStorageLike | null = options.storage ?? null;
     if (options.storage === undefined) {
@@ -2601,6 +2651,7 @@ export class SpaceUiStore {
     }
     const shouldApply = (key: string): boolean => {
       if (overwriteExisting || !targetStorage) return true;
+      if (replaceableKeys?.has(key)) return true;
       try {
         return targetStorage.getItem(spacePreferenceKey(key)) === null;
       } catch {
@@ -2702,8 +2753,10 @@ export class SpaceUiStore {
         if (options.notify) this.showToast('Test interrupted. Keep this tab visible and try again.', { tone: 'warning' });
         return null;
       }
+      const replaceableKeys = staleBenchmarkOwnedKeys(storageArg, result.environment.deviceClass);
       this.applyGraphicsPreset(result.preset, {
         overwriteExisting: options.overwriteExisting ?? force,
+        replaceableKeys,
         persist: true,
         storage: storageArg,
       });

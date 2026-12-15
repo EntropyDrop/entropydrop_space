@@ -21,11 +21,11 @@ const hook = registerHooks({ load(url, context, nextLoad) {
 const { EntityContextMenu, EntityNameplates } = await import(componentUrl);
 hook.deregister();
 
-function render(entity: any, component: any, componentId?: string) {
+function render(entity: any, component: any, componentId?: string, state = {}) {
   const original = spaceUiStore.getSnapshot();
   try {
     (spaceUiStore as any).patch({ hasStarted: true, activeModal: null, apiDocsOpen: false,
-      currentUserName: 'Alice <Engineer>', contraptions: { contraptions: [entity] },
+      currentUserName: 'Alice <Engineer>', contraptions: { contraptions: [entity] }, ...state,
       entityContextMenu: { contraption: entity, x: 1, y: 2, ...(componentId ? { componentId } : {}) } });
     return renderToStaticMarkup(React.createElement(component));
   } finally { (spaceUiStore as any).patch(original); }
@@ -37,6 +37,55 @@ function button(markup: string, label: string) {
   assert.ok(result, `button must retain the accessible name: ${label}`);
   return { attributes: result[1], content: result[2] };
 }
+
+test('codeless labels are hidden at rest, appear on inspection and never offer playback', () => {
+  const entity = { id: 'crate', rootComponentName: 'Crate', hasRunnableScripts: () => false };
+  for (const activeTool of ['selector', 'hammer', 'brush']) {
+    const controller = { activeTool, hoveredContraption: entity };
+    assert.doesNotMatch(render(entity, EntityNameplates, undefined, { controller }), /Crate/);
+  }
+  for (const state of [
+    { hideCodelessEntityHud: false },
+    { controller: { activeTool: 'wrench', hoveredContraption: entity } },
+    { controller: { activeTool: 'wrench', wrenchPivotTarget: { contraption: entity } } },
+    { controller: { activeTool: 'wrench', wrenchGrab: { contraption: entity } } },
+    { controller: { selectedSubtree: { contraption: entity } } },
+    { controller: { selectedBlockSelection: { contraption: entity } } },
+  ]) {
+    const plate = render(entity, EntityNameplates, undefined, state);
+    assert.match(button(plate, 'Add code').attributes, /data-entity-code-id="crate"/);
+    assert.match(button(plate, 'Entity actions: Crate').attributes, /data-entity-menu-id="crate"/);
+    assert.doesNotMatch(plate, /entity-run-status|data-entity-playback-id/);
+  }
+  const menu = render(entity, EntityContextMenu);
+  assert.doesNotMatch(menu, /Start entity|Stop entity|entity-run-status/);
+  assert.doesNotMatch(button(menu, 'Open programming interface').attributes, /disabled=/);
+  assert.doesNotMatch(button(menu, 'Disassemble entity').attributes, /disabled=/);
+  const assembled = render({ ...entity, assemblyHighlightUntil: performance.now() + 1500 }, EntityNameplates);
+  assert.match(assembled, /is-assembled[^]*Crate/);
+  assert.doesNotMatch(assembled, /<button/);
+});
+
+test('remote execution stays visible without local source while a physics lease stays quiet', () => {
+  const entity = { id: 'remote', rootComponentName: 'Crate', hasRunnableScripts: () => false,
+    serverManaged: true, serverCanEdit: false, serverCanControl: false, serverExecutorName: 'Bob',
+    serverExecutionLeaseExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const physics = { ...entity, serverExecutionLeaseKind: 'physics', serverDesiredRunState: 'stopped' };
+  assert.doesNotMatch(render(physics, EntityNameplates), /Crate|Bob/);
+  const code = { ...entity, serverExecutionLeaseKind: 'code', serverDesiredRunState: 'running' };
+  const plate = render(code, EntityNameplates);
+  assert.match(plate, /In use by Bob/);
+  assert.match(plate, /data-entity-playback-id="remote"[^>]*disabled/);
+  assert.doesNotMatch(plate, /Add code/);
+});
+
+test('a compile failure replaces the nameplate playback control with the failing component', () => {
+  const entity = { id: 'car', rootComponentName: 'Car', hasRunnableScripts: () => true,
+    nodeScriptErrors: new Map([['wheel', 'Syntax error']]), getScriptCompileFailure: () => ({ id: 'wheel' }) };
+  const plate = render(entity, EntityNameplates);
+  assert.match(button(plate, 'Compile error · wheel').attributes, /data-entity-code-id="car"/);
+  assert.doesNotMatch(plate, /data-entity-playback-id/);
+});
 
 test('a captured child is identified in the menu and Delete opens a component-or-entity choice', () => {
   const markup = render({ id: 'car', rootComponentId: 'root', scriptStatus: 'stopped',

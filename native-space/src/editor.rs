@@ -612,6 +612,7 @@ impl Editor {
             content: Some(pb::inventory_resource::Content::BlockSet(pb::BlockSet {
                 name: "Selection".into(),
                 blocks: voxels,
+                decorations: Vec::new(),
             })),
         });
         Ok(())

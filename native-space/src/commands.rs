@@ -181,6 +181,7 @@ impl Editor {
                 content: Some(pb::inventory_resource::Content::BlockSet(pb::BlockSet {
                     name: node.name.clone(),
                     blocks: selected.clone(),
+                    decorations: Vec::new(),
                 })),
             };
             self.backpack.insert(resource.clone())?;
@@ -468,6 +469,7 @@ impl Editor {
                 block_set: (!blocks.is_empty()).then_some(pb::BlockSet {
                     name: "World selection".into(),
                     blocks,
+                    decorations: Vec::new(),
                 }),
                 entity_list: entities,
             })),

@@ -6,6 +6,8 @@ export interface EntityLabelView {
   entity: Contraption;
   name: string;
   status: EntityRunStatus;
+  hasCode: boolean;
+  brief: boolean;
   canControl: boolean;
   canEdit: boolean;
   executionMode: string | undefined;

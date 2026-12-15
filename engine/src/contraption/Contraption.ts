@@ -464,6 +464,8 @@ export class Contraption {
   selectedNodeId: string | null;
   highlightBox: any;
   isHighlighted = false;
+  private subtleHover = false;
+  assemblyHighlightUntil = 0;
 
   // --- Physics state ---
   position: THREE.Vector3;
@@ -1697,7 +1699,10 @@ export class Contraption {
   }
 
   hasRunnableScripts() {
-    return [...this.nodeScripts.values()].some(code => typeof code === 'string' && code.trim().length > 0);
+    for (const code of this.nodeScripts.values()) {
+      if (typeof code === 'string' && code.trim().length > 0) return true;
+    }
+    return false;
   }
 
   /**
@@ -4709,7 +4714,7 @@ export class Contraption {
       const depth = componentOutlineDepth(this.entityNodes, ownerNode.id);
       let material = materials.get(depth);
       if (!material) {
-        material = createSelectionOutlineMaterial(componentOutlineColor(this.entityNodes, ownerNode.id));
+        material = createSelectionOutlineMaterial(componentOutlineColor(this.entityNodes, ownerNode.id), this.subtleHover ? 0.4 : 0.95);
         materials.set(depth, material);
       }
       const outline = createSelectionOutline(outlineGeometry, material);
@@ -4805,7 +4810,7 @@ export class Contraption {
     if (this.focusHighlightMaterials) {
       const focusedDepth = componentOutlineDepth(this.entityNodes, this.focusedHighlightNodeId || this.rootComponentId);
       for (const [depth, material] of this.focusHighlightMaterials) {
-        material.opacity = depth === focusedDepth ? 0.7 + counterWave * 0.25 : 0.35 + wave * 0.60;
+        material.opacity = this.subtleHover ? 0.4 : depth === focusedDepth ? 0.7 + counterWave * 0.25 : 0.35 + wave * 0.60;
       }
     }
   }
@@ -4865,10 +4870,28 @@ export class Contraption {
     this.rootGroup.add(this.highlightBox);
   }
 
-  setHighlighted(highlighted: boolean) {
+  flashAssemblyHighlight() {
+    this.assemblyHighlightUntil = performance.now() + 1500;
+    this.updateHighlightOpacity();
+  }
+
+  setHighlighted(highlighted: boolean, subtle = false) {
+    if (this.subtleHover !== subtle) {
+      this.subtleHover = subtle;
+      this.updateGlueSelectionPulse();
+    }
     this.isHighlighted = !!highlighted;
+    this.updateHighlightOpacity();
+  }
+
+  private updateHighlightOpacity() {
+    // The assembly flash fades independently of the current tool's hover state.
+    const remaining = this.assemblyHighlightUntil ? this.assemblyHighlightUntil - performance.now() : 0;
+    if (remaining <= 0) this.assemblyHighlightUntil = 0;
     if (this.highlightBox) {
-      this.highlightBox.material.opacity = highlighted ? 0.9 : 0.0;
+      const hover = this.isHighlighted ? (this.subtleHover ? 0.4 : 0.9) : 0;
+      const flash = 0.65 * Math.max(0, Math.min(1, remaining / 300));
+      this.highlightBox.material.opacity = Math.max(hover, flash);
     }
   }
 
@@ -5080,6 +5103,7 @@ export class Contraption {
   // =========================================================================
 
   update(dt: number, inputState: ScriptInputState | null = null, runtimeContext: ScriptRuntimeContext | null = null) {
+    if (this.assemblyHighlightUntil) this.updateHighlightOpacity();
     if (this.serverManaged === true && this.serverExecutesLocally !== true) {
       // A replica is a moving collider, not an independent simulation. Its
       // history and transforms come from applyReplicaBodyPoses, and must not

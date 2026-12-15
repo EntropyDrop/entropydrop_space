@@ -174,6 +174,7 @@ pub fn voxelize(
         content: Some(pb::inventory_resource::Content::BlockSet(pb::BlockSet {
             name: name.into(),
             blocks,
+            decorations: Vec::new(),
         })),
     };
     protocol::validate(&r)?;

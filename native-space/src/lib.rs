@@ -3,6 +3,7 @@ pub mod backpack;
 pub mod camera;
 pub mod commands;
 pub mod distant;
+pub mod distant_lod;
 pub mod editor;
 pub mod entity_edit;
 pub mod frame_metrics;
@@ -12,19 +13,13 @@ pub mod palette;
 pub mod protocol;
 pub mod runtime;
 pub mod selection;
+pub mod simulation;
 pub mod storage;
 pub mod streaming;
 pub mod ui_state;
 pub mod visibility;
 pub mod world;
-
-/// Finder does not inherit a development shell's PATH. Keep an explicit Node
-/// location for the temporary adapters; SPACE_NODE can override it at runtime.
-pub fn node_command() -> std::process::Command {
-    std::process::Command::new(
-        std::env::var("SPACE_NODE").unwrap_or_else(|_| env!("SPACE_BUILD_NODE").to_owned()),
-    )
-}
+pub mod worldgen;
 
 #[allow(clippy::large_enum_variant)] // Generated canonical protobuf layout.
 pub mod entropydrop {
