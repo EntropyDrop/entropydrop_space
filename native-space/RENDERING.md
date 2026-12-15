@@ -28,7 +28,7 @@ sh native-space/tools/check.sh
 sh native-space/tools/cargo.sh build --release --offline
 
 # 相同 Web 最高细节快照：720p / 1440p / 4K，无光照基线 + 原生 Ultra
-native-space/target/release/space-native --benchmark
+native-space/target/release/space-native --benchmark --matched=<snapshot-dir>
 
 # 真实 Aether 世界，完整 128 区域，原生实体、近景、动态远景和 Ultra
 native-space/target/release/space-native --smoke --world=aether-archipelago --lod-zones=128
@@ -36,7 +36,7 @@ native-space/target/release/space-native --smoke --world=aether-archipelago --lo
 
 GPU 测试要求本机 Metal 访问。每组先预热 24 帧，再采样 120 帧；测量阶段复用纹理与几何，排除 PNG 编码/读回。报告同时给出 GPU 时间和串行提交到完成时间，二者都不是屏幕显示 FPS。
 
-`results/render-benchmark.json` 使用仓库中 `godot-space/matched-lod-fine/data` 的固定快照，逐文件检查 SHA-256、顶点/索引范围、245 个 draw 和 4,206,058 个三角形。无光照基线直接渲染至 sRGB BGRA8 的 4× MSAA 目标，保留原来的遮罩、背面剔除与相机。快照几何是在 720p 选择的，升至 4K 时保持几何不变。
+`results/render-benchmark.json` 历史记录使用仓库中先前归档的 `godot-space/matched-lod-fine/data` 固定快照（现已从仓库移除；重新运行需通过 `--matched=<snapshot-dir>` 指定快照目录），逐文件检查 SHA-256、顶点/索引范围、245 个 draw 和 4,206,058 个三角形。无光照基线直接渲染至 sRGB BGRA8 的 4× MSAA 目标，保留原来的遮罩、背面剔除与相机。快照几何是在 720p 选择的，升至 4K 时保持几何不变。
 
 快照的 Ultra 测试在同一批几何上运行原生特效，**不等于已经和 Web Ultra 逐像素对齐**。原快照没有材质 ID，不能恢复发光/透明材质；实际游览与 Aether 测试保留这些信息。快照也不测动态 LOD、生成、物理、UI 或输入延迟。
 

@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--benchmark") {
         let path = value("--matched=")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| root.join("../godot-space/matched-lod-fine/data"));
+            .ok_or_else(|| anyhow::anyhow!("--benchmark requires --matched=<snapshot-dir>"))?;
         return render_benchmark::run(&root, &path);
     }
     let profile_render = if args.iter().any(|a| a == "--profile-frameflow") {

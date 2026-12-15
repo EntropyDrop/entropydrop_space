@@ -600,7 +600,7 @@ pub(crate) fn summary(values: &[f64]) -> serde_json::Value {
 }
 pub fn run(root: &Path, source: &Path) -> Result<()> {
     let bytes = std::fs::read(source.join("manifest.json"))
-        .context("Prepare the Web matched-lod-fine snapshot first")?;
+        .with_context(|| format!("Failed to read snapshot manifest at {}", source.display()))?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
         manifest.schema == 1 && manifest.msaa == 4,
