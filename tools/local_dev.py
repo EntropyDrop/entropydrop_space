@@ -27,7 +27,9 @@ GATEWAY_INTERNAL = "http://127.0.0.1:18084"
 SPACE = "http://127.0.0.1:18085"
 ENTRY = WEB + "/space/app/"
 SPACE_PYTHON = Path(os.environ.get("SPACE_PYTHON", SERVER / ".venv/bin/python")).absolute()
-ACCOUNT_PYTHON = ACCOUNTS / "venv/bin/python"
+ACCOUNT_PYTHON = ACCOUNTS / ".venv/bin/python"
+if not ACCOUNT_PYTHON.is_file():
+    ACCOUNT_PYTHON = ACCOUNTS / "venv/bin/python"
 HTTP = build_opener(ProxyHandler({}))
 COMPOSE = ["docker", "compose", "-p", "entropydrop-space-local", "--env-file", str(SECRETS),
            "-f", str(ROOT / "compose.local.yaml")]

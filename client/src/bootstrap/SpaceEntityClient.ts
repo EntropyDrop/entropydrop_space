@@ -1,7 +1,8 @@
 import { SPACE_HOSTING_UI_ENABLED } from './SpaceFeatures.ts';
 import type { DisassemblyPlacement } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { ScriptClickedBlock } from '@entropydrop/space-engine/scripting/ScriptProtocol.ts';
-import { INVENTORY_PROTOBUF_SCHEMA_VERSION } from '@entropydrop/space-engine/storage/InventoryProtobuf.ts';
+import type { AssemblyTerrain } from '@entropydrop/space-engine/voxel/WorldEditPersistence.ts';
+import { INVENTORY_PROTOBUF_SCHEMA_VERSION, protobufToBase64 } from '@entropydrop/space-engine/storage/InventoryProtobuf.ts';
 import {
   CheckpointEntityRequest,
   CreateEntityRequest,
@@ -423,6 +424,13 @@ export class SpaceEntityClient {
       deliveryStatus: body.status,
       ...(body.reason ? { reason: body.reason } : {}),
     };
+  }
+
+  async assembleBrowser(payload: PersistBrowserWorldEntity, assembly: AssemblyTerrain) {
+    const { definition, ...state } = payload;
+    const body = JSON.stringify({ ...state, definition_base64: protobufToBase64(definition),
+      operation_id: operationId(), assembly });
+    return parseEntity(await this.requestWithReceipt('/browser', { method: 'POST', body }));
   }
 
   async createBrowser(payload: PersistBrowserWorldEntity, createOperationId = operationId()) {

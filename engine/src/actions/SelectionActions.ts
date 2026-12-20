@@ -635,7 +635,7 @@ export function executeSelectionAction(context: BasicActionContext, command: any
             ),
             mode,
             command.options || {},
-            prepared.decorations || []
+            prepared.decorations || [], prepared.plan
           )
         : manager?.assembleSelection?.(mode, command.options || {});
       return actionResult(command.action, entity ? 1 : 0, entity ? 'assembled' : 'empty', {

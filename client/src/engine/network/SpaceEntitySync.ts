@@ -1,3 +1,4 @@
+import type { AssemblyTerrain } from '@entropydrop/space-engine/voxel/WorldEditPersistence.ts';
 import type { EntityStreamState } from '@entropydrop/space-engine/contraption/EntityStreaming.ts';
 import type { ContraptionManager, DisassemblyPlacement } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
@@ -98,6 +99,8 @@ export class SpaceEntitySync {
     definitionChanged: boolean;
     releaseExecutionLease?: boolean;
   }>();
+  private readonly saveFailures = new Map<string, number>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private saveRetryAt = 0;
   private saveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly savingKeys = new Set<string>();
@@ -157,6 +160,17 @@ export class SpaceEntitySync {
     this.contraptions?.setRemoteEntityPersistence?.({
       save: (record: Parameters<SpaceEntitySync['queueSave']>[0], options: { definitionChanged?: boolean; releaseExecutionLease?: boolean }) => this.queueSave(record, options),
       remove: (publicId: string) => this.queueDelete(publicId),
+      assemble: async (record: EntityStreamState, terrain: AssemblyTerrain) => {
+        if (!record.slot || !record.publicId || this.stopped) throw new Error('Entity is not ready to assemble.');
+        const local = String(record.publicId);
+        const payload = this.snapshotPayload(record);
+        const { definition } = await this.encodeDefinition(record.slot);
+        const created = await this.client.assembleBrowser({ ...payload, definition }, terrain);
+        this.entityAliases.set(local, created.id);
+        this.localIdByServerId.set(created.id, local);
+        this.adoptServerIdentity(local, created);
+        this.lastSnapshotJson.set(created.id, JSON.stringify(payload.snapshot));
+      },
     });
     this.controller?.setServerEntityRunStateHandler?.((contraption: Contraption, desiredState: 'running' | 'stopped') => (
       this.setRunState(contraption, desiredState)
@@ -164,7 +178,7 @@ export class SpaceEntitySync {
     this.controller?.setServerEntityDisassemblyHandler?.(async (entity: Contraption, placements: DisassemblyPlacement[]) => {
       const id = String(entity.publicId);
       const key = this.queueKey(id);
-      if (!entity.publicId || this.stopped || this.pendingSaves.has(key) || this.deletingKeys.has(key) || !entity.serverRevision) {
+      if (!entity.publicId || this.stopped || this.saveFailures.has(key) || this.saveChains.has(key) || this.pendingSaves.has(key) || this.deletingKeys.has(key) || !entity.serverRevision) {
         throw new Error('Wait for the entity to finish syncing.');
       }
       await this.queueDelete(id, true, {
@@ -186,6 +200,8 @@ export class SpaceEntitySync {
 
   stop() {
     this.stopped = true;
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
     if (this.saveRetryTimer) clearTimeout(this.saveRetryTimer);
     this.saveRetryTimer = null;
     for (const entityId of [...this.entityMessageConnections.keys()]) this.closeEntityMessageConnection(entityId);
@@ -1278,6 +1294,7 @@ export class SpaceEntitySync {
       releaseExecutionLease: options.releaseExecutionLease === true || (previousPending?.releaseExecutionLease === true
         && previousPending.record.serverExecutionEpoch === record.serverExecutionEpoch),
     });
+    if (this.retryTimers.has(key)) return this.saveChains.get(key);
     if (Date.now() < this.saveRetryAt) {
       this.schedulePendingSaves();
       return this.saveChains.get(key);
@@ -1293,9 +1310,15 @@ export class SpaceEntitySync {
           this.pendingSaves.delete(key);
           try {
             await this.persistRecord(pending.record, pending.definitionChanged, pending.releaseExecutionLease === true);
+            this.saveFailures.delete(key);
           } catch (error) {
-            const retryRelease = pending.releaseExecutionLease && (!(error instanceof SpaceEntityApiError) || !error.status || error.status >= 500);
-            if (retryRelease || (error instanceof SpaceEntityApiError && error.status === 429)) {
+            const attempts = (this.saveFailures.get(key) ?? 0) + 1;
+            const limited = error instanceof SpaceEntityApiError && error.status === 429;
+            const temporary = error instanceof SpaceEntityApiError
+              ? !error.status || error.status === 408 || error.status >= 500
+              : error instanceof TypeError || pending.releaseExecutionLease;
+            if (!limited && !this.deletingKeys.has(key)) this.saveFailures.set(key, attempts);
+            if (!this.deletingKeys.has(key) && (limited || (temporary && attempts <= 5))) {
               // The route budget is shared by all entities for this credential.
               // Retain the latest pose and any authored edits without accumulating retries.
               const latest = this.pendingSaves.get(key);
@@ -1305,8 +1328,18 @@ export class SpaceEntitySync {
                 releaseExecutionLease: latest?.releaseExecutionLease === true || (pending.releaseExecutionLease === true
                   && (!latest || latest.record.serverExecutionEpoch === pending.record.serverExecutionEpoch)),
               });
-              this.saveRetryAt = Math.max(this.saveRetryAt, Date.now() + Math.max(1000, error instanceof SpaceEntityApiError && error.status === 429 ? error.retryAfterMs ?? 60_000 : 1000));
-              this.schedulePendingSaves();
+              if (limited) {
+                this.saveRetryAt = Math.max(this.saveRetryAt, Date.now() + Math.max(1000, error.retryAfterMs ?? 60_000));
+                this.schedulePendingSaves();
+              } else if (!this.stopped) {
+                const timer = setTimeout(() => {
+                  this.retryTimers.delete(key);
+                  const retry = this.pendingSaves.get(key);
+                  if (retry) void this.queueSave(retry.record, retry);
+                }, 1000 * 2 ** (attempts - 1));
+                timer.unref?.();
+                this.retryTimers.set(key, timer);
+              }
               break;
             }
             console.warn(`Space entity ${publicId} could not be persisted.`, error);
@@ -1441,6 +1474,7 @@ export class SpaceEntitySync {
     } catch (error: any) {
       if (error?.code === 'ENTITY_REVISION_CONFLICT' && error?.detail?.current) {
         await this.applyRecord(error.detail.current as SpaceWorldEntityRecord);
+        if (sendDefinition) throw error;
         return;
       }
       throw error;
@@ -1496,6 +1530,9 @@ export class SpaceEntitySync {
     if (!id) return;
     const key = this.queueKey(id);
     this.deletingKeys.add(key);
+    const unsaved = this.pendingSaves.get(key);
+    clearTimeout(this.retryTimers.get(key));
+    this.retryTimers.delete(key);
     this.pendingSaves.delete(key);
     const previous = this.saveChains.get(key) || Promise.resolve();
     const next = previous
@@ -1524,6 +1561,7 @@ export class SpaceEntitySync {
           }
         }
         this.clearLocalLease(serverId);
+        this.saveFailures.delete(key);
         this.deletedEntityIds.add(serverId);
         this.previousAoiIds.delete(serverId);
         this.lastAoiRecords.delete(serverId);
@@ -1539,10 +1577,15 @@ export class SpaceEntitySync {
       })
       .catch(error => {
         this.deletingKeys.delete(key);
+        if (unsaved && !this.pendingSaves.has(key)) void this.queueSave(unsaved.record, unsaved);
         if (reportErrors) throw error;
         console.warn(`Space entity ${id} could not be deleted.`, error);
       });
     this.saveChains.set(key, next);
+    const cleanup = () => {
+      if (this.saveChains.get(key) === next) this.saveChains.delete(key);
+    };
+    void next.then(cleanup, cleanup);
     return next;
   }
 
@@ -1603,12 +1646,14 @@ export class SpaceEntitySync {
     if (desiredState === 'running') {
       const key = this.queueKey(String(contraption.publicId));
       await this.saveChains.get(key);
+      if (this.saveFailures.has(key)) throw new Error('Entity changes have not been saved. Save again before starting.');
       if (this.pendingSaves.has(key)) throw new Error('Entity code is still saving; try Start again shortly');
       const revision = contraption.serverRevision;
       const digest = contraption.serverDefinitionDigest;
+      const localVersion = contraption.definitionVersion;
       if (contraption.prepareScriptStart) await contraption.prepareScriptStart();
-      if (contraption.serverRevision !== revision || contraption.serverDefinitionDigest !== digest
-        || this.deletingKeys.has(key) || this.pendingSaves.has(key)) {
+      if (contraption.definitionVersion !== localVersion || contraption.serverRevision !== revision || contraption.serverDefinitionDigest !== digest
+        || this.deletingKeys.has(key) || this.saveFailures.has(key) || this.saveChains.has(key) || this.pendingSaves.has(key)) {
         throw new Error('Entity changed during compilation. Try Start again.');
       }
     }

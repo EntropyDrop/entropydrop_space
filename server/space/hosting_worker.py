@@ -289,6 +289,27 @@ def encode_result(payload, result):
     return encoded_entities
 
 
+def terrain_unchanged(db, world_id, payload):
+    """Called under the world write lock. Check only the simulation's footprint."""
+    baseline = payload["terrain_revision"]
+    current = terrain_revision(db, world_id)
+    if current == baseline:
+        return True
+    if current < baseline or not payload["chunks"]:
+        return False
+    expected = {(c["chunk_x"], c["chunk_z"]): c["revision"] for c in payload["chunks"]}
+    snapshot = models.SpaceChunkSnapshot
+    rows = db.query(snapshot.chunk_x, snapshot.chunk_z, snapshot.revision, snapshot.last_event_id).filter(
+        snapshot.world_id == world_id,
+        or_(*(and_(snapshot.chunk_x == x, snapshot.chunk_z == z) for x, z in expected)),
+    ).all()
+    # last_event_id also fences recreation at a previously seen revision.
+    for x, z, revision, event_id in rows:
+        if event_id > baseline or revision != expected.pop((x, z)):
+            return False
+    return all(revision == 0 for revision in expected.values())
+
+
 def commit_result(db, world_id, instance_id, payload, result):
     if not settings.SPACE_HOSTING_ENABLED:
         return False
@@ -297,13 +318,14 @@ def commit_result(db, world_id, instance_id, payload, result):
     lease = db.get(models.SpaceHostingWorker, world_id)
     if not world or world.status != 1 or not lease or lease.instance_id != instance_id or lease.epoch != payload["epoch"] or utc(lease.lease_expires_at) <= now():
         return False
-    if [world.width_chunks, world.length_chunks] != payload["world_extent_chunks"]:
+    if (world.seed != payload["seed"] or world.terrain_generator_version != payload["terrain_generator_version"]
+            or [world.width_chunks, world.length_chunks] != payload["world_extent_chunks"]):
         return False
     chunks = {(c["chunk_x"], c["chunk_z"]) for c in payload["chunks"]}
     rows = scene_rows(db, world_id, chunks)
     by_id = {str(e.id): e for e in rows}
     expected = {e["id"] for e in payload["entities"] if e["running"]}
-    if fingerprint(rows, expected) != payload["scene_revision"] or terrain_revision(db, world_id) != payload["terrain_revision"]:
+    if fingerprint(rows, expected) != payload["scene_revision"] or not terrain_unchanged(db, world_id, payload):
         return False
     core = db.get(models.SpaceHostingCore, payload['core_id'])
     if (not core or core.executor_instance_id != instance_id or core.execution_epoch != payload['execution_epoch']
@@ -369,7 +391,7 @@ def commit_result(db, world_id, instance_id, payload, result):
         allowed = region_chunks(by_id[eid], world)
         x = mutation.get("x", mutation.get("mx", 0) // MICRO_DIVISIONS)
         z = mutation.get("z", mutation.get("mz", 0) // MICRO_DIVISIONS)
-        if (x // 16, z // 16) not in allowed:
+        if (x // 16, z // 16) not in allowed or (x // 16, z // 16) not in chunks:
             raise ValueError("hosting mutation area limit")
         grouped.setdefault(by_id[eid].execution_user_id, []).append(mutation)
     db.flush()

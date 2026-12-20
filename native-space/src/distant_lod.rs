@@ -1393,36 +1393,38 @@ impl DistantWorker {
     }
 
     pub fn step(&mut self, view: &crate::distant::View) -> Result<crate::distant::Frame> {
-        let mut new_edits_chunk: HashMap<(i32, i32), Vec<(Cell, u32)>> = HashMap::new();
-        let mut new_edits_zone: HashMap<(i32, i32), Vec<(Cell, u32)>> = HashMap::new();
-        let mut sorted_edits = view.edits.clone();
-        sorted_edits.sort();
-        for (cell, val) in sorted_edits {
-            let size = if cell.micro { 128 } else { 16 };
-            let cx = cell.x.div_euclid(size);
-            let cz = cell.z.div_euclid(size);
-            new_edits_chunk
-                .entry((cx, cz))
-                .or_default()
-                .push((cell, val));
-            new_edits_zone
-                .entry((cx.div_euclid(32), cz.div_euclid(32)))
-                .or_default()
-                .push((cell, val));
-        }
-        for key in self
-            .edits_by_zone
-            .keys()
-            .chain(new_edits_zone.keys())
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            if self.edits_by_zone.get(&key) != new_edits_zone.get(&key) {
-                self.dirty.insert(key);
+        if let Some(edits) = &view.edits {
+            let mut new_edits_chunk: HashMap<(i32, i32), Vec<(Cell, u32)>> = HashMap::new();
+            let mut new_edits_zone: HashMap<(i32, i32), Vec<(Cell, u32)>> = HashMap::new();
+            let mut sorted_edits = edits.clone();
+            sorted_edits.sort();
+            for (cell, val) in sorted_edits {
+                let size = if cell.micro { 128 } else { 16 };
+                let cx = cell.x.div_euclid(size);
+                let cz = cell.z.div_euclid(size);
+                new_edits_chunk
+                    .entry((cx, cz))
+                    .or_default()
+                    .push((cell, val));
+                new_edits_zone
+                    .entry((cx.div_euclid(32), cz.div_euclid(32)))
+                    .or_default()
+                    .push((cell, val));
             }
+            for key in self
+                .edits_by_zone
+                .keys()
+                .chain(new_edits_zone.keys())
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                if self.edits_by_zone.get(&key) != new_edits_zone.get(&key) {
+                    self.dirty.insert(key);
+                }
+            }
+            self.edits_by_chunk = new_edits_chunk;
+            self.edits_by_zone = new_edits_zone;
         }
-        self.edits_by_chunk = new_edits_chunk;
-        self.edits_by_zone = new_edits_zone;
 
         let torus = view.torus;
         let bent_cam = project(view.camera[0], view.camera[1], view.camera[2], torus);

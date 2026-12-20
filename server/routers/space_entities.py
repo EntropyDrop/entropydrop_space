@@ -110,7 +110,19 @@ class CreateWorldEntityRequest(StrictEntityModel):
     desired_run_state: Literal["running", "stopped"] = "stopped"
 
 
+class AssemblyChunk(StrictEntityModel):
+    chunk_x: StrictInt = Field(ge=0)
+    chunk_z: StrictInt = Field(ge=0)
+    revision: StrictInt = Field(ge=0)
+
+
+class AssemblyTerrain(StrictEntityModel):
+    chunks: list[AssemblyChunk] = Field(min_length=1, max_length=4096)
+    batches: list[TerrainMutationBatchRequest] = Field(min_length=1, max_length=256)
+
+
 class CreateBrowserWorldEntityRequest(StrictEntityModel):
+    assembly: AssemblyTerrain | None = None
     operation_id: uuid.UUID
     definition_base64: StrictStr = Field(
         min_length=1,
@@ -278,7 +290,6 @@ async def create_browser_world_entity_request(request: Request) -> CreateBrowser
         "snapshot": _envelope_snapshot(envelope.snapshot_json),
         "position": _envelope_position(envelope),
         "desired_run_state": _envelope_run_state(envelope.desired_run_state),
-        "release_execution_lease": bool(envelope.release_execution_lease),
     })
 
 
@@ -1170,6 +1181,32 @@ def create_world_entity(
     return _entity_response(entity, current_user)
 
 
+def _apply_assembly(request, db, world, user, assembly):
+    # The caller holds the world's write lock. Fence the whole selection once,
+    # before the first batch increments the revision of a shared chunk.
+    expected = {(c.chunk_x, c.chunk_z): c.revision for c in assembly.chunks}
+    if len(expected) != len(assembly.chunks):
+        raise HTTPException(422, detail={"code": "INVALID_ASSEMBLY_CHUNKS"})
+    snapshot = models.SpaceChunkSnapshot
+    keys = sorted(expected)
+    for start in range(0, len(keys), 128):
+        group = keys[start:start + 128]
+        rows = db.query(snapshot.chunk_x, snapshot.chunk_z, snapshot.revision).filter(
+            snapshot.world_id == world.id,
+            or_(*(and_(snapshot.chunk_x == x, snapshot.chunk_z == z) for x, z in group)),
+        ).all()
+        current = {(x, z): revision for x, z, revision in rows}
+        if any(current.get(k, 0) != expected[k] for k in group):
+            raise HTTPException(409, detail={"code": "ASSEMBLY_TERRAIN_CHANGED",
+                                             "message": "Terrain changed. Wait for sync and select again."})
+    for batch in assembly.batches:
+        if any(m.kind not in ("set_standard", "set_micro", "remove_micro", "clear_micro_cell")
+               or (m.kind == "set_standard" and m.block != 0) for m in batch.mutations):
+            raise HTTPException(422, detail={"code": "INVALID_ASSEMBLY_EDITS"})
+        _apply_terrain_mutation_batch(request, str(world.id), batch, db, user, commit=False,
+                                      assembly_chunks=expected.keys())
+
+
 @router.post("/browser", status_code=201)
 @limiter.limit(SPACE_ENTITY_CREATE_RATE_LIMIT, key_func=get_authenticated_or_remote_address)
 def create_browser_world_entity(
@@ -1192,6 +1229,9 @@ def create_browser_world_entity(
         position=payload.position,
         desired_run_state=payload.desired_run_state,
     )
+    if payload.assembly:
+        encoded = json.dumps(payload.assembly.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        request_digest = hashlib.sha256(request_digest + encoded.encode()).digest()
     existing = db.query(models.SpaceWorldEntity).filter(
         models.SpaceWorldEntity.world_id == world.id,
         models.SpaceWorldEntity.owner_user_id == current_user.id,
@@ -1243,6 +1283,8 @@ def create_browser_world_entity(
         create_operation_id=operation_id,
         create_request_digest=request_digest,
     )
+    if payload.assembly:
+        _apply_assembly(request, db, world, current_user, payload.assembly)
     db.add(entity)
     try:
         db.commit()
@@ -1257,6 +1299,11 @@ def create_browser_world_entity(
             return _entity_response(existing, current_user)
         raise HTTPException(status_code=409, detail={"code": "ENTITY_CREATE_CONFLICT"}) from error
     db.refresh(entity)
+    if payload.assembly:
+        from routers.space_realtime import realtime_hub
+        stream = db.get(models.SpaceWorldEventStream, world.id)
+        if stream:
+            realtime_hub.notify_terrain_from_thread(str(world.id), stream.last_event_id)
     return _entity_response(entity, current_user)
 
 

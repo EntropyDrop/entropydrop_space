@@ -51,8 +51,13 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+pub const MAX_ENTITIES: usize = 4096;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+
 pub fn save(path: &Path, value: &Save) -> Result<()> {
+    validate_save(value, &value.world, &value.source_hash)?;
     let json = serde_json::to_vec(value)?;
+    ensure!(json.len() <= MAX_BYTES, "Save exceeds size limit");
     let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     zip.write_all(&json)?;
     atomic_write(path, &zip.finish()?)
@@ -61,10 +66,15 @@ pub fn load(path: &Path, world: &str, source_hash: &str) -> Result<Save> {
     let file = File::open(path)?;
     let mut json = Vec::new();
     flate2::read::GzDecoder::new(file)
-        .take(128 * 1024 * 1024 + 1)
+        .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut json)?;
-    ensure!(json.len() <= 128 * 1024 * 1024, "Save exceeds size limit");
+    ensure!(json.len() <= MAX_BYTES, "Save exceeds size limit");
     let value: Save = serde_json::from_slice(&json)?;
+    validate_save(&value, world, source_hash)?;
+    Ok(value)
+}
+
+fn validate_save(value: &Save, world: &str, source_hash: &str) -> Result<()> {
     ensure!(
         value.schema == 1 && value.world == world,
         "Save belongs to a different world or schema"
@@ -81,7 +91,7 @@ pub fn load(path: &Path, world: &str, source_hash: &str) -> Result<Save> {
     );
     ensure!(
         value.edits.len() <= 2_000_000
-            && value.entities.len() <= 4096
+            && value.entities.len() <= MAX_ENTITIES
             && value.checkpoints.len() <= 4096
             && value.backpack.len() <= 4096,
         "Save exceeds object limits"
@@ -140,5 +150,5 @@ pub fn load(path: &Path, world: &str, source_hash: &str) -> Result<Save> {
     for r in &value.backpack {
         crate::protocol::validate(r)?;
     }
-    Ok(value)
+    Ok(())
 }

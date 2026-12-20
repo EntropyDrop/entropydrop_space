@@ -1409,7 +1409,7 @@ def apply_terrain_mutation_batch(
 
 
 def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_user,
-                                  *, hosted_chunks=None, external_build=False, commit=True, require_empty=False):
+                                  *, hosted_chunks=None, external_build=False, commit=True, require_empty=False, assembly_chunks=None):
     """Shared transaction body; external_build requires a scoped API authorization."""
     world = _require_world_membership(db, str(world_id), current_user, for_update=True)
     batch_id = str(batch_request.batch_id)
@@ -1421,7 +1421,7 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
     if receipt is not None:
         # A disassembly retries through its entity receipt. An unrelated terrain
         # receipt must never count as a successful placement before deletion.
-        if require_empty:
+        if require_empty or assembly_chunks is not None:
             raise HTTPException(409, detail={"code": "ENTITY_OPERATION_ID_REUSED"})
         return _terrain_receipt_response(world.id, batch_id, receipt.result)
 
@@ -1468,6 +1468,8 @@ def _apply_terrain_mutation_batch(request, world_id, batch_request, db, current_
             normalized.append((mutation.kind, chunk, x, y, z))
         touched_chunks.add(chunk)
 
+    if assembly_chunks is not None and not touched_chunks.issubset(assembly_chunks):
+        raise HTTPException(422, detail={"code": "INVALID_ASSEMBLY_CHUNKS"})
     if len(touched_chunks) > SPACE_TERRAIN_MAX_CHUNKS_PER_BATCH:
         raise HTTPException(status_code=413, detail={
             "code": "TERRAIN_BATCH_TOO_MANY_CHUNKS",

@@ -111,6 +111,7 @@ pub struct Runtime {
     requests: Sender<WorkerCommand>,
     pub responses: Receiver<Result<Frame>>,
     pub busy: bool,
+    sent_edit_revision: u64,
     pub sent_edits: BTreeMap<Cell, u32>,
     sent_chunks: HashSet<(i32, i32)>,
     sent_revision: Option<u64>,
@@ -144,6 +145,7 @@ impl Runtime {
             requests,
             responses,
             busy: false,
+            sent_edit_revision: 0,
             sent_edits: BTreeMap::new(),
             sent_chunks: HashSet::new(),
             sent_revision: None,
@@ -222,13 +224,9 @@ impl Runtime {
             chunk_updates.push((key, None));
         }
 
-        let edits = world
-            .edits
-            .iter()
-            .filter(|(c, v)| self.sent_edits.get(c) != Some(v))
-            .map(|(c, v)| (*c, *v))
-            .collect();
-
+        let edits = world.edits.changes_since(self.sent_edit_revision);
+        // Advance the sent snapshot only if the worker accepted this frame.
+        let sent = edits.clone();
         self.requests
             .try_send(WorkerCommand::Step(SimStepInput {
                 epoch: revision,
@@ -243,7 +241,8 @@ impl Runtime {
             }))
             .context("Send entity runtime frame")?;
         self.sent_revision = Some(revision);
-        self.sent_edits.clone_from(&world.edits);
+        self.sent_edits.extend(sent);
+        self.sent_edit_revision = world.edits.revision();
         self.busy = true;
         Ok(())
     }

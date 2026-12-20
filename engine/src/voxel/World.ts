@@ -26,7 +26,7 @@ import {
   type WorldEditPersistenceOptions,
 } from './WorldEditPersistence.ts';
 import {
-  normalizeWorldTerrainDecoration, parseStoredTerrainDecoration, TerrainDecorationLayer, type TerrainDecoration,
+  normalizeWorldTerrainDecoration, parseStoredTerrainDecoration, terrainDecorationChunkKey, TerrainDecorationLayer, type TerrainDecoration,
 } from './TerrainDecorationLayer.ts';
 import { TerrainDecorationMeshes } from './TerrainDecorationMeshes.ts';
 import { TerrainDecorationCollision } from './TerrainDecorationCollision.ts';
@@ -1007,8 +1007,32 @@ export class World {
     return snapshot?.get(Chunk.getIndex(lx, wy, lz)) ?? null;
   }
 
+  private reservedCells: Set<string> | null = null;
+  private reservedChunks: Set<string> | null = null;
+
+  /** Protect tentative terrain from overlapping edits until a conversion
+   * commits or rolls back. Microcells share their standard cell's lifetime. */
+  reserveConversion(cells: Iterable<{ x: number; y: number; z: number; micro?: boolean } | { mx: number; my: number; mz: number }>) {
+    const reserved = this.reservedCells = new Set<string>();
+    const chunks = this.reservedChunks = new Set<string>();
+    for (const cell of cells) {
+      const [x, y, z] = 'mx' in cell ? [cell.mx, cell.my, cell.mz] : [cell.x, cell.y, cell.z];
+      const scale = 'mx' in cell || cell.micro ? MICRO_DIVISIONS : 1;
+      const wx = Math.floor(x / scale), wz = Math.floor(z / scale);
+      reserved.add(this.proceduralParentKey(wx, Math.floor(y / scale), wz));
+      chunks.add(terrainDecorationChunkKey(wx, wz));
+    }
+    return () => {
+      this.reservedCells = this.reservedChunks = null;
+    };
+  }
+
+  private isReserved(x: number, y: number, z: number) {
+    return this.reservedCells?.has(this.proceduralParentKey(x, y, z)) === true;
+  }
+
   setBlock(wx: number, wy: number, wz: number, blockType: number, updateMesh = true, color: number | string = DEFAULT_BLOCK_COLOR, materialId = 0) {
-    if (wy < 0 || wy >= CHUNK_SIZE_Y) return false;
+    if (wy < 0 || wy >= CHUNK_SIZE_Y || this.isReserved(wx, wy, wz)) return false;
     const { cx, cz, lx, lz } = this.worldToChunkCoords(wx, wz);
     const chunk = this.getOrCreateChunk(cx, cz);
     let clearedMicro = 0;
@@ -1131,6 +1155,7 @@ export class World {
   }
 
   subdivideBlock(wx: number, wy: number, wz: number) {
+    if (this.isReserved(wx, wy, wz)) return 0;
     wx = wrapX(wx);
     wz = wrapZ(wz);
     const block = this.getBlock(wx, wy, wz);
@@ -1167,7 +1192,7 @@ export class World {
     const wx = Math.floor(mx / MICRO_DIVISIONS);
     const wy = Math.floor(my / MICRO_DIVISIONS);
     const wz = Math.floor(mz / MICRO_DIVISIONS);
-    if (this.getBlock(wx, wy, wz) !== BlockTypes.AIR) return false;
+    if (this.isReserved(wx, wy, wz) || this.getBlock(wx, wy, wz) !== BlockTypes.AIR) return false;
     const normalizedMaterial = normalizeVoxelMaterialId(materialId);
     const ok = this.microVoxels.set(mx, my, mz, color, part, normalizedMaterial);
     if (ok) {
@@ -1220,6 +1245,7 @@ export class World {
   }
 
   removeMicroBlock(mx: number, my: number, mz: number) {
+    if (this.isReserved(Math.floor(mx / MICRO_DIVISIONS), Math.floor(my / MICRO_DIVISIONS), Math.floor(mz / MICRO_DIVISIONS))) return false;
     mx = wrapMicroX(mx);
     mz = wrapMicroZ(mz);
     const publishedColor = this.microVoxels.getPublishedCollisionColor(mx, my, mz);
@@ -1266,6 +1292,7 @@ export class World {
   }
 
   clearMicroStandardCell(wx: number, wy: number, wz: number) {
+    if (this.isReserved(wx, wy, wz)) return 0;
     wx = wrapX(wx);
     wz = wrapZ(wz);
     const { cx, cz } = this.worldToChunkCoords(wx, wz);
@@ -3006,7 +3033,17 @@ export class World {
     }
   }
 
-  /** Force pending browser-local terrain edits to durable storage. */
+  /** Capture a revision-checked conversion without creating an outbox entry. */
+  captureRemoteAssembly(apply: () => void) {
+    if (!this.editPersistence) throw new Error('Terrain sync is unavailable.');
+    const edits = this.editPersistence.captureConversion(apply);
+    return this.editPersistence.assemblyTerrain(edits, key => {
+      if (this.pendingRemoteChunkUpdates.has(key) || this.pendingRemoteChunkApply?.key === key
+          || this.pendingTerrainSnapshots.has(key)) throw new Error('Terrain is updating. Try again shortly.');
+      return this.remoteChunkRevisions.get(key) ?? 0;
+    });
+  }
+
   flushPersistedEdits() {
     return this.editPersistence?.flush() ?? false;
   }
@@ -3094,7 +3131,9 @@ export class World {
     let completedChunks = 0;
     while (completedChunks < MAX_REMOTE_CHUNKS_PER_FRAME) {
       if (!this.pendingRemoteChunkApply) {
-        const next = this.pendingRemoteChunkUpdates.entries().next();
+        const entries = this.pendingRemoteChunkUpdates.entries();
+        let next = entries.next();
+        while (!next.done && this.reservedChunks?.has(next.value[0])) next = entries.next();
         if (next.done) return;
         const [key, update] = next.value;
         this.pendingRemoteChunkUpdates.delete(key);
@@ -3395,6 +3434,7 @@ export class World {
    */
   setTerrainDecoration(value: unknown): TerrainDecoration {
     const candidate = normalizeWorldTerrainDecoration(value);
+    if (this.isReserved(candidate.x, candidate.y, candidate.z)) throw new Error('Wait for the previous edit to finish saving.');
     if (this.getBlock(candidate.x, candidate.y, candidate.z) === BlockTypes.AIR) {
       throw new Error('Decorations attach to standard terrain blocks.');
     }
@@ -3408,6 +3448,7 @@ export class World {
   }
 
   removeTerrainDecoration(value: Pick<TerrainDecoration, 'x' | 'y' | 'z' | 'id'>) {
+    if (this.isReserved(value.x, value.y, value.z)) return null;
     const removed = this.terrainDecorations.remove(value.x, value.z, value.id);
     if (removed) this.editPersistence?.recordDecorationRemoval(removed);
     return removed;
@@ -3415,7 +3456,11 @@ export class World {
 
   applyRemoteChunkUpdates(updates: TerrainEditChunk[]) {
     if (!Array.isArray(updates) || updates.length === 0) return;
-    for (const update of updates) this.applyRemoteChunkUpdate(update);
+    for (const update of updates) {
+      if (this.reservedChunks?.has(World.getChunkKey(wrapChunkX(update.chunk_x), wrapChunkZ(update.chunk_z)))) {
+        this.queueRemoteChunkUpdates([update]);
+      } else this.applyRemoteChunkUpdate(update);
+    }
   }
 
   private applyRemoteChunkUpdate(update: TerrainEditChunk) {

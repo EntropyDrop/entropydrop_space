@@ -10,7 +10,7 @@ import {
 } from '../torus/TorusWorld.ts';
 import type { SpaceStorage } from '../storage/SpaceStorage.ts';
 import { normalizeVoxelMaterialId, VoxelMaterialIds } from './VoxelMaterials.ts';
-import { MAX_TERRAIN_DECORATIONS_PER_CHUNK } from '../constants/SpaceConstants.ts';
+import { MAX_STORED_STANDARD_EDITS, MAX_TERRAIN_DECORATIONS_PER_CHUNK } from '../constants/SpaceConstants.ts';
 import {
   parseStoredTerrainDecoration,
   storedTerrainDecoration,
@@ -34,7 +34,6 @@ const MAX_ZONES_PER_BATCH = 4;
 const SURFACE_ZONE_SIZE_CHUNKS = 32;
 const OUTBOX_HIGH_WATER_MUTATIONS = 16_384;
 const OUTBOX_LOW_WATER_MUTATIONS = 8_192;
-const MAX_STORED_STANDARD_EDITS = 250_000;
 const MAX_STORED_MICRO_EDITS = 500_000;
 
 export interface WorldEditStorage extends SpaceStorage {}
@@ -67,6 +66,11 @@ export interface TerrainEditChunk {
   micro: unknown[];
   /** Server object form; omitted or empty means the chunk has no decorations. */
   decorations?: unknown[];
+}
+
+export interface AssemblyTerrain {
+  chunks: { chunk_x: number; chunk_z: number; revision: number }[];
+  batches: { batch_id: string; dedupe_epoch: 1; created_at_ms: number; mutations: TerrainMutation[] }[];
 }
 
 export interface WorldEditRemote {
@@ -222,7 +226,7 @@ interface BatchFootprint {
 // are append-only while collecting; a server size split creates fresh arrays.
 const batchFootprints = new WeakMap<TerrainMutation[], BatchFootprint>();
 
-function batchAcceptsMutation(batch: PersistedMutationBatch, mutation: TerrainMutation) {
+function batchAcceptsMutation(batch: Pick<PersistedMutationBatch, 'mutations'>, mutation: TerrainMutation) {
   let footprint = batchFootprints.get(batch.mutations);
   if (!footprint || footprint.indexedMutations > batch.mutations.length) {
     footprint = { indexedMutations: 0, chunkKeys: new Set(), zoneKeys: new Set() };
@@ -759,50 +763,90 @@ export class WorldEditPersistence {
     return removed;
   }
 
+  private snapshot() {
+    if (!this.remote && (this.standardEdits.size > MAX_STORED_STANDARD_EDITS || this.microEdits.size > MAX_STORED_MICRO_EDITS)) {
+      throw new Error('World edit capacity exceeded. Export your build before closing this tab.');
+    }
+    // The server is authoritative in remote mode. Persist only the durable
+    // outbox: acknowledged world snapshots are fetched by AOI and must not be
+    // copied into every player's IndexedDB or synchronously JSON-stringified
+    // after every local edit.
+    const hasLocalOverlay = !this.remote && (
+      this.standardEdits.size > 0 || this.microEdits.size > 0 || (this.decorations?.size ?? 0) > 0
+    );
+    if (!hasLocalOverlay && this.pendingBatches.length === 0) {
+      return null;
+    } else {
+      const payload = {
+        version: STORAGE_SCHEMA_VERSION,
+        worldId: this.worldId,
+        ...(!this.remote ? {
+          standard: [...this.standardEdits.values()].map(edit => (
+            edit.material === VoxelMaterialIds.DEFAULT
+              ? [edit.x, edit.y, edit.z, edit.block, edit.color]
+              : [edit.x, edit.y, edit.z, edit.block, edit.color, edit.material]
+          )),
+          micro: [...this.microEdits.values()].map(edit => (
+            edit.part || edit.material !== VoxelMaterialIds.DEFAULT
+              ? [edit.mx, edit.my, edit.mz, edit.color, edit.part, edit.material]
+              : [edit.mx, edit.my, edit.mz, edit.color]
+          )),
+          ...(this.decorations?.size
+            ? { decorations: [...this.decorations.all()].map(storedTerrainDecoration) }
+            : {}),
+        } : {}),
+        pendingBatches: this.pendingBatches,
+        savedAt: Date.now(),
+      };
+      return JSON.stringify(payload);
+    }
+  }
+
+  private committingPair = false;
+  private localWrite = 0;
+
+  /** Do not let a lifecycle flush split a terrain/entity conversion. */
+  commitWithEntities(storage: SpaceStorage | null, key: string, entities: string) {
+    if (this.remote || !storage?.commit || storage !== this.storage || this.committingPair) {
+      throw new Error('Atomic saves are unavailable. Try again when storage is ready.');
+    }
+    const values = new Map([[this.storageKey, this.snapshot()], [key, entities]]);
+    const write = storage.commit(values);
+    this.localWrite++;
+    this.dirty = false;
+    if (!write) return;
+    this.committingPair = true;
+    return write.then(() => {
+      this.committingPair = false;
+      if (this.dirty) this.scheduleSave();
+    }, error => {
+      this.committingPair = false;
+      this.dirty = true;
+      throw error;
+    });
+  }
+
   flush() {
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (!this.dirty || !this.storage || !this.worldId) return false;
-
+    if (!this.dirty || !this.storage || !this.worldId || this.committingPair) return false;
     try {
-      // The server is authoritative in remote mode. Persist only the durable
-      // outbox: acknowledged world snapshots are fetched by AOI and must not be
-      // copied into every player's IndexedDB or synchronously JSON-stringified
-      // after every local edit.
-      const hasLocalOverlay = !this.remote && (
-        this.standardEdits.size > 0 || this.microEdits.size > 0 || (this.decorations?.size ?? 0) > 0
-      );
-      if (!hasLocalOverlay && this.pendingBatches.length === 0) {
-        this.storage.removeItem(this.storageKey);
-      } else {
-        const payload = {
-          version: STORAGE_SCHEMA_VERSION,
-          worldId: this.worldId,
-          ...(!this.remote ? {
-            standard: [...this.standardEdits.values()].map(edit => (
-              edit.material === VoxelMaterialIds.DEFAULT
-                ? [edit.x, edit.y, edit.z, edit.block, edit.color]
-                : [edit.x, edit.y, edit.z, edit.block, edit.color, edit.material]
-            )),
-            micro: [...this.microEdits.values()].map(edit => (
-              edit.part || edit.material !== VoxelMaterialIds.DEFAULT
-                ? [edit.mx, edit.my, edit.mz, edit.color, edit.part, edit.material]
-                : [edit.mx, edit.my, edit.mz, edit.color]
-            )),
-            ...(this.decorations?.size
-              ? { decorations: [...this.decorations.all()].map(storedTerrainDecoration) }
-              : {}),
-          } : {}),
-          pendingBatches: this.pendingBatches,
-          savedAt: Date.now(),
-        };
-        this.storage.setItem(this.storageKey, JSON.stringify(payload));
-      }
+      const value = this.snapshot();
+      if (!this.remote && this.storage.commit) {
+        const write = ++this.localWrite;
+        const pending = this.storage.commit(new Map([[this.storageKey, value]]));
+        pending?.catch(() => {
+          // A newer snapshot already includes these changes.
+          if (write === this.localWrite) this.dirty = true;
+        });
+      } else if (value === null) this.storage.removeItem(this.storageKey);
+      else this.storage.setItem(this.storageKey, value);
       this.dirty = false;
       return true;
     } catch (error) {
+      this.storage.onWriteError?.(error);
       console.warn('Space could not persist world edits in browser storage.', error);
       return false;
     }
@@ -903,7 +947,48 @@ export class WorldEditPersistence {
     }
   }
 
+  private conversionEdits: TerrainMutation[] | null = null;
+
+  /** Capture the actual edits, including generated microcell materialization.
+   * These are sent with entity creation, never through the ordinary outbox. */
+  captureConversion(apply: () => void) {
+    if (!this.remote || this.conversionEdits) throw new Error('Invalid terrain conversion.');
+    this.conversionEdits = [];
+    try {
+      apply();
+      return this.conversionEdits;
+    } finally {
+      this.conversionEdits = null;
+    }
+  }
+
+  assemblyTerrain(edits: TerrainMutation[], revision: (key: string) => number): AssemblyTerrain {
+    const keys = new Set(edits.map(chunkKeyForMutation));
+    if (this.blockedCode || this.resyncRequired || !keys.size) throw new Error('Terrain is not ready for assembly.');
+    const chunks = Array.from(keys, key => {
+      const [cx, cz] = key.split(',').map(Number);
+      if (this.activeRemoteReplacements.has(key) || this.hasPendingEditsForChunk(cx, cz)) {
+        throw new Error('Wait for the selected terrain to finish syncing, then try again.');
+      }
+      return { chunk_x: cx, chunk_z: cz, revision: revision(key) };
+    });
+    const batches: AssemblyTerrain['batches'] = [];
+    for (const edit of edits) {
+      let batch = batches.at(-1);
+      if (!batch || batch.mutations.length >= this.maxMutationsPerBatch || !batchAcceptsMutation(batch, edit)) {
+        batch = { batch_id: createBatchId(), dedupe_epoch: 1, created_at_ms: Date.now(), mutations: [] };
+        batches.push(batch);
+      }
+      batch.mutations.push(edit);
+    }
+    return { chunks, batches };
+  }
+
   private enqueueMutation(mutation: TerrainMutation) {
+    if (this.conversionEdits) {
+      this.conversionEdits.push(mutation);
+      return;
+    }
     const cursor = this.activeRemoteReplacements.get(chunkKeyForMutation(mutation));
     if (cursor) {
       if (cursor.baselineReady) this.applyMutationToReplacementBaseline(cursor, mutation);

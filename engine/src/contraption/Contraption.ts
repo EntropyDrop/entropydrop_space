@@ -2038,6 +2038,7 @@ export class Contraption {
         color: b.color === undefined ? undefined : normalizeColor(b.color),
         materialId: normalizeVoxelMaterialId(b.materialId),
         block: b.block,
+        ...(b.part ? { part: b.part } : {}),
         entityId: b.entityId || this.rootComponentId
       }));
 
@@ -2133,6 +2134,7 @@ export class Contraption {
         color: b.color === undefined ? undefined : normalizeColor(b.color),
         materialId: normalizeVoxelMaterialId(b.materialId),
         block: b.block,
+        ...(b.part ? { part: b.part } : {}),
         entityId: b.entityId || this.rootComponentId
       }));
 

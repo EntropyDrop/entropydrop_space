@@ -337,3 +337,23 @@ test('a physics release retries the identical checkpoint after losing its acknow
   assert.deepEqual(requests[0], requests[1]);
   assert.equal(CheckpointEntityRequest.decode(requests[0]).releaseExecutionLease, true);
 });
+
+test('assembly retries lost receipts with identical entity and terrain operations', async () => {
+  const requests: string[] = [];
+  const client = new SpaceEntityClient('https://api.test', 'token', 'world-1', async (url, options) => {
+    assert.match(String(url), /entities\/browser$/);
+    requests.push(String(options?.body));
+    if (requests.length === 1) throw new Error('Lost reply');
+    return Response.json(entity(), { status: 201 });
+  });
+  const assembly = {
+    chunks: [{ chunk_x: 0, chunk_z: 0, revision: 5 }],
+    batches: [{ batch_id: crypto.randomUUID(), created_at_ms: Date.now(), dedupe_epoch: 1 as const,
+      mutations: [{ kind: 'set_standard' as const, x: 1, y: 32, z: 2, block: 0, color: 0 }] }],
+  };
+  await client.assembleBrowser({ definition, position: { x_cm: 100, y_cm: 3200, z_cm: 200 },
+    snapshot: { position: [1, 32, 2] }, desired_run_state: 'stopped' }, assembly);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  assert.deepEqual(JSON.parse(requests[0]).assembly, assembly);
+});

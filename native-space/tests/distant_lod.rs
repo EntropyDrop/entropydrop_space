@@ -233,7 +233,7 @@ fn cached_coverage_publishes_before_fine_sources_and_skips_edited_zones() {
             camera: [256.0, 100.0, 256.0],
             height: 720,
             torus: true,
-            edits: Vec::new(),
+            edits: Some(Vec::new()),
         })
         .unwrap();
     assert_eq!(first.refined_zones, 0);
@@ -250,7 +250,7 @@ fn cached_coverage_publishes_before_fine_sources_and_skips_edited_zones() {
                 camera: [256.0, 100.0, 256.0],
                 height: 720,
                 torus: true,
-                edits: Vec::new(),
+                edits: Some(Vec::new()),
             })
             .unwrap();
     }
@@ -261,7 +261,7 @@ fn cached_coverage_publishes_before_fine_sources_and_skips_edited_zones() {
             camera: [256.0, 100.0, 256.0],
             height: 720,
             torus: true,
-            edits: Vec::new(),
+            edits: Some(Vec::new()),
         })
         .unwrap();
     assert!(idle.tiles.is_empty());
@@ -272,7 +272,7 @@ fn cached_coverage_publishes_before_fine_sources_and_skips_edited_zones() {
             camera: [256.0, 100.0, 256.0],
             height: 720,
             torus: true,
-            edits: vec![(Cell::new(1, 2, 3, false), 0)],
+            edits: Some(vec![(Cell::new(1, 2, 3, false), 0)]),
         })
         .unwrap();
     assert_eq!(edited_first.cache_restored_zones, 127);

@@ -160,6 +160,8 @@ export interface SpaceSurfaceSnapshotRemote {
     complete: boolean;
     /** Cached coverage is ready; the regular streaming poll applies fresh versions. */
     revalidating?: boolean;
+    /** Local generation exhausted its bounded worker restarts. */
+    generationPaused?: boolean;
   }>;
 }
 

@@ -425,12 +425,12 @@ test('refresh persistence restores dynamic child body parameters and motion', ()
   assert.deepEqual(requireValue(restoredBody).angularVelocity.toArray(), requireValue(childBody).angularVelocity.toArray());
 });
 
-test('disassembling or removing contraption updates storage so it stays removed after reload', () => {
+test('removing a contraption updates storage so it stays removed after reload', () => {
   const storage = new MockStorage();
   const worldId = 'test-world-persist-2';
 
   const scene = new THREE.Scene();
-  const manager = new ContraptionManager(scene, null, null, null);
+  const manager = new ContraptionManager(scene, null, null, null, storage);
   manager.setWorldId(worldId);
 
   const slot = {
@@ -448,7 +448,9 @@ test('disassembling or removing contraption updates storage so it stays removed 
   const created = manager.buildFromSlot(slot, new THREE.Vector3(50, 10, 50), null, true);
   assert.ok(created);
 
-  // Remove the entity
+  const saved = new ContraptionManager(new THREE.Scene(), null, null, null, storage);
+  saved.setWorldId(worldId);
+  assert.equal(saved.loadEntitiesFromStorage(), 1);
   manager.removeContraption(created);
   assert.equal(manager.contraptions.length, 0);
 

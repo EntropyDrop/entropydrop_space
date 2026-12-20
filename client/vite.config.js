@@ -59,9 +59,12 @@ export default defineConfig(({ mode }) => {
             || id.endsWith('/engine/contraption/BehaviorAgent.ts')) return 'agent';
           if (id.endsWith('/engine/contraption/Blueprints.ts')) return 'blueprints';
           if (id.includes('/components/monitoring/')) return 'admin-monitoring';
-          // Both simulation and the script host use this data-only layer.
+          // Both simulation and the script host use these shared data types and input adapters.
           // Keeping it outside either runtime prevents a circular chunk edge.
           if (id.includes('/engine/src/constants/')
+            || id.endsWith('/engine/src/voxel/MicroGrid.ts')
+            || id.endsWith('/engine/src/voxel/VoxelMaterials.ts')
+            || id.endsWith('/engine/src/contraption/EntityInput.ts')
             || id.endsWith('/engine/src/contraption/Decorations.ts')) return 'entity-data';
           // The contract reads this data at module initialization. Keep it out of
           // the runtime chunk, which imports simulation code and creates a cycle.

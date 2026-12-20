@@ -12,7 +12,8 @@ pub struct View {
     pub camera: [f64; 3],
     pub height: u32,
     pub torus: bool,
-    pub edits: Vec<(crate::world::Cell, u32)>,
+    /// None reuses the previous edit snapshot. Some(empty) clears it.
+    pub edits: Option<Vec<(crate::world::Cell, u32)>>,
 }
 
 #[derive(Deserialize)]

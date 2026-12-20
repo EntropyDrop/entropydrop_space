@@ -288,3 +288,73 @@ test('local distant terrain bakes closest zones first without network calls, res
   assert.equal(manifests.size, 0);
   assert.equal(blobs.size, 0);
 });
+
+test('review: a failing distant zone does not starve the other zones', async () => {
+  let worker!: LocalDistantWorkerLike;
+  const sent: Array<{ requestId: number; zoneX: number; zoneZ: number }> = [];
+  const remote = createLocalDistantTerrainRemote(42, 3, {
+    yieldMs: 0, byteCache: {} as SurfaceByteCache,
+    createWorker() {
+      worker = { onmessage: null, onerror: null, postMessage(req) { sent.push(req); }, terminate() {} };
+      return worker;
+    },
+  });
+  await remote.loadAll(() => {});
+  assert.ok(sent.length > 0);
+  for (let i = 0; i < 5; i++) {
+    const current = sent.at(-1)!;
+    if (current.zoneX !== sent[0].zoneX || current.zoneZ !== sent[0].zoneZ) break;
+    worker.onmessage?.({ data: { ...current, error: 'simulated failure' } } as MessageEvent);
+  }
+  assert.ok(sent.some(q => q.zoneX !== sent[0].zoneX || q.zoneZ !== sent[0].zoneZ));
+});
+
+test('a restored offline page resumes baking and ignores the previous worker', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const page = new EventTarget();
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: page });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const workers: LocalDistantWorkerLike[] = [];
+  const sent: number[] = [];
+  const remote = createLocalDistantTerrainRemote(42, 3, {
+    byteCache: {} as SurfaceByteCache, yieldMs: 0,
+    createWorker() {
+      const w: LocalDistantWorkerLike = {
+        onmessage: null, onerror: null, postMessage(req) { sent.push(req.requestId); }, terminate() {},
+      };
+      workers.push(w);
+      return w;
+    },
+  });
+  await remote.loadAll(() => {});
+  const old = workers[0].onmessage!;
+  for (let i = 0; i < 2; i++) {
+    page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+    page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+  }
+  old({ data: { requestId: sent[0], error: 'late error' } } as MessageEvent);
+  assert.equal(workers.length, 3);
+  assert.deepEqual(sent, [1, 2, 3]);
+  page.dispatchEvent(new Event('pagehide'));
+});
+
+test('repeated worker crashes pause distant terrain until cache reset', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  const remote = createLocalDistantTerrainRemote(42, 3, {
+    byteCache: {} as SurfaceByteCache, yieldMs: 0,
+    createWorker() { attempts++; throw new Error('worker unavailable'); },
+  });
+  await remote.loadAll(() => {});
+  for (const ms of [500, 1000, 2000]) t.mock.timers.tick(ms);
+  assert.equal(attempts, 4);
+  t.mock.timers.tick(60000);
+  assert.equal((await remote.loadAll(() => {})).generationPaused, true);
+  assert.equal(attempts, 4);
+  await remote.clearCache!();
+  assert.equal((await remote.loadAll(() => {})).generationPaused, undefined);
+  assert.equal(attempts, 5);
+});

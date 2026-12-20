@@ -430,7 +430,7 @@ impl Game {
             self.camera.position.to_array(),
             renderer.frame_height().max(720),
             self.torus,
-            self.world.revision,
+            self.world.edits.revision(),
         );
         let delay = if self.distant_failed {
             1000
@@ -447,7 +447,9 @@ impl Game {
                 camera: view.0,
                 height: view.1,
                 torus: view.2,
-                edits: self.world.edits.iter().map(|(c, v)| (*c, *v)).collect(),
+                edits: (self.distant_failed
+                    || self.last_lod_view.is_none_or(|prev| prev.3 != view.3))
+                .then(|| self.world.edits.iter().map(|(c, v)| (*c, *v)).collect()),
             })
         {
             self.last_lod = Instant::now();
@@ -545,7 +547,7 @@ impl Game {
                         self.driver = None;
                     }
                     self.checkpoints = frame.checkpoints.clone();
-                    self.runtime_frame = Some(frame);
+                    self.runtime_frame = (!frame.entities.is_empty()).then_some(frame);
                 }
             }
         }

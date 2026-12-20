@@ -20,9 +20,10 @@ from tests.test_space_entities import _entity
 from tests.test_surface_postgres import postgres
 
 
-@pytest.mark.parametrize('phase', ['prepare', 'invalid_prepare', 'result'])
+@pytest.mark.parametrize('phase', ['prepare', 'invalid_prepare', 'result', 'local_edit', 'distant_edit'])
 def test_hosted_payload_work_releases_world_lock_and_fences_new_edits(postgres, monkeypatch, phase):
     engine, world_id = postgres
+    committing = phase in ('result', 'local_edit', 'distant_edit')
     entity_id, instance_id = str(uuid.uuid4()), str(uuid.uuid4())
     definition = encode_inventory_resource('entity', _entity('Hosted lock test'))
     monkeypatch.setattr(settings, 'SPACE_HOSTING_ENABLED', True)
@@ -38,7 +39,7 @@ def test_hosted_payload_work_releases_world_lock_and_fences_new_edits(postgres, 
         db.add(models.SpaceHostingWorker(world_id=world_id, instance_id=instance_id, epoch=1, core_cpu_ids=[2],
             lease_expires_at=dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)))
         db.commit()
-        payload = worker.prepare(db, world_id, instance_id, entity_id, [2]) if phase == 'result' else None
+        payload = worker.prepare(db, world_id, instance_id, entity_id, [2]) if committing else None
     entered, release = threading.Event(), threading.Event()
     validate = worker.validate_hosted_definition
     def slow_validation(value):
@@ -50,7 +51,7 @@ def test_hosted_payload_work_releases_world_lock_and_fences_new_edits(postgres, 
     monkeypatch.setattr(worker, 'validate_hosted_definition', slow_validation)
     def run():
         with Session(engine) as db:
-            if phase != 'result':
+            if not committing:
                 return worker.prepare(db, world_id, instance_id, entity_id, [2])
             result = {'entities': [{'id': entity_id, 'elapsed_ms': 50,
                 'definition_base64': base64.b64encode(definition).decode(),
@@ -63,16 +64,27 @@ def test_hosted_payload_work_releases_world_lock_and_fences_new_edits(postgres, 
             with Session(engine) as writer:
                 writer.execute(text("SET LOCAL lock_timeout = '300ms'"))
                 _require_world_membership(writer, world_id, SimpleNamespace(id='lock-user'), for_update=True)
-                entity = writer.get(models.SpaceWorldEntity, (world_id, entity_id))
-                entity.revision += 1
+                if phase in ('local_edit', 'distant_edit'):
+                    cx = 0 if phase == 'local_edit' else 100
+                    assert ((cx, 0) in {(c["chunk_x"], c["chunk_z"]) for c in payload["chunks"]}) == (cx == 0)
+                    writer.add(models.SpaceWorldEventStream(world_id=world_id, last_event_id=1))
+                    writer.add(models.SpaceChunkSnapshot(world_id=world_id, chunk_x=cx, chunk_z=0,
+                        revision=1, last_event_id=1, content_hash=bytes(32), payload=b''))
+                else:
+                    entity = writer.get(models.SpaceWorldEntity, (world_id, entity_id))
+                    entity.revision += 1
                 writer.commit()
         finally:
             release.set()
         result = pending.result(timeout=10)
     with Session(engine) as db:
         entity = db.get(models.SpaceWorldEntity, (world_id, entity_id))
+        if phase == 'distant_edit':
+            assert result is True
+            assert entity.hosting_remaining_ms == 11_950
+            return
         assert entity.hosting_enabled and entity.hosting_remaining_ms == 12_000
-        if phase == 'result':
+        if committing:
             assert result is False
         elif phase == 'invalid_prepare':
             assert result is None

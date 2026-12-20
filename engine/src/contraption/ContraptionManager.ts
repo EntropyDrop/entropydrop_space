@@ -1,3 +1,4 @@
+import { planWorldAssembly, type WorldAssemblyPlan } from './WorldAssembly.ts';
 import type { World } from '../voxel/World.ts';
 import type { Chunk } from '../voxel/Chunk.ts';
 import type { ContraptionPhysics } from '../physics/ContraptionPhysics.ts';
@@ -16,7 +17,11 @@ interface EntitySound {
   playSteamHiss(): unknown; playWrenchClick(): unknown;
 }
 interface EntityParticles { emitSteamPuff(position: THREE.Vector3, count: number): unknown }
-interface EntityPersistence { save?(record: EntityStreamState, options: { definitionChanged: boolean; releaseExecutionLease?: boolean }): unknown; remove?(publicId: string): unknown }
+interface EntityPersistence {
+  assemble?(record: EntityStreamState, terrain: AssemblyTerrain): Promise<void>;
+  save?(record: EntityStreamState, options: { definitionChanged: boolean; releaseExecutionLease?: boolean }): unknown;
+  remove?(publicId: string): unknown;
+}
 type RuntimeContextProvider = () => ScriptRuntimeContext;
 
 import { createWorldScriptCapabilities } from './WorldScriptApi.ts';
@@ -49,7 +54,7 @@ import {
 } from '../torus/TorusWorld.ts';
 import { ActionDomain, executeBasicAction } from '../actions/BasicActions.ts';
 import type { SpaceStorage } from '../storage/SpaceStorage.ts';
-import type { TerrainMutation } from '../voxel/WorldEditPersistence.ts';
+import type { AssemblyTerrain, TerrainMutation } from '../voxel/WorldEditPersistence.ts';
 import { normalizeWorldTerrainDecoration, terrainDecorationChunkKey, type TerrainDecoration } from '../voxel/TerrainDecorationLayer.ts';
 import { MAX_ENTITY_DECORATIONS, MAX_TERRAIN_DECORATIONS_PER_CHUNK } from '../constants/SpaceConstants.ts';
 import { anchoredDecorationCenter, normalizeDecoration, type DecorationDefinition } from './Decorations.ts';
@@ -333,6 +338,7 @@ export class ContraptionManager {
   }
 
   syncContraptionsToLoadedChunks() {
+    if (this.pendingWorldCommit) return;
     if (!this.hasEntityStreamingWindow()) {
       this.lastEntityChunkWindow = null;
       return;
@@ -539,6 +545,10 @@ export class ContraptionManager {
    */
   saveEntitiesToStorage(storage = this.entityStorage()): boolean {
     if (this.entityPersistenceMode === 'none') return false;
+    if (this.pendingWorldCommit) {
+      this.saveAfterCommit = true;
+      return false;
+    }
     if (this.entityPersistenceMode === 'remote') {
       const seenPublicIds = new Set<string>();
       const queue = (record: EntityStreamState) => {
@@ -561,43 +571,79 @@ export class ContraptionManager {
     }
     if (!storage) return false;
     try {
-      const entityRecords: EntityStreamState[] = [];
-      const seenPublicIds = new Set<string>();
-
-      // 1. Active contraptions
-      for (const c of this.contraptions) {
-        if (!c || !c.publicId || c.serverManaged === true) continue;
-        const chunk = this.getContraptionChunk(c) || { id: '0,0', cx: 0, cz: 0 };
-        const record = this.captureContraptionForStreaming(c, chunk);
-        if (record) {
-          entityRecords.push(record);
-          seenPublicIds.add(String(record.publicId));
-        }
-      }
-
-      // 2. Dormant contraptions
-      for (const records of this.dormantContraptions.values()) {
-        for (const record of records.values()) {
-          if (record?.publicId && record.serverManaged !== true && !seenPublicIds.has(String(record.publicId))) {
-            entityRecords.push(record);
-            seenPublicIds.add(String(record.publicId));
-          }
-        }
-      }
-
-      const payload = {
-        type: 'space-entities',
-        version: ENTITY_STORAGE_VERSION,
-        worldId: this.worldId,
-        entities: entityRecords
-      };
-
-      storage.setItem(worldEntitiesStorageKey(this.worldId), JSON.stringify(payload));
+      storage.setItem(worldEntitiesStorageKey(this.worldId), this.serializeEntities());
       return true;
     } catch (err) {
       console.warn('Could not save entities to storage:', err);
       return false;
     }
+  }
+
+  private serializeEntities(exclude?: Contraption) {
+    const entityRecords: EntityStreamState[] = [];
+    const seenPublicIds = new Set<string>();
+
+    // 1. Active contraptions
+    for (const c of this.contraptions) {
+      if (c === exclude || !c || !c.publicId || c.serverManaged === true) continue;
+      const chunk = this.getContraptionChunk(c) || { id: '0,0', cx: 0, cz: 0 };
+      const record = this.captureContraptionForStreaming(c, chunk);
+      if (record) {
+        entityRecords.push(record);
+        seenPublicIds.add(String(record.publicId));
+      }
+    }
+
+    // 2. Dormant contraptions
+    for (const records of this.dormantContraptions.values()) {
+      for (const record of records.values()) {
+        if (record?.publicId && record.publicId !== exclude?.publicId && record.serverManaged !== true && !seenPublicIds.has(String(record.publicId))) {
+          entityRecords.push(record);
+          seenPublicIds.add(String(record.publicId));
+        }
+      }
+    }
+
+    const payload = {
+      type: 'space-entities',
+      version: ENTITY_STORAGE_VERSION,
+      worldId: this.worldId,
+      entities: entityRecords
+    };
+
+    return JSON.stringify(payload);
+  }
+
+  pendingWorldCommit: Promise<boolean> | null = null;
+  private saveAfterCommit = false;
+  lastAssemblyError = '';
+
+  private commitConversion(exclude?: Contraption) {
+    if (this.entityPersistenceMode !== 'browser' || !this.world?.editPersistence) {
+      if (!exclude) this.saveEntitiesToStorage();
+      return;
+    }
+    return this.world.editPersistence.commitWithEntities(this.entityStorage(),
+      worldEntitiesStorageKey(this.worldId), this.serializeEntities(exclude));
+  }
+
+  private waitForConversion(write: Promise<void>, finish: () => void, rollback: (error: unknown) => void, release?: () => void) {
+    this.pendingWorldCommit = write.then(() => {
+      release?.();
+      finish();
+      return true;
+    }, error => {
+      release?.();
+      rollback(error);
+      return false;
+    }).finally(() => {
+      this.pendingWorldCommit = null;
+      if (this.saveAfterCommit) {
+        this.saveAfterCommit = false;
+        this.saveEntitiesToStorage();
+      }
+    });
+    return this.pendingWorldCommit;
   }
 
   /**
@@ -1539,169 +1585,10 @@ export class ContraptionManager {
     if (!finalMode) return null;
     if (!this.world || !this.hasValidSelection()) return null;
 
-    let rawBlocks: RuntimeVoxel[] = [];
-    let originPos = new THREE.Vector3(0, 0, 0);
-    // Read before the voxels are cleared: clearing a standard voxel removes its decorations.
-    // Micro selections subdivide their blocks, which removes decorations by the terrain rule.
-    const liftedDecorations: LiftedTerrainDecoration[] = [];
-
-    if (this.microSelection !== null) {
-      // Sparse micro selection (Selector micro mode): extract exactly the
-      // existing micro voxels at the selected 0.125 m cells.
-      const cells = this.microSelection;
-      let minMx = Infinity, minMy = Infinity, minMz = Infinity;
-      for (const c of cells) {
-        if (c.x < minMx) minMx = c.x;
-        if (c.y < minMy) minMy = c.y;
-        if (c.z < minMz) minMz = c.z;
-      }
-      if (minMx === Infinity) {
-        this.clearSelection();
-        return null;
-      }
-      originPos.set(
-        minMx / MICRO_DIVISIONS,
-        minMy / MICRO_DIVISIONS,
-        minMz / MICRO_DIVISIONS
-      );
-
-      // Subdivide any standard blocks containing selected micro cells that haven't been subdivided yet
-      const subdividedStandardCells = new Set<string>();
-      for (const c of cells) {
-        const wx = Math.floor(c.x / MICRO_DIVISIONS);
-        const wy = Math.floor(c.y / MICRO_DIVISIONS);
-        const wz = Math.floor(c.z / MICRO_DIVISIONS);
-        const cellKey = `${wx},${wy},${wz}`;
-        if (!subdividedStandardCells.has(cellKey)) {
-          if (this.world?.getBlock && this.world.getBlock(wx, wy, wz) !== BlockTypes.AIR) {
-            this.world.subdivideBlock?.(wx, wy, wz);
-          }
-          subdividedStandardCells.add(cellKey);
-        }
-      }
-
-      const affectedChunks = new Set<Chunk>();
-      for (const c of cells) {
-        const extracted = this.world.extractMicroCellRegion?.(c.x, c.y, c.z, c.x, c.y, c.z) || [];
-        for (const micro of extracted) {
-          rawBlocks.push({
-            localX: micro.mx / MICRO_DIVISIONS - minMx / MICRO_DIVISIONS,
-            localY: micro.my / MICRO_DIVISIONS - minMy / MICRO_DIVISIONS,
-            localZ: micro.mz / MICRO_DIVISIONS - minMz / MICRO_DIVISIONS,
-            size: MICRO_SIZE,
-            block: BlockTypes.COLOR_BLOCK,
-            color: micro.color,
-            materialId: micro.materialId,
-            part: micro.part
-          });
-          const { cx, cz } = this.world.worldToChunkCoords(
-            Math.floor(micro.mx / MICRO_DIVISIONS),
-            Math.floor(micro.mz / MICRO_DIVISIONS)
-          );
-          const chunk = this.world.getChunk(cx, cz);
-          if (chunk) affectedChunks.add(chunk);
-        }
-      }
-      for (const chunk of affectedChunks) {
-        chunk.isDirty = true;
-        this.world.dirtyChunks.add(chunk);
-      }
-    } else if (this.connectedSelection !== null) {
-      const bounds = this.getSelectionBounds();
-      if (!bounds) return null;
-      originPos.set(bounds.minX, bounds.minY, bounds.minZ);
-
-      const affectedChunks = new Set<Chunk>();
-      for (const b of this.connectedSelection) {
-        const block = this.world.getBlock(b.x, b.y, b.z);
-        if (block !== BlockTypes.AIR) {
-          rawBlocks.push({
-            localX: b.x - bounds.minX,
-            localY: b.y - bounds.minY,
-            localZ: b.z - bounds.minZ,
-            size: 1,
-            block,
-            color: this.world.getBlockColor(b.x, b.y, b.z),
-            materialId: this.world.getBlockMaterial?.(b.x, b.y, b.z) ?? 0,
-          });
-          liftedDecorations.push(...this.terrainDecorationsAt(b.x, b.y, b.z));
-          this.world.setBlock(b.x, b.y, b.z, BlockTypes.AIR, false);
-          const { cx, cz } = this.world.worldToChunkCoords(b.x, b.z);
-          const chunk = this.world.getChunk(cx, cz);
-          if (chunk) affectedChunks.add(chunk);
-        }
-
-        const microBlocks = this.world.extractMicroRegion(b.x, b.y, b.z, b.x, b.y, b.z);
-        for (const micro of microBlocks) {
-          rawBlocks.push({
-            localX: micro.mx / MICRO_DIVISIONS - bounds.minX,
-            localY: micro.my / MICRO_DIVISIONS - bounds.minY,
-            localZ: micro.mz / MICRO_DIVISIONS - bounds.minZ,
-            size: MICRO_SIZE,
-            block: BlockTypes.COLOR_BLOCK,
-            color: micro.color,
-            materialId: micro.materialId,
-            part: micro.part
-          });
-        }
-      }
-
-      for (const chunk of affectedChunks) {
-        chunk.isDirty = true;
-        this.world.dirtyChunks.add(chunk);
-      }
-    } else {
-      const bounds = this.getSelectionBounds();
-      if (!bounds) return null;
-      originPos.set(bounds.minX, bounds.minY, bounds.minZ);
-
-      if (this.world.terrainDecorations?.size) {
-        for (let x = bounds.minX; x <= bounds.maxX; x++) {
-          for (let y = bounds.minY; y <= bounds.maxY; y++) {
-            for (let z = bounds.minZ; z <= bounds.maxZ; z++) liftedDecorations.push(...this.terrainDecorationsAt(x, y, z));
-          }
-        }
-      }
-
-      const extracted = this.world.extractRegion(
-        bounds.minX, bounds.minY, bounds.minZ,
-        bounds.maxX, bounds.maxY, bounds.maxZ
-      );
-
-      for (const eb of extracted) {
-        rawBlocks.push({
-          localX: eb.worldX - bounds.minX,
-          localY: eb.worldY - bounds.minY,
-          localZ: eb.worldZ - bounds.minZ,
-          size: 1,
-          block: eb.block,
-          color: eb.color,
-          materialId: eb.materialId,
-        });
-      }
-    }
-
-    const bounds = this.getSelectionBounds();
-    if (bounds && this.connectedSelection === null) {
-      const microBlocks = this.world?.extractMicroRegion?.(
-        bounds.minX, bounds.minY, bounds.minZ,
-        bounds.maxX, bounds.maxY, bounds.maxZ
-      ) || [];
-      for (const micro of microBlocks) {
-        rawBlocks.push({
-          localX: micro.mx / MICRO_DIVISIONS - bounds.minX,
-          localY: micro.my / MICRO_DIVISIONS - bounds.minY,
-          localZ: micro.mz / MICRO_DIVISIONS - bounds.minZ,
-          size: MICRO_SIZE,
-          block: BlockTypes.COLOR_BLOCK,
-          color: micro.color,
-          materialId: micro.materialId,
-          part: micro.part
-        });
-      }
-    }
-
-    return this.commitPreparedAssembly(rawBlocks, originPos, finalMode, customOptions, liftedDecorations);
+    const plan = planWorldAssembly(this, this.world);
+    if (!plan) return null;
+    for (let i = 0; i < plan.total; i++) plan.read(i);
+    return this.commitPreparedAssembly(plan.blocks, plan.origin, finalMode, customOptions, plan.decorations, plan);
   }
 
   /** Decorations bound to one standard terrain voxel, tagged with the selection's cell. */
@@ -1759,7 +1646,12 @@ export class ContraptionManager {
    * prepare/extract their blocks through BulkEditJob, then use this same commit
    * path so no partially constructed entity is ever registered.
    */
-  commitPreparedAssembly(rawBlocks: RuntimeVoxel[], originPos: THREE.Vector3 | SelectionPoint, mode = ContraptionMode.PROGRAMMABLE, customOptions: ContraptionOptions = {}, liftedDecorations: LiftedTerrainDecoration[] = []) {
+  commitPreparedAssembly(rawBlocks: RuntimeVoxel[], originPos: THREE.Vector3 | SelectionPoint, mode = ContraptionMode.PROGRAMMABLE, customOptions: ContraptionOptions = {}, liftedDecorations: LiftedTerrainDecoration[] = [], plan?: WorldAssemblyPlan) {
+    this.lastAssemblyError = '';
+    if (this.pendingWorldCommit) {
+      this.lastAssemblyError = 'Wait for the previous edit to finish saving.';
+      return null;
+    }
     this.lastAssemblyDecorations = { placed: 0, skipped: 0 };
     const finalMode = this.normalizeAssemblyMode(mode);
     if (!finalMode || !Array.isArray(rawBlocks) || rawBlocks.length === 0) {
@@ -1797,14 +1689,37 @@ export class ContraptionManager {
       contraption.setPhysicsSimulationEnabled(false);
     }
 
-    this.lastAssemblyDecorations = this.adoptTerrainDecorations(contraption, liftedDecorations);
-    this.registerContraption(contraption);
-    this.activeProgrammingContraption = contraption;
-    this.sound?.playAssemblyClack?.();
-    this.sound?.playSteamHiss?.();
-    this.particles?.emitSteamPuff?.(contraption.position, 25);
-    this.clearSelection();
-    this.saveEntitiesToStorage();
+    const finish = () => {
+      this.sound?.playAssemblyClack?.();
+      this.sound?.playSteamHiss?.();
+      this.particles?.emitSteamPuff?.(contraption.position, 25);
+    };
+    const remoteWorld = plan && this.entityPersistenceMode === 'remote' ? this.world : null;
+    const rollback = (error: unknown) => {
+      this.lastAssemblyError = error instanceof Error ? error.message : 'Could not save the assembly.';
+      this.removeContraption(contraption, { skipSave: true, skipRemoteDelete: true });
+      if (remoteWorld?.editPersistence && plan) remoteWorld.editPersistence.captureConversion(plan.rollback);
+      else plan?.rollback();
+    };
+    try {
+      this.lastAssemblyDecorations = this.adoptTerrainDecorations(contraption, liftedDecorations);
+      let terrain: AssemblyTerrain | undefined;
+      if (remoteWorld && plan) {
+        if (!this.remoteEntityPersistence?.assemble) throw new Error('Wait for entity sync before assembling.');
+        terrain = remoteWorld.captureRemoteAssembly(plan.apply);
+      } else plan?.apply();
+      this.registerContraption(contraption);
+      this.activeProgrammingContraption = contraption;
+      this.clearSelection();
+      const write = terrain
+        ? this.remoteEntityPersistence!.assemble!(this.captureContraptionForStreaming(contraption), terrain)
+        : this.commitConversion();
+      if (write) this.waitForConversion(write, finish, rollback, plan?.reserve());
+      else finish();
+    } catch (error) {
+      rollback(error);
+      return null;
+    }
     return contraption;
   }
 
@@ -1829,6 +1744,7 @@ export class ContraptionManager {
       color: b.color,
       materialId: b.materialId,
       block: b.block,
+      ...(b.part ? { part: b.part } : {}),
       entityId: b.entityId
     }));
 
@@ -2050,7 +1966,7 @@ export class ContraptionManager {
         }
         micro.add(microKey);
         parents.add(key);
-        placements.push({ kind: 'set_micro', mx, my, mz, color, material });
+        placements.push({ kind: 'set_micro', mx, my, mz, color, material, ...(b.part ? { part: b.part } : {}) });
       } else {
         if (parents.has(key) || this.world.hasMicroInStandardCell(x, y, z)) {
           throw new Error('A destination block contains microblocks.');
@@ -2103,6 +2019,10 @@ export class ContraptionManager {
 
   disassembleContraption(contraption: Contraption, options: { skipRemoteDelete?: boolean } = {}) {
     this.lastDisassemblyError = '';
+    if (this.pendingWorldCommit) {
+      this.lastDisassemblyError = 'Wait for the previous edit to finish saving.';
+      return false;
+    }
     if (!this.world || !contraption) return false;
     // Remote terrain and entity deletion must commit together on the server.
     if (contraption?.serverManaged || this.entityPersistenceMode === 'remote') {
@@ -2110,6 +2030,16 @@ export class ContraptionManager {
       return false;
     }
     const written: DisassemblyPlacement[] = [];
+    const world = this.world;
+    const rollback = (error: unknown) => {
+      for (const edit of written.reverse()) {
+        if (edit.kind === 'set_standard') world.setBlock(edit.x, edit.y, edit.z, BlockTypes.AIR);
+        else if (edit.kind === 'set_micro') world.removeMicroBlock(edit.mx, edit.my, edit.mz);
+        else world.removeTerrainDecoration(edit);
+      }
+      this.lastDisassemblyError = error instanceof Error ? error.message : 'Could not place the entity.';
+    };
+    const finish = () => this.finishDisassembly(contraption, written, options.skipRemoteDelete, !!world.editPersistence);
     try {
       const placements = this.prepareDisassembly(contraption);
       for (const edit of placements) {
@@ -2118,7 +2048,7 @@ export class ContraptionManager {
             throw new Error('Could not place a block.');
           }
         } else if (edit.kind === 'set_micro') {
-          if (!this.world.setMicroBlock(edit.mx, edit.my, edit.mz, edit.color, null, edit.material)) {
+          if (!this.world.setMicroBlock(edit.mx, edit.my, edit.mz, edit.color, edit.part, edit.material)) {
             throw new Error('Could not place a microblock.');
           }
         } else {
@@ -2127,27 +2057,23 @@ export class ContraptionManager {
         }
         written.push(edit);
       }
-      if (this.world.editPersistence && !this.world.flushPersistedEdits()) throw new Error('Could not save the terrain.');
+      const write = this.commitConversion(contraption);
+      if (write) return this.waitForConversion(write, finish, rollback, world.reserveConversion(written));
     } catch (error) {
-      for (const edit of written.reverse()) {
-        if (edit.kind === 'set_standard') this.world.setBlock(edit.x, edit.y, edit.z, BlockTypes.AIR);
-        else if (edit.kind === 'set_micro') this.world.removeMicroBlock(edit.mx, edit.my, edit.mz);
-        else this.world.removeTerrainDecoration(edit);
-      }
-      this.lastDisassemblyError = error instanceof Error ? error.message : 'Could not place the entity.';
+      rollback(error);
       return false;
     }
-    this.finishDisassembly(contraption, written, options.skipRemoteDelete);
+    finish();
     return true;
   }
 
   /** Called only after local persistence or the server transaction succeeds. */
-  finishDisassembly(contraption: Contraption, placements: DisassemblyPlacement[], skipRemoteDelete = true) {
+  finishDisassembly(contraption: Contraption, placements: DisassemblyPlacement[], skipRemoteDelete = true, skipSave = false) {
     this.lastDisassemblyDecorations = { placed: placements.filter(edit => edit.kind === 'set_decoration').length, skipped: 0 };
     this.sound?.playDisassemblySound?.();
     this.sound?.playSteamHiss?.();
     this.particles?.emitSteamPuff?.(contraption.position, 35);
-    this.removeContraption(contraption, { skipRemoteDelete });
+    this.removeContraption(contraption, { skipRemoteDelete, skipSave });
   }
 
   removeContraption(contraption: Contraption, options: { preserveDormant?: boolean; skipSave?: boolean; skipRemoteDelete?: boolean } = {}) {

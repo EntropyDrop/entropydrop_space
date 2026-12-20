@@ -518,11 +518,11 @@ impl SimulationWorld {
                         .or_else(|| opts.get("maxDistance").and_then(|v| v.as_f64()))
                         .unwrap_or(24.0)
                         .clamp(0.0, 256.0);
-                    let w = self.world_snapshot_view();
-                    if let Some(hit) = w.raycast(
+                    if let Some(hit) = World::raycast_with(
                         DVec3::new(orig[0], orig[1], orig[2]),
                         DVec3::new(dir[0], dir[1], dir[2]).normalize_or_zero(),
                         dist,
+                        |cell| self.world_get(cell),
                     ) {
                         serde_json::json!({
                             "hit": true,
@@ -727,19 +727,8 @@ impl SimulationWorld {
         }
     }
 
-    fn world_snapshot_view(&self) -> World {
-        World {
-            source: self.terrain_source.clone(),
-            chunks: self.chunks.clone(),
-            edits: self.edits.clone(),
-            dirty: HashSet::new(),
-            revision: 0,
-        }
-    }
-
     fn raycast_ground_distance(&self, pos: DVec3) -> f64 {
-        let w = self.world_snapshot_view();
-        w.raycast(pos, -DVec3::Y, 128.0)
+        World::raycast_with(pos, -DVec3::Y, 128.0, |cell| self.world_get(cell))
             .map_or(128.0, |h| h.distance.max(0.0))
     }
 

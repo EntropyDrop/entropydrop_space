@@ -25,7 +25,7 @@ import {
   PREVIOUS_INVENTORY_STORAGE_KEY,
 } from './InventoryStorageKeys.ts';
 
-export type BackpackStorage = Pick<SpaceStorage, 'getItem' | 'setItem' | 'getBytes' | 'setBytes'>;
+export type BackpackStorage = Pick<SpaceStorage, 'getItem' | 'setItem' | 'getBytes' | 'setBytes' | 'degraded'>;
 export interface BackpackLoadResult {
   inventories: Inventories;
   activeCategory: BackpackCategory;
@@ -104,7 +104,7 @@ export function loadBackpack(storage: BackpackStorage | null): BackpackLoadResul
   }
 
   if (ensureDefaultColorSet(inventories)) changed = true;
-  if (storage && !failed && (!loaded || changed)) {
+  if (storage && !failed && storage.degraded !== 'fallback' && (!loaded || changed)) {
     saveBackpack(inventories, activeCategory, storage);
   }
   return { inventories, activeCategory, loaded, retainedOriginal: failed };

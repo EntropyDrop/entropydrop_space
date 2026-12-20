@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { ContraptionManager } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import { PlayerController, SpecialTool } from '../src/engine/controls/PlayerController.ts';
+import { World } from '@entropydrop/space-engine/voxel/World.ts';
 import { BlockTypes } from '@entropydrop/space-engine/voxel/BlockTypes.ts';
 import { ActionDomain, executeBasicAction } from '@entropydrop/space-engine/actions/BasicActions.ts';
 import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
@@ -54,6 +55,7 @@ function makeStubWorld(keys: Array<[string, number]>) {
     microVoxels: { cells: new Map(keys.map(([key, color]) => [key, color])) },
     getBlock: () => BlockTypes.AIR,
     getBlockColor: () => 0,
+    getMicroBlockPart: () => null,
     getMicroBlock(mx: number, my: number, mz: number) {
       const color = world.microVoxels.cells.get(`${mx},${my},${mz}`);
       return color === undefined ? null : { block: BlockTypes.COLOR_BLOCK, color };
@@ -752,16 +754,12 @@ test('create-child from microblock selection isolates selected microblocks and c
 
 test('assembleSelection extracts both standard blocks and microblocks from standard 2-point box', () => {
   const scene = new THREE.Scene();
-  const world = {
-    extractRegion(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number) {
-      return [{ worldX: 0, worldY: 0, worldZ: 0, block: BlockTypes.COLOR_BLOCK, color: 0x0000ff }];
-    },
-    extractMicroRegion(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number) {
-      return [{ mx: 1, my: 1, mz: 1, color: 0x00ff00, part: null }];
-    },
-    worldToChunkCoords: () => ({ cx: 0, cz: 0 }),
-    getChunk: () => null
-  };
+  const world = new World(scene);
+  for (let x = 0; x < 2; x++) for (let y = 0; y < 2; y++) for (let z = 0; z < 2; z++) {
+    world.setBlock(x, y, z, BlockTypes.AIR);
+  }
+  world.setBlock(0, 0, 0, BlockTypes.COLOR_BLOCK, false, 0x0000ff);
+  assert.ok(world.setMicroBlock(9, 1, 1, 0x00ff00));
   const manager = new ContraptionManager(scene, worldStub(world), null, null);
   manager.setCornerA({ x: 0, y: 0, z: 0 });
   manager.setCornerB({ x: 1, y: 1, z: 1 });

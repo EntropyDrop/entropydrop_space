@@ -110,3 +110,40 @@ test('camera bob near a clip boundary does not re-upload static terrain or wrap 
   assert.equal(volume.texture.version, version + 1);
   volume.dispose();
 });
+
+test('review: an intermediate remesh keeps unchanged occupied cells visible to RT', () => {
+  const volume = new VoxelRayVolume(), position = new Vector3(20, 32, 20);
+  const chunk = new Chunk(1, 1, null), world = source(chunk);
+  try {
+    chunk.setLocalBlock(1, 32, 1, 1, 0xff0000);
+    chunk.publishedDataVersion = chunk.dataVersion;
+    assert.equal(volume.update(world, position, true), true);
+    chunk.setLocalBlock(2, 32, 1, 1, 0x00ff00);
+    const intermediate = chunk.dataVersion;
+    chunk.setLocalBlock(3, 32, 1, 1, 0x0000ff);
+    chunk.publishedDataVersion = intermediate;
+    volume.update(world, position, true);
+    assert.equal(sample(volume, 17, 32, 17)[3], 1);
+    assert.equal(sample(volume, 19, 32, 17)[3], 0);
+  } finally {
+    volume.dispose();
+  }
+});
+
+test('a recycled chunk at the same clip slot cannot retain a previous RT column', () => {
+  const volume = new VoxelRayVolume(), position = new Vector3(20, 32, 20);
+  const chunk = new Chunk(1, 1, null), world = source(chunk);
+  try {
+    chunk.setLocalBlock(1, 32, 1, 1, 0xff0000);
+    chunk.publishedDataVersion = chunk.dataVersion;
+    assert.ok(volume.update(world, position, true));
+    chunk.reuseAt(5, 1, null);
+    chunk.publishedDataVersion = chunk.dataVersion;
+    chunk.setLocalBlock(2, 32, 1, 1, 0x00ff00);
+    position.x += 64;
+    assert.equal(volume.update(world, position, true), false);
+    assert.equal(sample(volume, 81, 32, 17)[3], 0);
+  } finally {
+    volume.dispose();
+  }
+});

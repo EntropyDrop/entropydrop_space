@@ -18,6 +18,12 @@ export function createTutorialStorage(level: TutorialLevel): SpaceStorage {
     })],
   ]);
   return {
+    commit(changes) {
+      for (const [key, value] of changes) {
+        if (value === null) values.delete(key);
+        else values.set(key, value);
+      }
+    },
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => { values.set(key, value); },
     removeItem: key => { values.delete(key); },

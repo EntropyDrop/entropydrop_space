@@ -65,8 +65,11 @@ export class Chunk {
     return (ly * CHUNK_SIZE_Z + lz) * CHUNK_SIZE_X + lx;
   }
 
+  reuseGeneration = 0;
+
   /** Reuse the large typed-array allocation for another procedural chunk. */
   reuseAt(cx: number, cz: number, world: ChunkWorld | null) {
+    this.reuseGeneration++;
     this.cx = cx;
     this.cz = cz;
     this.world = world;

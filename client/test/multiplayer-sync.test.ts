@@ -349,7 +349,7 @@ test('World.applyRemoteChunkUpdates updates loaded chunk blocks and microblocks 
   assert.equal(world.microVoxels.parts.get('25,200,25'), 'part_1');
 });
 
-test('queued remote chunks are coalesced and applied during the bounded frame update', () => {
+test('queued remote chunks are coalesced and applied during the bounded frame update', t => {
   const world = new World(new THREE.Scene(), 12345);
   world.getOrCreateChunk(0, 0);
   world.queueRemoteChunkUpdates([
@@ -369,6 +369,12 @@ test('queued remote chunks are coalesced and applied during the bounded frame up
     }
   ]);
 
+  assert.notEqual(world.getBlockColor(5, 40, 5), 0x222222);
+  // Model a spent frame followed by one with time to publish. Wall-clock
+  // scheduling and GC must not decide which frame consumes this tiny update.
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock += 0.01);
+  world.updateChunksAround(0, 0, true, 0);
   assert.notEqual(world.getBlockColor(5, 40, 5), 0x222222);
   world.updateChunksAround(0, 0);
   assert.equal(world.getBlockColor(5, 40, 5), 0x222222);

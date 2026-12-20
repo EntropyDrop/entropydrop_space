@@ -87,6 +87,7 @@ export const MAX_ENTITY_DECORATIONS = 1024;
 
 /** Terrain decorations bound to standard voxels in one 16×16 m chunk. */
 export const MAX_TERRAIN_DECORATIONS_PER_CHUNK = 256;
+export const MAX_STORED_STANDARD_EDITS = 250_000;
 
 /** Anchored decorations carried by one portable BlockSet. */
 export const MAX_BLOCKSET_DECORATIONS = 4096;

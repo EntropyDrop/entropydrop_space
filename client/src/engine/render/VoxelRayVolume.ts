@@ -13,7 +13,7 @@ function snapCenter(value: number, previous: number) {
   return Math.abs(value - previous) <= CHUNK_SIZE_X / 2 + .75
     ? previous : Math.round(value / CHUNK_SIZE_X) * CHUNK_SIZE_X;
 }
-type Column = { chunk: Chunk | null; version: number; occupied: number };
+type Column = { generation: number; chunk: Chunk | null; version: number; occupied: number };
 type Source = Pick<World, 'getChunk'>;
 
 /**
@@ -26,7 +26,7 @@ export class VoxelRayVolume {
   private readonly data = new Uint8Array(SIZE ** 3 * 4);
   readonly texture = new THREE.Data3DTexture(this.data, SIZE, SIZE, SIZE);
   private readonly columns: Column[] = Array.from({ length: COLUMNS ** 2 },
-    () => ({ chunk: null, version: -1, occupied: 0 }));
+    () => ({ generation: -1, chunk: null, version: -1, occupied: 0 }));
   private readonly center = new THREE.Vector3(NaN, NaN, NaN);
   private occupied = 0;
   readonly eye = new THREE.Vector3();
@@ -55,7 +55,11 @@ export class VoxelRayVolume {
       // During remeshing retain the old published column until the replacement
       // is drawn. Never sample an unrelated chunk occupying a recycled slot.
       const version = chunk?.publishedDataVersion ?? -1;
-      if (oldY === c.y && slot.chunk === chunk && slot.version === version) continue;
+      const generation = chunk?.reuseGeneration ?? -1;
+      const same = oldY === c.y && slot.chunk === chunk && slot.generation === generation;
+      // Intermediate mesh publications can lag a second edit. Keep the last
+      // complete column until the live array matches the published mesh.
+      if (same && (slot.version === version || (version >= 0 && version !== chunk?.dataVersion))) continue;
       const valid = chunk && version >= 0 && version === chunk.dataVersion;
       const previous = slot.occupied;
       if (valid || previous) {
@@ -64,7 +68,8 @@ export class VoxelRayVolume {
         dirty ||= previous !== 0 || slot.occupied !== 0;
       }
       slot.chunk = chunk;
-      slot.version = version;
+      slot.generation = generation;
+      slot.version = valid ? version : -1;
     }
     if (dirty) this.texture.needsUpdate = true;
     return this.occupied > 0;

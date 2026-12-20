@@ -474,3 +474,30 @@ def test_delayed_invalid_scene_does_not_pause_a_newer_revision(client, db, monke
     assert prepare(db, world, INSTANCE, entity['id'], [2, 4]) is None
     assert db.get(models.SpaceWorldEntity, (world, entity['id'])).hosting_enabled
     assert db.get(models.SpaceWorldEntity, (world, entity['id'])).hosting_remaining_ms == 12_000
+
+
+@pytest.mark.parametrize("edit_x", [None, 1600, 4])
+def test_review_tick_conflicts_only_with_sampled_terrain(client, db, monkeypatch, edit_x):
+    _, world, base, _ = setup(client, db, monkeypatch)
+    entity = new_entity(client, base)
+    assert host(client, base, entity).status_code == 200
+    row = db.get(models.SpaceWorldEntity, (world, entity["id"]))
+    row.hosting_remaining_ms = 12000
+    db.commit()
+    payload = prepare(db, world, INSTANCE, entity["id"], [2, 4])
+    result = {"entities": [{
+        "id": entity["id"], "elapsed_ms": 50,
+        "definition_base64": base64.b64encode(row.definition).decode(),
+        "snapshot": {"position": [1, 20, 1], "constructorOrigin": [1, 20, 1],
+                     "quaternion": [0, 0, 0, 1]},
+    }]}
+    if edit_x is not None:
+        mutation = client.post(f"/space/api/v2/worlds/{world}/terrain-edits/batches", json={
+            "batch_id": str(uuid.uuid4()),
+            "mutations": [{"kind": "set_standard", "x": edit_x, "y": 180, "z": 1,
+                           "block": 1, "color": 123}],
+        })
+        assert mutation.status_code == 200, mutation.text
+        read_set = {(c["chunk_x"], c["chunk_z"]) for c in payload["chunks"]}
+        assert ((edit_x // 16, 0) in read_set) == (edit_x == 4)
+    assert commit_result(db, world, INSTANCE, payload, result) == (edit_x != 4)

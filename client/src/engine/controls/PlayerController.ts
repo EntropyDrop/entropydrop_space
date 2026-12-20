@@ -1,6 +1,7 @@
 import type { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import type { ScriptClickedBlock } from '@entropydrop/space-engine/scripting/ScriptProtocol.ts';
-import type { ContraptionManager, DisassemblyPlacement, LiftedTerrainDecoration } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
+import { planWorldAssembly } from '@entropydrop/space-engine/contraption/WorldAssembly.ts';
+import type { ContraptionManager, DisassemblyPlacement } from '@entropydrop/space-engine/contraption/ContraptionManager.ts';
 import type { ContraptionOptions, RuntimeVoxel } from '@entropydrop/space-engine/contraption/EntityTypes.ts';
 import type { CollisionBounds } from '@entropydrop/space-engine/physics/CollisionGeometry.ts';
 import type { PlayerPhysics } from '@entropydrop/space-engine/physics/PlayerPhysics.ts';
@@ -3761,6 +3762,10 @@ export class PlayerController {
       return false;
     }
     if (this.bulkEditJob) return true;
+    if (this.contraptions?.pendingWorldCommit) {
+      this.bulkEditProgress(job, 'syncing', 'Saving terrain and entity');
+      return false;
+    }
     const finalSync = this.world?.editPersistence?.getSyncStatus?.();
     if (finalSync) this.ui?.setWorldEditSync?.(finalSync);
     const hasPendingSync = job.mutatesWorld !== false
@@ -5837,7 +5842,7 @@ export class PlayerController {
           // Terrain sync will publish the committed chunks. Never enqueue a
           // second set of local edits that could overwrite a subsequent build.
           this.contraptions.finishDisassembly(contraption, placements);
-        } else if (!this.contraptions.disassembleContraption(contraption, { skipRemoteDelete: false })) {
+        } else if (!await this.contraptions.disassembleContraption(contraption, { skipRemoteDelete: false })) {
           throw new Error(this.contraptions.lastDisassemblyError || 'Could not place the entity.');
         }
       } catch (error) {
@@ -6720,12 +6725,16 @@ export class PlayerController {
     return ensureDefaultColorSet(this.inventories);
   }
 
+  private retainedBackpack: BackpackStorage | null = null;
+
   saveInventoriesToLocalStorage(storage: BackpackStorage | null = this.inventoryStorage()): boolean {
+    if (this.retainedBackpack && this.retainedBackpack === storage) return false;
     return saveBackpack(this.inventories, this.activeInventoryCategory, storage);
   }
 
   loadInventoriesFromLocalStorage(storage: BackpackStorage | null = this.inventoryStorage()): boolean {
     const result = loadBackpack(storage);
+    this.retainedBackpack = result.retainedOriginal ? storage : null;
     this.inventories = result.inventories;
     this.activeInventoryCategory = result.activeCategory;
     return result.loaded;
@@ -7103,169 +7112,43 @@ export class PlayerController {
     );
   }
 
-  private finishPreparedWorldAssembly(rawBlocks: RuntimeVoxel[], origin: Point3, mode: string, customOptions: ContraptionOptions,
-    decorations: LiftedTerrainDecoration[] = []) {
-    if (rawBlocks.length === 0) {
-      this.ui?.showToast?.('Selection region is empty (no blocks to assemble)');
-      return null;
-    }
-    const actionResult = this.performBasicAction({
-      domain: ActionDomain.SELECTION,
-      action: 'assemble',
-      mode,
-      options: customOptions,
-      prepared: { blocks: rawBlocks, origin, decorations }
-    });
-    const contraption = actionResult.entity;
-    if (contraption) this.showAssemblyToast(contraption);
-    return contraption || null;
-  }
-
-  /** Extract a large world selection incrementally, then atomically create its entity. */
-  private startLargeWorldAssembly(mode: string, customOptions: ContraptionOptions = {}) {
+  private startLargeWorldAssembly(mode: string, options: ContraptionOptions = {}) {
     const manager = this.contraptions;
-    const finalMode = manager.normalizeAssemblyMode?.(mode);
+    const finalMode = manager.normalizeAssemblyMode(mode);
     if (!finalMode) return false;
-
-    const microCells = Array.isArray(manager.microSelection)
-      ? manager.microSelection.map(cell => ({ x: cell.x, y: cell.y, z: cell.z }))
-      : null;
-    const bounds = manager.getSelectionBounds?.();
-    const sparseCells = !microCells && manager.connectedSelection !== null
-      ? [...(manager.connectedSelection || [])].map(cell => ({ x: cell.x, y: cell.y, z: cell.z }))
-      : null;
-    if (!microCells && !bounds) return false;
-
-    const sizeY = bounds ? bounds!.maxY - bounds!.minY + 1 : 0;
-    const sizeZ = bounds ? bounds!.maxZ - bounds!.minZ + 1 : 0;
-    const scanTotal = microCells?.length
-      ?? sparseCells?.length
-      ?? ((bounds!.maxX - bounds!.minX + 1) * sizeY * sizeZ);
-    const origin = microCells
-      ? { x: Infinity, y: Infinity, z: Infinity }
-      : { x: bounds!.minX, y: bounds!.minY, z: bounds!.minZ };
-    const total = microCells ? scanTotal * 2 : scanTotal;
-    const rawBlocks: any[] = [];
-    const liftedDecorations: LiftedTerrainDecoration[] = [];
-    const cellAt = (index: number) => sparseCells?.[index] || {
-      x: bounds!.minX + Math.floor(index / (sizeY * sizeZ)),
-      y: bounds!.minY + Math.floor(index / sizeZ) % sizeY,
-      z: bounds!.minZ + index % sizeZ
-    };
-
+    const plan = planWorldAssembly(manager, this.world);
+    if (!plan) return false;
     const started = this.startBulkEditJob({
       label: 'Assembling contraption',
-      total,
-      detail: job => microCells && job.processed < scanTotal
-        ? 'Measuring micro selection'
-        : 'Extracting selected voxels',
-      step: (index: number) => {
-        if (microCells) {
-          if (index < scanTotal) {
-            const cell = microCells[index];
-            origin.x = Math.min(origin.x, cell.x / MICRO_DIVISIONS);
-            origin.y = Math.min(origin.y, cell.y / MICRO_DIVISIONS);
-            origin.z = Math.min(origin.z, cell.z / MICRO_DIVISIONS);
-            return 0;
-          }
-          const cell = microCells[index - scanTotal];
-          const wx = Math.floor(cell.x / MICRO_DIVISIONS);
-          const wy = Math.floor(cell.y / MICRO_DIVISIONS);
-          const wz = Math.floor(cell.z / MICRO_DIVISIONS);
-          const existing = this.world.getMicroBlock?.(cell.x, cell.y, cell.z);
-          let color = existing?.color;
-          let part = null;
-          if (existing) {
-            const exact = this.world.getMicroBlocksInAABB?.({
-              minX: cell.x / MICRO_DIVISIONS,
-              minY: cell.y / MICRO_DIVISIONS,
-              minZ: cell.z / MICRO_DIVISIONS,
-              maxX: cell.x / MICRO_DIVISIONS,
-              maxY: cell.y / MICRO_DIVISIONS,
-              maxZ: cell.z / MICRO_DIVISIONS
-            })?.[0];
-            part = exact?.part ?? null;
-          } else if (this.world.getBlock?.(wx, wy, wz) !== BlockTypes.AIR) {
-            color = this.world.getBlockColor?.(wx, wy, wz);
-          }
-          if (color === null || color === undefined) return 0;
-
-          let result;
-          if (!existing && this.world.getBlock?.(wx, wy, wz) !== BlockTypes.AIR) {
-            result = this.performBasicAction({
-              domain: ActionDomain.WORLD,
-              action: 'subdivide-standard',
-              cell: { x: wx, y: wy, z: wz },
-              micro: cell
-            });
-          } else {
-            result = this.performBasicAction({
-              domain: ActionDomain.WORLD,
-              action: 'remove-micro',
-              micro: cell
-            });
-          }
-          if (!((result.removed ?? 0) > 0)) return 0;
-          rawBlocks.push({
-            localX: cell.x / MICRO_DIVISIONS - origin.x,
-            localY: cell.y / MICRO_DIVISIONS - origin.y,
-            localZ: cell.z / MICRO_DIVISIONS - origin.z,
-            size: MICRO_SIZE,
-            block: BlockTypes.COLOR_BLOCK,
-            color,
-            part
-          });
-          return 1;
+      total: plan.total,
+      detail: 'Reading selected voxels',
+      step: plan.read,
+      finish: job => {
+        if (!plan.blocks.length) {
+          this.ui?.showToast?.('Selection region is empty (no blocks to assemble)');
+          return;
         }
-
-        const cell = cellAt(index);
-        const block = this.world.getBlock?.(cell.x, cell.y, cell.z);
-        const color = block !== BlockTypes.AIR
-          ? this.world.getBlockColor?.(cell.x, cell.y, cell.z)
-          : null;
-        const micros = this.world.getMicroBlocksInAABB?.({
-          minX: cell.x,
-          minY: cell.y,
-          minZ: cell.z,
-          maxX: cell.x + 1 - 1e-6,
-          maxY: cell.y + 1 - 1e-6,
-          maxZ: cell.z + 1 - 1e-6
-        }) || [];
-        // Clearing the voxel removes its decorations, so read them first.
-        const decorations = block !== BlockTypes.AIR ? manager.terrainDecorationsAt?.(cell.x, cell.y, cell.z) ?? [] : [];
-        const result = this.performBasicAction({
-          domain: ActionDomain.WORLD,
-          action: 'clear-cell',
-          cell
+        const { blocks, origin, decorations } = plan;
+        const { entity } = this.performBasicAction({
+          domain: ActionDomain.SELECTION, action: 'assemble', mode: finalMode, options,
+          prepared: { blocks, origin, decorations, plan },
         });
-        if ((result.standard ?? 0) > 0) {
-          rawBlocks.push({
-            localX: cell.x - origin.x,
-            localY: cell.y - origin.y,
-            localZ: cell.z - origin.z,
-            size: 1,
-            block,
-            color
-          });
-          liftedDecorations.push(...decorations);
-        }
-        for (const micro of micros) {
-          rawBlocks.push({
-            localX: micro.x - origin.x,
-            localY: micro.y - origin.y,
-            localZ: micro.z - origin.z,
-            size: micro.size || MICRO_SIZE,
-            block: BlockTypes.COLOR_BLOCK,
-            color: micro.color,
-            part: micro.part
-          });
-        }
-        return result.removed || 0;
-      },
-      finish: () => this.finishPreparedWorldAssembly(rawBlocks, origin, finalMode, customOptions, liftedDecorations)
+        if (!entity) throw new Error(manager.lastAssemblyError || 'Assembly failed.');
+        this.reportAssembly(entity, job);
+      }
     });
     if (started) this.clearSelection();
     return started;
+  }
+
+  private reportAssembly(entity: Contraption, job?: BulkEditJob) {
+    const pending = this.contraptions.pendingWorldCommit;
+    if (!pending) return this.showAssemblyToast(entity);
+    void pending.then(ok => {
+      if (job && !this.bulkEditJob) this.bulkEditProgress(job, ok ? 'complete' : 'failed');
+      if (ok) this.showAssemblyToast(entity);
+      else this.ui?.showToast?.(this.contraptions.lastAssemblyError, { tone: 'warning' });
+    });
   }
 
   assembleSelection(mode = ContraptionMode.PROGRAMMABLE, customOptions = {}) {
@@ -7325,7 +7208,8 @@ export class PlayerController {
       this.clearSelection();
     }
     const contraption = actionResult.entity;
-    if (contraption) this.showAssemblyToast(contraption);
+    if (contraption) this.reportAssembly(contraption);
+    else if (this.contraptions.lastAssemblyError) this.ui?.showToast?.(this.contraptions.lastAssemblyError, { tone: 'warning' });
     return contraption || null;
   }
 

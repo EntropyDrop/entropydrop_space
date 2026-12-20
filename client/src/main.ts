@@ -271,6 +271,19 @@ class Game {
     this.uiStore.setWorld(this.world);
     const surfaceRemote = this.surfaceSnapshotRemote;
     this.uiStore.setDistantSurfaceCacheAction(surfaceRemote?.clearCache?.bind(surfaceRemote) ?? null);
+    if (persistentStorage) {
+      persistentStorage.onWriteError = error => this.uiStore.showToast(
+        error instanceof Error ? 'Save failed. ' + error.message : 'Storage write failed. Keep this tab open.',
+        { tone: 'warning' });
+      if (persistentStorage.degraded || persistentStorage.recoveryKeys?.length) {
+        const warning = persistentStorage.degraded === 'memory'
+          ? 'Storage unavailable. This world will be lost when the tab closes.'
+          : persistentStorage.degraded === 'fallback'
+            ? 'Main storage unavailable. Your existing save may be missing. Export changes before closing.'
+            : 'Storage conflict. Both copies were kept. Recovery keys: ' + persistentStorage.recoveryKeys?.join(', ');
+        this.uiStore.showToast(warning, { tone: 'warning' });
+      }
+    }
     this.uiStore.setContraptions(this.contraptionManager);
     this.uiStore.setSceneRenderer(this.sceneRenderer);
     this.uiStore.setParticleSystem(this.particleSystem);
@@ -491,12 +504,14 @@ class Game {
     });
   }
 
+  private distantGenerationPaused = false;
+
   private async syncSurfaceSnapshots() {
     if (!this.surfaceSnapshotRemote) return;
     try {
       // Keep the retry timer alive so manually re-enabling resumes streaming.
       if (!this.world.distantSurface.isEnabled()) return;
-      await this.surfaceSnapshotRemote.loadAll(
+      const result = await this.surfaceSnapshotRemote.loadAll(
         zone => {
           this.distantTerrainInstalled = true;
           this.world.installSurfaceZone(zone);
@@ -513,6 +528,10 @@ class Game {
           },
         },
       );
+      if (result.generationPaused && !this.distantGenerationPaused) {
+        this.uiStore.showToast('Distant terrain generation paused. Clear the distant terrain cache in Settings to retry.', { tone: 'warning' });
+      }
+      this.distantGenerationPaused = result.generationPaused === true;
       await this.world.finalizeSurfaceConnections(false);
     } catch (error) {
       console.warn('Space far-surface snapshots are temporarily unavailable.', error);

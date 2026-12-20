@@ -149,6 +149,13 @@ export function createLocalDistantTerrainRemote(
   let workerBusy = false;
   let workerTimer: ReturnType<typeof setTimeout> | undefined;
   let workerFailed = false;
+  let restarts = 0;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const failures = new Map<string, { attempts: number; retryAt: number }>();
+  function coolDown(key: string) {
+    const attempts = (failures.get(key)?.attempts ?? 0) + 1;
+    failures.set(key, { attempts, retryAt: now() + Math.min(30_000, 500 * 2 ** Math.min(6, attempts - 1)) });
+  }
   let nextRequestId = 0;
   let activeRequestId = 0;
   let generationEpoch = 0;
@@ -164,6 +171,8 @@ export function createLocalDistantTerrainRemote(
   }
 
   function stopWorker() {
+    clearTimeout(watchdog);
+    watchdog = undefined;
     if (workerTimer !== undefined) {
       clearTimeout(workerTimer);
       workerTimer = undefined;
@@ -205,9 +214,10 @@ export function createLocalDistantTerrainRemote(
   function nextUnbakedZone(): [number, number] | null {
     let best: [number, number] | null = null;
     let bestPriority = Infinity;
+    const time = now();
     for (const [x, z] of allCoords) {
       const key = zoneKey(x, z);
-      if (readyZones.has(key)) continue;
+      if (readyZones.has(key) || (failures.get(key)?.retryAt ?? 0) > time) continue;
       const priority = priorities.get(key) ?? Infinity;
       if (priority < bestPriority) {
         bestPriority = priority;
@@ -215,6 +225,24 @@ export function createLocalDistantTerrainRemote(
       }
     }
     return best;
+  }
+
+  function restartWorker() {
+    stopWorker();
+    if (++restarts > 3) {
+      workerFailed = true;
+      console.warn('Local distant terrain paused after repeated worker failures.');
+      return;
+    }
+    wakeAfter(500 * 2 ** (restarts - 1));
+  }
+
+  function wakeAfter(delay: number) {
+    workerTimer = setTimeout(() => {
+      workerTimer = undefined;
+      scheduleNextBake(true);
+    }, Math.max(1, delay));
+    workerTimer.unref?.();
   }
 
   function scheduleNextBake(immediate = false) {
@@ -238,6 +266,8 @@ export function createLocalDistantTerrainRemote(
       const next = nextUnbakedZone();
       if (!next) {
         stopWorker();
+        const earliest = Math.min(...Array.from(failures.values(), failure => failure.retryAt));
+        if (Number.isFinite(earliest)) wakeAfter(earliest - now());
         return;
       }
       let activeWorker = worker;
@@ -246,21 +276,26 @@ export function createLocalDistantTerrainRemote(
           activeWorker = createWorker();
           worker = activeWorker;
         } catch {
-          workerFailed = true;
+          restartWorker();
           return;
         }
         const workerEpoch = generationEpoch;
         activeWorker.onmessage = event => {
           const data = event.data;
           if (stopped || workerEpoch !== generationEpoch || data.requestId !== activeRequestId) return;
+          clearTimeout(watchdog);
+          watchdog = undefined;
           workerBusy = false;
           activeRequestId = 0;
+          restarts = 0;
           if (data.error || !data.levels?.length) {
+            coolDown(zoneKey(data.zoneX, data.zoneZ));
             console.warn('Local distant terrain zone bake failed:', data.error || 'empty output');
             scheduleNextBake(false);
             return;
           }
           const key = zoneKey(data.zoneX, data.zoneZ);
+          failures.delete(key);
           const sorted = [...data.levels].sort((a, b) => a.sampleSize - b.sampleSize);
           const finest = sorted[0];
           const recentMap = new Map<string, Uint8Array>();
@@ -296,20 +331,25 @@ export function createLocalDistantTerrainRemote(
           scheduleNextBake(false);
         };
         activeWorker.onerror = event => {
+          if (workerEpoch !== generationEpoch || worker !== activeWorker || stopped) return;
           console.warn('Local distant terrain worker stopped:', event.message || 'worker error');
-          workerFailed = true;
-          stopWorker();
+          restartWorker();
         };
       }
       workerBusy = true;
       activeRequestId = ++nextRequestId;
-      activeWorker.postMessage({
-        requestId: activeRequestId,
-        seed,
-        version: generatorVersion,
-        zoneX: next[0],
-        zoneZ: next[1],
-      });
+      const requestId = activeRequestId;
+      watchdog = setTimeout(() => {
+        if (requestId !== activeRequestId) return;
+        coolDown(zoneKey(...next));
+        restartWorker();
+      }, 60_000);
+      watchdog.unref?.();
+      try {
+        activeWorker.postMessage({ requestId, seed, version: generatorVersion, zoneX: next[0], zoneZ: next[1] });
+      } catch {
+        restartWorker();
+      }
     };
     if (immediate || yieldMs <= 0) {
       dispatch();
@@ -494,6 +534,7 @@ export function createLocalDistantTerrainRemote(
     return {
       loaded,
       coverageComplete: installed.size >= TOTAL_ZONES,
+      ...(workerFailed ? { generationPaused: true } : {}),
       complete,
     };
   };
@@ -501,8 +542,17 @@ export function createLocalDistantTerrainRemote(
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('pagehide', () => {
       stopped = true;
+      generationEpoch++;
       stopWorker();
-    }, { once: true });
+    });
+    window.addEventListener('pageshow', event => {
+      if (!event.persisted || !stopped) return;
+      stopped = false;
+      restarts = 0;
+      workerFailed = false;
+      lastPollAt = now();
+      scheduleNextBake();
+    });
   }
 
   const remote: SpaceSurfaceSnapshotRemote = {
@@ -519,6 +569,8 @@ export function createLocalDistantTerrainRemote(
           for (const level of entry.lods) digests.add(level.digest);
         }
         await byteCache.clearWorldSnapshots?.(manifestKey, digests);
+        failures.clear();
+        restarts = 0;
         readyZones.clear();
         installed.clear();
         overviews.clear();

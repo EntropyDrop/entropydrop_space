@@ -1,5 +1,5 @@
 /* Ported from entropydrop_frontend Terrain Lab, commit 15048da2. */
-/** Skyweave Interchange · 云织立交
+/** Skyweave Interchange
  *
  * A coordinate-addressed sunlit eco-metropolis on the Space torus, built around a logically
  * consistent multi-level road network, using Space's three voxel materials:

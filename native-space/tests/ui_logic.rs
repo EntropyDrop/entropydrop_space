@@ -398,7 +398,8 @@ fn rotations_preserve_item_world_anchors_once_and_legacy_absolute_anchors() {
 }
 #[test]
 fn native_text_and_tutorial_are_visible_valid_resources() {
-    let r = space_native::text_voxels::create("你好\nSpace", 16, true, 0x123456, 1).unwrap();
+    let r = space_native::text_voxels::create("\u{4f60}\u{597d}\nSpace", 16, true, 0x123456, 1)
+        .unwrap();
     protocol::validate(&r).unwrap();
     let Some(pb::inventory_resource::Content::BlockSet(b)) = r.content else {
         panic!()
@@ -670,4 +671,227 @@ Connections: {
     }));
     assert_eq!(space_native::model_import::sample(&t, DVec3::X), 0x00ff00);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn review_disassembly_rejects_occupied_cells() {
+    let mut w = world();
+    let mut editor = Editor::default();
+    let e = entity();
+    let dest = entity_edit::world_voxels(&e, true).unwrap()[0].0;
+    let occupied = 0x01995533;
+    w.set(dest, occupied);
+    editor.entities.push(e);
+    let result = editor.disassemble(&mut w, 0);
+    assert_eq!(w.get(dest), occupied);
+    assert_eq!(editor.entities.len(), 1);
+    assert!(result.is_err());
+}
+
+#[test]
+fn review_disassembly_keeps_unsupported_decorations() {
+    let mut w = world();
+    let mut editor = Editor::default();
+    let mut e = entity();
+    e.definition
+        .root
+        .as_mut()
+        .unwrap()
+        .decorations
+        .push(pb::Decoration {
+            id: "lamp".into(),
+            color_rgb: 0x123456,
+            ..Default::default()
+        });
+    protocol::validate_entity(&e.definition).unwrap();
+    editor.entities.push(e);
+    assert!(editor.disassemble(&mut w, 0).is_err());
+    assert_eq!(editor.entities.len(), 1);
+}
+
+#[test]
+fn review_unreadable_save_cannot_replace_last_good_version() {
+    use space_native::storage;
+    let path = std::env::temp_dir().join(format!("space-review-{}.json.gz", uuid::Uuid::new_v4()));
+    let mut s = storage::Save {
+        schema: 1,
+        world: "fixture".into(),
+        source_hash: "test".into(),
+        entities: vec![entity()],
+        ..Default::default()
+    };
+    storage::save(&path, &s).unwrap();
+    assert_eq!(
+        storage::load(&path, "fixture", "test")
+            .unwrap()
+            .entities
+            .len(),
+        1
+    );
+    s.entities.extend((0..4096).map(|_| entity()));
+    let saved = storage::save(&path, &s);
+    let after = storage::load(&path, "fixture", "test");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(after.unwrap().entities.len(), 1);
+    assert!(saved.is_err());
+}
+
+#[test]
+#[ignore = "manual release timing probe"]
+fn review_submit_cost_with_static_edits() {
+    use space_native::runtime::{Input, Runtime};
+    use std::time::{Duration, Instant};
+
+    let mut w = world();
+    let mut rt = Runtime::new(&w.source.root);
+    let mut prev = 0;
+    for count in [0, 10000, 100000, 500000] {
+        for i in prev..count {
+            w.edits.insert(
+                Cell::new(100 + i % 1000, i / 1000 % 200, 100 + i / 200000, false),
+                0x01001011,
+            );
+        }
+        prev = count;
+        let ent = entity();
+        for batch in [0, 1, 1024] {
+            if count < 100000 && batch != 0 {
+                continue;
+            }
+            let mut timings = vec![];
+            let mut inserts = vec![];
+            for round in 0..23 {
+                for i in 0..batch {
+                    w.edits.insert(
+                        Cell::new(100 + i % 1000, i / 1000, 100, false),
+                        if round % 2 == 0 { 0x01123456 } else { 0 },
+                    );
+                }
+                let t = Instant::now();
+                rt.submit(
+                    &w,
+                    std::slice::from_ref(&ent),
+                    1,
+                    Input {
+                        steps: 1,
+                        down: vec![],
+                        clicks: vec![],
+                        player: [1., 1., 1.],
+                        driver: None,
+                    },
+                )
+                .unwrap();
+                let submit = t.elapsed().as_secs_f64() * 1000.;
+                rt.responses
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap()
+                    .unwrap();
+                rt.busy = false;
+                if batch > 0 {
+                    let cell = Cell::new(100, 0, 100, false);
+                    assert_eq!(rt.sent_edits.get(&cell), w.edits.get(&cell));
+                }
+                let chunk = Chunk::empty();
+                let t = Instant::now();
+                w.insert((0, 0), chunk);
+                let insert = t.elapsed().as_secs_f64() * 1000.;
+                if round >= 2 {
+                    timings.push(submit);
+                    inserts.push(insert);
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            inserts.sort_by(f64::total_cmp);
+            println!(
+                "edits={} updates={batch} submit median={:.6} ms, p95={:.6} ms; insert median={:.6} ms, p95={:.6} ms",
+                w.edits.len(),
+                timings[10],
+                timings[19],
+                inserts[10],
+                inserts[19]
+            );
+        }
+    }
+}
+
+#[test]
+fn edit_deltas_keep_tombstones_and_restore_evicted_chunks() {
+    let mut w = world();
+    let full = Cell::new(3, 4, 5, false);
+    let micro = Cell::new(200, 2, 5, true);
+    w.set(full, 0x01123456);
+    let baseline = w.edits.revision();
+    w.set(full, 0x01333333);
+    w.set(full, 0);
+    w.set(micro, 0x02000001);
+    assert_eq!(
+        w.edits.changes_since(baseline),
+        vec![(full, 0), (micro, 0x02000001)]
+    );
+    let revision = w.edits.revision();
+    let mut chunk = Chunk::empty();
+    chunk.cells[space_native::world::index(3, 4, 5)] = 0x01ffffff;
+    w.insert((0, 0), chunk);
+    w.insert((1, 0), Chunk::empty());
+    assert_eq!(
+        w.chunks[&(0, 0)].cells[space_native::world::index(3, 4, 5)],
+        0
+    );
+    assert_eq!(w.chunks[&(1, 0)].micro[&[72, 2, 5]], 0x02000001);
+    assert!(w.edits.changes_since(revision).is_empty());
+    for i in 0..65537 {
+        w.edits
+            .insert(full, if i % 2 == 0 { 0x01000000 } else { 0 });
+    }
+    assert_eq!(w.edits.changes_since(revision).len(), 2);
+}
+
+#[test]
+fn disassembly_preserves_existing_microcells_and_undo_history() {
+    let mut w = world();
+    let mut editor = Editor::default();
+    let e = entity();
+    let cell = entity_edit::world_voxels(&e, true).unwrap()[0].0;
+    let micro = Cell::new(cell.x * 8 + 3, cell.y * 8 + 1, cell.z * 8, true);
+    w.set(micro, 0x01123456);
+    editor.entities.push(e);
+    assert!(editor.disassemble(&mut w, 0).is_err());
+    assert_eq!(w.get(micro), 0x01123456);
+    assert_eq!(w.get(cell), 0);
+    assert!(editor.undo.is_empty());
+    assert_eq!(editor.entities.len(), 1);
+}
+
+#[test]
+fn runtime_defers_new_edits_until_the_previous_frame_returns() {
+    use space_native::runtime::{Input, Runtime};
+    use std::time::Duration;
+    let mut w = world();
+    let mut runtime = Runtime::new(&w.source.root);
+    let input = || Input {
+        steps: 1,
+        down: vec![],
+        clicks: vec![],
+        player: [1., 1., 1.],
+        driver: None,
+    };
+    let cell = Cell::new(3, 4, 5, false);
+    w.set(cell, 0x01123456);
+    runtime.submit(&w, &[], 1, input()).unwrap();
+    w.set(cell, 0);
+    runtime.submit(&w, &[], 1, input()).unwrap();
+    assert_ne!(runtime.sent_edits.get(&cell), w.edits.get(&cell));
+    runtime
+        .responses
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    runtime.busy = false;
+    runtime.submit(&w, &[], 1, input()).unwrap();
+    assert_eq!(runtime.sent_edits.get(&cell), Some(&0));
+    runtime
+        .responses
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
 }

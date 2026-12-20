@@ -481,3 +481,38 @@ def test_browser_checkpoint_requires_the_current_execution_instance_and_epoch(cl
     assert replay.status_code == 200 and replay.json()['revision'] == 2
     edited = client.put(url, json={**checkpoint, 'operation_id': str(uuid.uuid4()), 'expected_revision': 2})
     assert edited.status_code == 200, 'stopped construction edits do not need a runtime lease'
+
+
+def test_world_assembly_commits_all_batches_with_the_entity_or_rolls_back(client, db):
+    from space import models
+    owner = _user(db, "assembly-owner")
+    app.dependency_overrides[get_current_user] = lambda: owner
+    world_id = client.post("/space/api/v2/bootstrap").json()["world"]["id"]
+    endpoint = f"/space/api/v2/worlds/{world_id}/entities/browser"
+    definition = encode_inventory_resource("entity", _entity("Assembly"))
+    request = {
+        "operation_id": str(uuid.uuid4()),
+        "definition_base64": base64.b64encode(definition).decode(),
+        "snapshot": {"constructorOrigin": [1, 20, 1], "position": [1, 20, 1], "quaternion": [0, 0, 0, 1]},
+        "position": {"x_cm": 100, "y_cm": 2000, "z_cm": 100},
+        "assembly": {"chunks": [{"chunk_x": 0, "chunk_z": 0, "revision": 0}], "batches": [
+            {"batch_id": str(uuid.uuid4()), "mutations": [
+                {"kind": "set_standard", "x": x, "y": 20, "z": 1, "block": 0, "color": 0}
+            ]} for x in (1, 17)
+        ]},
+    }
+    failed = client.post(endpoint, json=request)
+    assert failed.status_code == 422, failed.text
+    db.rollback()
+    assert db.query(models.SpaceWorldEntity).filter_by(world_id=world_id).count() == 0
+    assert db.get(models.SpaceChunkSnapshot, (world_id, 0, 0)) is None
+    request["assembly"]["batches"][1]["mutations"][0]["x"] = 2
+    first = client.post(endpoint, json=request)
+    assert first.status_code == 201, first.text
+    assert client.post(endpoint, json=request).json()["id"] == first.json()["id"]
+    assert db.get(models.SpaceChunkSnapshot, (world_id, 0, 0)).revision == 2
+    request["assembly"]["batches"][1]["mutations"][0]["x"] = 3
+    assert client.post(endpoint, json=request).json()["detail"]["code"] == "ENTITY_OPERATION_ID_REUSED"
+    request["operation_id"] = str(uuid.uuid4())
+    assert client.post(endpoint, json=request).json()["detail"]["code"] == "ASSEMBLY_TERRAIN_CHANGED"
+    assert db.query(models.SpaceWorldEntity).filter_by(world_id=world_id).count() == 1

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Keep repository text English-only while allowing Greek letters in formulas.
+// Check source text and English documentation. The native editor has three
+// localized manuals. Keep their filenames and every other file in scope.
+const localizedManuals = new Set(['native-space/README.md', 'native-space/RENDERING.md', 'native-space/MIGRATION.md']);
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -32,6 +34,7 @@ for (const file of files) {
     continue;
   }
 
+  if (localizedManuals.has(file)) continue;
   const bytes = readFileSync(join(workspaceRoot, file));
   if (bytes.includes(0)) continue;
   const lines = bytes.toString('utf8').split('\n');

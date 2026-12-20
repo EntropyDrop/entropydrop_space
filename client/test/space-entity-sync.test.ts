@@ -1418,3 +1418,60 @@ test('Hammer cannot publish a running create while a child is failing compilatio
   assert.equal(created[0].snapshot.scriptStatus, 'stopped');
   assert.equal(entity.tickCount, 0);
 });
+
+for (const failure of ['save-503', 'delete', 'disassemble'] as const) {
+  test('review: Start after a failed ' + failure + ' respects pending changes', async t => {
+    const { sync, created } = harness('owner-1', { desired_run_state: 'stopped', can_edit: true });
+    t.after(() => sync.stop());
+    await sync.poll();
+    const internal = sync as any;
+    const target = created[0];
+    const starts: number[] = [];
+    internal.client.setRunState = async (_id: string, _state: string, revision: number) => {
+      starts.push(revision);
+      return {
+        ...record(), revision: revision + 1, execution_epoch: 2,
+        execution_lease_expires_at: new Date(Date.now() + 8000).toISOString(),
+      };
+    };
+    if (failure === 'save-503') {
+      internal.persistRecord = async () => {
+        throw new SpaceEntityApiError(503, 'HTTP_503', 'simulated unavailability', null);
+      };
+      await internal.queueSave({
+        publicId: target.publicId, serverManaged: true, serverCanEdit: true, slot: {},
+      }, { definitionChanged: true }).catch(() => {});
+      await internal.setRunState(target, 'running').catch(() => {});
+      assert.deepEqual(starts, [], 'do not start an older definition after a failed save');
+    } else {
+      internal.client.delete = async () => { throw new Error('delete failed'); };
+      internal.client.disassemble = async () => { throw new Error('Occupied'); };
+      const request = failure === 'disassemble' ? { revision: 1, epoch: 0, placements: [] } : undefined;
+      await assert.rejects(internal.queueDelete(target.publicId, true, request));
+      await internal.setRunState(target, 'running');
+      assert.deepEqual(starts, [1]);
+    }
+  });
+}
+
+test('transient save retries keep the newest pose and do not pause unrelated entities', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  const { sync } = harness('owner-1');
+  t.after(() => sync.stop());
+  const internal = sync as any;
+  const writes: string[] = [];
+  internal.persistRecord = async (value: any, changed: boolean) => {
+    writes.push([value.publicId, value.position[0], changed].join('/'));
+    if (writes.length === 1) throw new SpaceEntityApiError(503, 'HTTP_503', 'offline', null);
+  };
+  const a = { publicId: 'entity-a', slot: {}, position: [1, 1, 1] };
+  await internal.queueSave(a);
+  await internal.queueSave({ ...a, position: [2, 1, 1] }, { definitionChanged: false });
+  await internal.queueSave({ ...a, publicId: 'entity-b' });
+  assert.deepEqual(writes, ['entity-a/1/true', 'entity-b/1/true']);
+  t.mock.timers.tick(1000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(writes[2], 'entity-a/2/true');
+  assert.equal(internal.pendingSaves.size, 0);
+  assert.equal(internal.saveFailures.size, 0);
+});

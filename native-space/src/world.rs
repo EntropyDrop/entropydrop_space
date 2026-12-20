@@ -213,10 +213,85 @@ impl WorldSource {
     }
 }
 
+// The authoritative edit layer keeps explicit zeroes (excavations). A bounded
+// change log lets independent consumers catch up or request a full snapshot.
+#[derive(Default)]
+pub struct WorldEdits {
+    chunks: BTreeMap<(i32, i32), BTreeMap<Cell, u32>>,
+    recent: std::collections::VecDeque<Cell>,
+    len: usize,
+    revision: u64,
+}
+impl FromIterator<(Cell, u32)> for WorldEdits {
+    fn from_iter<I: IntoIterator<Item = (Cell, u32)>>(iter: I) -> Self {
+        let mut result = Self::default();
+        for (c, value) in iter {
+            result.insert(c, value);
+        }
+        result
+    }
+}
+impl WorldEdits {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&Cell, &u32)> {
+        self.chunks.values().flatten()
+    }
+    pub fn get(&self, c: &Cell) -> Option<&u32> {
+        self.chunks.get(&c.chunk())?.get(c)
+    }
+    pub fn insert(&mut self, cell: Cell, value: u32) {
+        let old = self
+            .chunks
+            .entry(cell.chunk())
+            .or_default()
+            .insert(cell, value);
+        if old == Some(value) {
+            return;
+        }
+        if old.is_none() {
+            self.len += 1;
+        }
+        self.revision += 1;
+        if self.recent.len() == 65536 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(cell);
+    }
+    pub fn changes_since(&self, revision: u64) -> Vec<(Cell, u32)> {
+        if self.revision == revision {
+            return Vec::new();
+        }
+        let count = self.revision.wrapping_sub(revision);
+        if revision == 0 || count > self.recent.len() as u64 {
+            return self.iter().map(|(&c, &v)| (c, v)).collect();
+        }
+        let mut keys = self
+            .recent
+            .iter()
+            .rev()
+            .take(count as usize)
+            .copied()
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter()
+            .map(|c| (c, *self.get(&c).unwrap()))
+            .collect()
+    }
+}
+
 pub struct World {
     pub source: WorldSource,
     pub chunks: HashMap<(i32, i32), Arc<Chunk>>,
-    pub edits: BTreeMap<Cell, u32>,
+    pub edits: WorldEdits,
     pub dirty: HashSet<(i32, i32)>,
     pub revision: u64,
 }
@@ -225,14 +300,14 @@ impl World {
         Self {
             source,
             chunks: HashMap::new(),
-            edits: BTreeMap::new(),
+            edits: WorldEdits::default(),
             dirty: HashSet::new(),
             revision: 0,
         }
     }
     pub fn insert(&mut self, key: (i32, i32), mut chunk: Chunk) {
-        for (cell, value) in &self.edits {
-            if cell.chunk() == key {
+        if let Some(edits) = self.edits.chunks.get(&key) {
+            for (cell, value) in edits {
                 Self::set_in_chunk(&mut chunk, *cell, *value);
             }
         }
@@ -312,6 +387,14 @@ impl World {
             )) != 0
     }
     pub fn raycast(&self, origin: DVec3, direction: DVec3, range: f64) -> Option<Hit> {
+        Self::raycast_with(origin, direction, range, |cell| self.get(cell))
+    }
+    pub(crate) fn raycast_with(
+        origin: DVec3,
+        direction: DVec3,
+        range: f64,
+        get: impl Fn(Cell) -> u32,
+    ) -> Option<Hit> {
         let dir = direction.normalize_or_zero();
         if dir.length_squared() < 0.5 {
             return None;
@@ -343,9 +426,9 @@ impl World {
                 false,
             );
             let micro = Cell::new(c.x, c.y, c.z, true);
-            let cell = if self.get(full) != 0 {
+            let cell = if get(full) != 0 {
                 Some(full)
-            } else if self.get(micro) != 0 {
+            } else if get(micro) != 0 {
                 Some(micro)
             } else {
                 None

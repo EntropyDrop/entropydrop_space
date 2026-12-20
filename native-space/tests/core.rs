@@ -466,7 +466,7 @@ fn distant_adapter_preserves_production_voxel_mips_and_bounded_requests() {
         camera: [256.0, 64.0, 256.0],
         height: 720,
         torus: false,
-        edits: Vec::new(),
+        edits: Some(Vec::new()),
     };
     distant.request(view.clone());
     distant.request(view.clone());

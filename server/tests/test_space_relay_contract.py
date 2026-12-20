@@ -134,7 +134,7 @@ def test_entity_pose_frames_hide_executor_capability_and_pin_vectors():
 @pytest.mark.parametrize(('body_count', 'expected_lengths'), [(1, [8, 1]), (128, [1] * 9)])
 def test_outbound_entity_pose_batches_preserve_order_and_bound_the_frame_size(body_count, expected_lengths):
     pose = frame('entity_state_server')['items'][0]
-    bodies = [{**pose['bodies'][0], 'id': f'{index:03d}' + '木' * 90} for index in range(body_count)]
+    bodies = [{**pose['bodies'][0], 'id': f'{index:03d}' + '\u6728' * 90} for index in range(body_count)]
     items = [{**pose, 'sequence': seq, 'bodies': bodies} for seq in range(9)]
     sized_items = [(item, len(msgpack.packb(item, use_bin_type=True))) for item in items]
     frames = list(_entity_state_payloads(sized_items))

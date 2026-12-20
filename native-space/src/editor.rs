@@ -229,7 +229,15 @@ impl Editor {
         }]);
         Ok(())
     }
+    fn check_entity_capacity(&self, additional: usize) -> Result<()> {
+        ensure!(
+            self.entities.len().saturating_add(additional) <= crate::storage::MAX_ENTITIES,
+            "Save capacity reached. Remove or export entities before adding more."
+        );
+        Ok(())
+    }
     pub fn duplicate_entity(&mut self, index: usize) -> Result<()> {
+        self.check_entity_capacity(1)?;
         let mut after = self
             .entities
             .get(index)
@@ -250,6 +258,7 @@ impl Editor {
         Ok(())
     }
     pub fn detach_component(&mut self, index: usize, id: &str) -> Result<()> {
+        self.check_entity_capacity(1)?;
         let before = self
             .entities
             .get(index)
@@ -305,6 +314,13 @@ impl Editor {
             .get(index)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Entity no longer exists"))?;
+        fn has_decorations(c: &pb::Component) -> bool {
+            !c.decorations.is_empty() || c.children.iter().any(has_decorations)
+        }
+        ensure!(
+            !before.definition.root.as_ref().is_some_and(has_decorations),
+            "Terrain decorations are unsupported. Keep this entity assembled."
+        );
         let changes = crate::entity_edit::world_voxels(&before, true)?;
         ensure!(
             changes
@@ -312,6 +328,7 @@ impl Editor {
                 .all(|(c, _)| world.chunks.contains_key(&c.chunk())),
             "Entity crosses unloaded terrain"
         );
+        Self::check_empty_targets(world, &changes)?;
         self.end_stroke();
         let revision = self.revision;
         self.edit_selection_cells(world, changes);
@@ -750,11 +767,22 @@ impl Editor {
         position: DVec3,
     ) -> Result<()> {
         protocol::validate(r)?;
+        use pb::inventory_resource::Content;
+        let (count, blocks) = match r.content.as_ref().unwrap() {
+            Content::Entity(_) => (1, None),
+            Content::Item(item) => (item.entity_list.len(), item.block_set.as_ref()),
+            Content::BlockSet(b) => (0, Some(b)),
+            _ => (0, None),
+        };
+        self.check_entity_capacity(count)?;
+        ensure!(
+            blocks.is_none_or(|b| b.decorations.is_empty()),
+            "Cannot place terrain decorations without losing their anchors"
+        );
         self.end_stroke();
         let first_entity = self.entities.len();
         let before_revision = self.revision;
         let p = position;
-        use pb::inventory_resource::Content;
         match r.content.as_ref().unwrap() {
             Content::BlockSet(b) => self.place_blocks(world, &b.blocks, p)?,
             Content::Entity(e) => {
@@ -825,7 +853,50 @@ impl Editor {
         }
         Ok(())
     }
+    fn check_empty_targets(world: &World, changes: &[(Cell, u32)]) -> Result<()> {
+        use std::collections::HashSet;
+        ensure!(!changes.is_empty(), "Nothing to place");
+        let mut occupied = HashSet::new();
+        let mut micro_parents = HashSet::new();
+        let mut checked_chunks = HashSet::new();
+        for &(cell, _) in changes {
+            ensure!(
+                occupied.insert(cell) && world.get(cell) == 0,
+                "Destination is occupied"
+            );
+            if cell.micro {
+                let parent = Cell::new(
+                    cell.x.div_euclid(8),
+                    cell.y.div_euclid(8),
+                    cell.z.div_euclid(8),
+                    false,
+                );
+                ensure!(world.get(parent) == 0, "Destination contains a full block");
+                micro_parents.insert(parent);
+            } else {
+                checked_chunks.insert(cell.chunk());
+            }
+        }
+        for key in checked_chunks {
+            for &[x, y, z] in world.chunks[&key].micro.keys() {
+                let parent = Cell::new(key.0 * 16 + x / 8, y / 8, key.1 * 16 + z / 8, false);
+                ensure!(
+                    !occupied.contains(&parent),
+                    "Destination contains microblocks"
+                );
+            }
+        }
+        ensure!(
+            occupied.is_disjoint(&micro_parents),
+            "Overlapping standard and micro blocks"
+        );
+        Ok(())
+    }
     fn place_blocks(&mut self, world: &mut World, blocks: &[pb::Voxel], p: DVec3) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let mut changes = Vec::with_capacity(blocks.len());
         for v in blocks {
             let s = if v.is_micro { 8 } else { 1 };
             let cell = Cell::new(
@@ -844,28 +915,10 @@ impl Editor {
                 world.chunks.contains_key(&cell.chunk()) && (0..256 * s).contains(&cell.y),
                 "Paste crosses unloaded terrain or world height limits"
             );
+            changes.push((cell, color(v.color_rgb, v.material_id)));
         }
-        self.edit(
-            world,
-            blocks.iter().map(|v| {
-                let s = if v.is_micro { 8 } else { 1 };
-                (
-                    Cell::new(
-                        (p.x * s as f64).floor() as i32
-                            + v.dx * s
-                            + if v.is_micro { v.micro_x as i32 } else { 0 },
-                        (p.y * s as f64).floor() as i32
-                            + v.dy * s
-                            + if v.is_micro { v.micro_y as i32 } else { 0 },
-                        (p.z * s as f64).floor() as i32
-                            + v.dz * s
-                            + if v.is_micro { v.micro_z as i32 } else { 0 },
-                        v.is_micro,
-                    ),
-                    color(v.color_rgb, v.material_id),
-                )
-            }),
-        );
+        Self::check_empty_targets(world, &changes)?;
+        self.edit(world, changes);
         Ok(())
     }
     pub fn entityize(&mut self, world: &World) -> Result<()> {
@@ -902,6 +955,7 @@ impl Editor {
     /// Move the selected terrain into one stopped, editable entity. Terrain and
     /// entity creation share an undo entry; clipboard/inventory are unaffected.
     pub fn assemble_selection(&mut self, world: &mut World) -> Result<usize> {
+        self.check_entity_capacity(1)?;
         self.end_stroke();
         let (a, b) = self
             .selection

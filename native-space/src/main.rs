@@ -199,7 +199,7 @@ fn smoke(
                 camera: eye.to_array(),
                 height: 720,
                 torus: true,
-                edits: world.edits.iter().map(|(c, v)| (*c, *v)).collect(),
+                edits: Some(world.edits.iter().map(|(c, v)| (*c, *v)).collect()),
             });
             let frame = distant
                 .responses
