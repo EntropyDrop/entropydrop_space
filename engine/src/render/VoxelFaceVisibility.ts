@@ -65,13 +65,16 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
       } else {
         // Centering the cone on the mean normal minimizes angular spread on curved torus patches.
         reference.set(sumX / meanLen, sumY / meanLen, sumZ / meanLen);
+        // Unit normals have bounded components. Compare squared distances
+        // and take one square root per cone instead of one hypot per triangle.
+        let maxSquared = 0;
         for (let k = 0; k < normalCount; k++) {
           const dx = blockNormals[k * 3] - reference.x;
           const dy = blockNormals[k * 3 + 1] - reference.y;
           const dz = blockNormals[k * 3 + 2] - reference.z;
-          const d = Math.hypot(dx, dy, dz);
-          if (d > deviation) deviation = d;
+          maxSquared = Math.max(maxSquared, dx * dx + dy * dy + dz * dz);
         }
+        deviation = Math.sqrt(maxSquared);
       }
     }
     const at = first / VOXEL_FACE_BLOCK * VOXEL_VISIBILITY_STRIDE;

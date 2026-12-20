@@ -144,6 +144,10 @@ const _viewCamera = new THREE.Vector3();
 let viewCorrectionRevision = 0;
 /** Changes when the camera-local deformation changes, including preview views. */
 export function getTorusViewCorrectionRevision() { return viewCorrectionRevision; }
+/** Undo the linear part of the camera-local deformation for near-field depth samples. */
+export function copyTorusViewInverse(out: THREE.Matrix3) {
+  return _viewEnabled.value ? out.copy(_viewInverse) : out.identity();
+}
 const VIEW_FLAT_RADIUS = 96;
 const VIEW_TORUS_RADIUS = 256;
 const _viewJacobian = new THREE.Matrix3();
@@ -207,6 +211,34 @@ export function bendTorusPoint(x: number, y: number, z: number, out = new THREE.
   const st = Math.sin(theta);
   const rad = TORUS_R + rho * cp;
   return out.set(rad * ct, rho * sp, rad * st);
+}
+
+// Reuse whole-metre angles across every block of distant geometry. Include both
+// seam endpoints and leave off-grid samples on the analytic projection path.
+let ringLut: Float64Array, tubeLut: Float64Array;
+function initGridAngles() {
+  ringLut = new Float64Array((TORUS_SIZE_X + 1) * 2);
+  tubeLut = new Float64Array((TORUS_SIZE_Z + 1) * 3);
+  for (let x = 0; x <= TORUS_SIZE_X; x++) {
+    ringLut[x * 2] = Math.cos(x * TORUS_K_THETA);
+    ringLut[x * 2 + 1] = Math.sin(x * TORUS_K_THETA);
+  }
+  const tube = new THREE.Vector2();
+  for (let z = 0; z <= TORUS_SIZE_Z; z++) {
+    torusTubeTrig(z, tube);
+    tubeLut[z * 3] = tube.x;
+    tubeLut[z * 3 + 1] = tube.y;
+    tubeLut[z * 3 + 2] = (TORUS_R + TORUS_RHO * tube.x) / TORUS_R;
+  }
+}
+export function bendTorusGridPoint(x: number, y: number, z: number, out = new THREE.Vector3()) {
+  if (x < 0 || x > TORUS_SIZE_X || z < 0 || z > TORUS_SIZE_Z || !Number.isInteger(x) || !Number.isInteger(z))
+    return bendTorusPoint(x, y, z, out);
+  if (!ringLut) initGridAngles();
+  const k = z * 3, i = x * 2;
+  const rho = Math.min(TORUS_MAX_RHO, TORUS_RHO + (y - TORUS_GREF) * tubeLut[k + 2]);
+  const radial = TORUS_R + rho * tubeLut[k];
+  return out.set(radial * ringLut[i], rho * tubeLut[k + 1], radial * ringLut[i + 1]);
 }
 
 /** Map flat (x,y,z) to bent (bx,by,bz). Reuse out for zero-allocation hot paths. */

@@ -689,6 +689,44 @@ for (const cached of [false, true]) test(`flat blocks outside the camera can cul
   } finally {arena.dispose();coverage.dispose();setWorldProjection('torus');}
 });
 
+for (const cached of [false, true]) test(`turns tighten translation only until the eye moves (cached=${cached})`, () => {
+  const actual = cullingFixture(cached), turn = cullingFixture(cached), moving = cullingFixture(cached);
+  const views = [actual, turn, moving];
+  const selection = (v: typeof actual) => {
+    const map = v.arena.pages[0].map.array;
+    return Array.from({ length: v.arena.stats.paddedFaces / 16 }, (_, i) => map[i * 8] / 16);
+  };
+  try {
+    for (const v of views) {
+      v.mesh.material = v.mesh.userData.opaqueMaterial;
+      for (let i = 0; i < 96; i++) v.bounds[i * 12 + 7] = 2;
+      v.arena.setViewReuse(v === turn ? 6 : 56, .22, .68);
+    }
+    actual.arena.setTightIdleCullingEnabled(true);
+    for (let i = 0; i < 10; i++) actual.tick();
+    assert.equal(actual.arena.stats.tightIdle, true);
+    for (const v of views) {
+      v.camera.rotation.y = .4;
+      v.tick();
+    }
+    assert.deepEqual(selection(actual), selection(turn));
+    assert.ok(selection(turn).length < selection(moving).length);
+    for (let i = 1; i <= 90; i++) {
+      actual.camera.rotation.y = turn.camera.rotation.y = .4 + i * .021;
+      actual.tick(); turn.tick();
+      assert.deepEqual(selection(actual), selection(turn));
+    }
+    for (const v of [actual, moving]) {
+      v.camera.rotation.copy(actual.camera.rotation);
+      v.camera.position.x += .001;
+      v.tick();
+    }
+    assert.deepEqual(selection(actual), selection(moving), 'restore full padding before rendering a translated frame');
+  } finally {
+    for (const v of views) { v.arena.dispose(); v.coverage.dispose(); }
+  }
+});
+
 for (const cached of [false, true]) test(`idle tightening preserves visible blocks and restores motion guards (cached=${cached})`, () => {
   const f = cullingFixture(cached); f.mesh.material = f.mesh.userData.opaqueMaterial;
   for (let i = 0; i < 96; i++) f.bounds[i * 12 + 7] = 2;

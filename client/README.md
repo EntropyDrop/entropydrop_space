@@ -194,25 +194,44 @@ Settings → Graphics → Performance → Render Resolution offers 1× (default)
 0.5× and 0.25× drawing-buffer width and height. Changes apply immediately and
 persist locally; interface size stays unchanged. Legacy Auto preferences use 1×,
 and older fixed preferences use the nearest available scale. Settings →
-Graphics → Performance → Lighting Quality offers four immediately applied,
-locally saved presets: Low uses simple shadow-free daylight; Medium (default)
-keeps the original 1024² soft shadows; High adds 2048² shadows, warmer sun,
-cool bounce light and sun haze; Ultra adds a shader-pack-style HDR pipeline with
+Graphics → Performance → Lighting Quality offers five immediately applied,
+locally saved presets. Low uses simple shadow-free daylight. Medium (default)
+keeps the original 1024² soft shadows. High adds 2048² shadows, warmer sun,
+cool bounce light and sun haze. Ultra adds an HDR pipeline with
 4096² long morning shadows, animated layered clouds, a bright solar disc,
 depth-aware contact occlusion and sunlight shafts, distance/height haze,
 multi-scale bloom, filmic color grading and FXAA. Post effects read depth from the
 actual bent scene, so they support the donut projection, edited terrain and
 entities. Near-camera viewmodels are excluded from haze and contact occlusion.
-HDR buffers follow render resolution up to 2560 pixels on the longest side and
-are released when leaving Ultra. GPUs without float color targets retain the
-cinematic sky and daylight without the HDR chain.
-Shadow maps are capped to GPU limits and released when disabled
-or resized. The separate Shadows preference is retained at Low and during Auto
-fallback, and restored when the selected quality permits it. Auto preserves the
-selected preset while temporarily pausing shadows and secondary effects. In Ultra,
-fallback pauses bloom, contact occlusion and sun shafts while retaining the
-cinematic sky, color grading and atmospheric haze. Ultra targets 60 FPS to keep
-its effects at ordinary display refresh rates; other presets still target 120 FPS.
+Ultra RT adds [nearby voxel ray tracing](#ultra-rt). Both cinematic presets
+use HDR buffers up to 2560 pixels on the longest side and cap shadow maps to
+the device limit. The separate Shadows preference is retained at Low.
+Automatic resolution, when enabled, targets 60 FPS for both cinematic presets
+and 120 FPS for other presets. It preserves the selected lighting and shadows.
+
+### Ultra RT
+
+Select **Settings → Graphics → Performance → Lighting Quality → Ultra RT**
+to keep Ultra's effects and trace additional rays through nearby terrain.
+Automatic graphics detection stops at Ultra. Switching lighting leaves the
+current render scale, view distance and terrain detail settings intact.
+
+The WebGPU shader traverses a 64³ grid of published opaque standard voxels.
+Polished metal can reflect off-screen blocks up to 16 m along the reflected
+ray. Screen-space hits preserve finer details and visible dynamic objects.
+Four short rays sample indirect light and occlusion in the half-resolution
+contact pass. A sunlight ray adds contact shadows when Shadows is enabled.
+The contribution fades between 12 and 18 m from the camera. Actors, glass
+and micro voxels are excluded from the off-screen grid. The renderer uses
+shader-based grid traversal and does not require hardware ray-tracing support.
+
+The voxel texture uses 1 MiB and refreshes when published columns change or
+the camera moves into another clip region. At 2560 × 1440, the additional
+single-channel half-resolution target uses about 1.76 MiB. Leaving Ultra RT
+releases these resources.
+
+### Terrain streaming
+
 Streaming work is capped at 3 ms per frame. Far topology follows a 64 m anchor
 and rebuilds in 2 ms batches while the previous complete surface remains visible.
 A 128 KiB GPU readiness mask hands each 16m chunk from the far snapshot to the

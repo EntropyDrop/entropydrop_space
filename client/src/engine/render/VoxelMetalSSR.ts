@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import type { VoxelRayTracing } from './VoxelRayTracing.ts';
 import {
   Break,
   Fn,
@@ -33,6 +34,7 @@ export interface VoxelMetalSSROptions {
   projection: any;
   inverseProjection: any;
   enabled?: any;
+  rayTracing?: VoxelRayTracing | null;
 }
 
 /**
@@ -53,6 +55,7 @@ export function applyVoxelMetalSSR({
   projection,
   inverseProjection,
   enabled = float(1),
+  rayTracing,
 }: VoxelMetalSSROptions) {
   return Fn(() => {
     const result = scene.rgb.toVar();
@@ -114,6 +117,24 @@ export function applyVoxelMetalSSR({
             );
 
             const reflDir = reflect(viewDir, normal).normalize();
+            // Tint reflections by the metal's chromaticity (preserving Chrome silver,
+            // Gold warmth, Copper richness, and Gunmetal smoked-chrome contrast) with
+            // Fresnel brightening toward pure mirror white at grazing angles.
+            const maxC = max(max(scene.r, scene.g), max(scene.b, 0.001));
+            const chroma = clamp(scene.rgb.div(maxC), 0.14, 1.0);
+            const bodyBrightness = smoothstep(0.025, 0.22, maxC);
+            const nDotV = clamp(dot(normal, viewDir.negate()), 0, 1);
+            const fresnel = pow(max(nDotV.oneMinus(), 0.0001), 3.5);
+            const reflTint = mix(
+              chroma.mul(mix(0.52, 1.0, bodyBrightness)),
+              vec3(1.0),
+              fresnel.mul(0.55).add(0.16),
+            );
+
+            const polishWeight = smoothstep(0.05, 0.95, polish);
+
+            // Trace only the part of a reflection that the screen cannot resolve.
+            const missing = rayTracing ? float(1).toVar() : null;
             // Reflections pointing back behind the camera cannot be resolved in screen space.
             const dirFade = smoothstep(0.28, -0.04, reflDir.z);
 
@@ -222,28 +243,24 @@ export function applyVoxelMetalSSR({
                 const distFade = smoothstep(maxDist, maxDist.mul(0.65), hitDistance);
                 const hitConfidence = edgeFade.mul(dirFade).mul(distFade).mul(normalTrust);
 
-                // Tint reflections by the metal's chromaticity (preserving Chrome silver,
-                // Gold warmth, Copper richness, and Gunmetal smoked-chrome contrast) with
-                // Fresnel brightening toward pure mirror white at grazing angles.
-                const maxC = max(max(scene.r, scene.g), max(scene.b, 0.001));
-                const chroma = clamp(scene.rgb.div(maxC), 0.14, 1.0);
-                const bodyBrightness = smoothstep(0.025, 0.22, maxC);
-                const nDotV = clamp(dot(normal, viewDir.negate()), 0, 1);
-                const fresnel = pow(max(nDotV.oneMinus(), 0.0001), 3.5);
-                const reflTint = mix(
-                  chroma.mul(mix(0.52, 1.0, bodyBrightness)),
-                  vec3(1.0),
-                  fresnel.mul(0.55).add(0.16),
-                );
-
-                const polishWeight = smoothstep(0.05, 0.95, polish);
                 const ssrBlend = hitConfidence
                   .mul(mix(0.24, 0.96, polishWeight))
                   .mul(mix(0.88, 1.0, fresnel));
 
+                if (missing) missing.assign(hitConfidence.oneMinus());
                 result.assign(mix(scene.rgb, reflectedColor.mul(reflTint), ssrBlend));
               });
             });
+
+            if (rayTracing && missing) {
+              If(missing.greaterThan(0.001).and(normalTrust.greaterThan(0.02)).and(viewDepth.lessThan(18)), () => {
+                const traced = rayTracing.reflection(center, normal, reflDir).toVar();
+                const blend = missing.mul(traced.a).mul(normalTrust).mul(polishWeight).mul(0.86);
+                // Keep the resolved screen contribution, replacing only the
+                // remaining environment lighting with off-screen terrain.
+                result.addAssign(traced.rgb.mul(reflTint).sub(scene.rgb).mul(blend));
+              });
+            }
           });
         });
       });

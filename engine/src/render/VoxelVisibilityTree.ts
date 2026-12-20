@@ -5,6 +5,13 @@ const up = (length: number) => length * (1 + 1e-12) + 1e-12;
 const NODE_WORDS = 14;
 const planeLengths = new Float64Array(6);
 
+/** Include non-unit and zero planes used by custom cameras. The arena shares
+ * this bound across every tile evaluated against the same frustum snapshot. */
+export function voxelPlaneLengths(frustum: THREE.Frustum, lengths: Float64Array) {
+  for (let i = 0; i < 6; i++) lengths[i] = Math.max(1, frustum.planes[i].normal.length());
+  return lengths;
+}
+
 type Node = { x: number; y: number; z: number; radius: number; ax: number; ay: number; az: number;
   axisDeviation: number; coneDeviation: number; normalLength: number; deviation: number;
   start: number; end: number; right: number };
@@ -42,12 +49,10 @@ export class VoxelVisibilityTree {
   }
   get bytes() { return this.stamps.byteLength + this.result.byteLength + this.selected.byteLength + this.nodes.length * NODE_WORDS * 8; }
   select(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
-    flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array) {
+    flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array,
+    lengths = voxelPlaneLengths(frustum, planeLengths)) {
     this.positionTests = this.count = this.back = this.outside = 0;
     if (!this.nodes.length) return this.result;
-    // Support unnormalised and zero planes used by custom cameras and tests.
-    const lengths = planeLengths;
-    for (let i = 0; i < 6; i++) lengths[i] = Math.max(1, frustum.planes[i].normal.length());
     const accept = (start: number, end: number) => {
       this.result.fill(0, start, end);
       for (let block = start; block < end; block++) if (!covered || covered[block + 1] === covered[block]) {

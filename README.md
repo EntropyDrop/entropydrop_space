@@ -189,7 +189,7 @@ thresholds, disable Hi-Z and shadows, and measure at fixed native resolution.
   changes in silhouettes and distant geometry.
 * `--hiz` captures opaque near terrain after 20 stable frames, then tests far
   blocks against a hierarchical maximum-depth buffer. `occluded` counts faces.
-  Camera and terrain changes invalidate the capture. Ultra skips this path.
+  Camera and terrain changes invalidate the capture. Ultra and Ultra RT skip this path.
   Use `--world copper-metropolis --pitch=-0.65` for a view down into the city.
   Use identical pitch in both runs. The default is 0.2 radians.
 * `--shadows full` and `--shadows split` both animate a caster. The latter
@@ -201,6 +201,13 @@ thresholds, disable Hi-Z and shadows, and measure at fixed native resolution.
 Compare runs on the same adapter, browser, resolution, fixture and quality.
 Alternate builds and repeat runs to check noise. Compare the resident counts
 and images alongside the timing and draw counts.
+
+The Web LOD worker caches whole-metre torus angles in double precision. It
+keeps the analytic projection for fractional corners. After the camera settles,
+turning in place retains the angular visibility margin and reduces translation
+slack to 6 m. The first translated frame restores the motion margin before
+drawing. This changes off-screen submissions without changing LOD thresholds,
+streaming distance or resident geometry.
 
 ### First-entry graphics calibration
 
@@ -233,12 +240,16 @@ entry eligible to retry. Use **Settings → Performance → Auto-Detect Graphics
 ```sh
 npm run bench:render -- --profile auto --out .local/first-entry.json
 npm run bench:render -- --profile medium --out .local/medium.json
+npm run bench:render -- --profile ultra --world nature --pitch=-0.58 --out .local/ultra.json
+npm run bench:render -- --profile ultra-rt --world nature --pitch=-0.58 --out .local/ultra-rt.json
 ```
 
 `--profile auto` uses isolated storage, checks that a second entry skips
 calibration and records the timings and chosen settings under `calibration`.
-Use `low`, `medium`, `high` or `ultra` to compare preset workloads on the
-current adapter. These runs do not emulate other devices. Profile runs
+Use `low`, `medium`, `high`, `ultra` or `ultra-rt` to compare preset workloads on the
+current adapter. Ultra RT uses Ultra's terrain and resolution settings with
+additional [nearby voxel ray tracing](client/README.md#ultra-rt). It is a manual
+lighting choice and calibration never selects it automatically. Profile runs
 verify the applied settings and exclude manual LOD, shadow, Hi-Z and
 automatic resolution overrides.
 

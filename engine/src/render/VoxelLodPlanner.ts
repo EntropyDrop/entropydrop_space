@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { bendTorusPoint, computeBentBoundsSphere, type WorldProjection } from '../torus/TorusWorld.ts';
+import { bendTorusGridPoint, computeBentBoundsSphere, type WorldProjection } from '../torus/TorusWorld.ts';
 import { voxelSubdivisionWorldArea, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import type { VoxelSurfaceMip } from '../voxel/SurfaceZoneSnapshot.ts';
 import { prepareVisibilityTree } from './VoxelVisibilityTree.ts';
@@ -119,7 +119,7 @@ export function voxelTileTransfers(tile: VoxelLodUpdate): ArrayBuffer[] {
 export const voxelTileBytes = (tile: VoxelLodUpdate) =>
   voxelTileTransfers(tile).reduce((total, buffer) => total + buffer.byteLength, 0);
 
-const projectFor = (projection: WorldProjection) => projection === 'torus' ? bendTorusPoint : (x: number, y: number, z: number, out = new THREE.Vector3()) => out.set(x, y, z);
+const projectFor = (projection: WorldProjection) => projection === 'torus' ? bendTorusGridPoint : (x: number, y: number, z: number, out = new THREE.Vector3()) => out.set(x, y, z);
 
 function* packFaces(zone: Zone, tx: number, tz: number, projection: WorldProjection,
   ranges: FaceRange[], count: number, packed: boolean, column = 0) {

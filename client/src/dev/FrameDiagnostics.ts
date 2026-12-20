@@ -115,7 +115,7 @@ export function installFrameDiagnostics(game: any) {
   const reports: any[] = [];
   let probing = false;
   let exportUrl: string | null = null;
-  for (const quality of ['medium', 'high', 'ultra'] as const) button(`Profile ${quality}`, () => {
+  for (const quality of ['medium', 'high', 'ultra', 'ultra-rt'] as const) button(`Profile ${quality}`, () => {
     if (comparison) return;
     scene.setLightingQuality(quality); scene.setShadowsEnabled(true); scene.setResolutionScale(1); clear();
   });

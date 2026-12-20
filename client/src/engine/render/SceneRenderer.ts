@@ -47,7 +47,7 @@ import { createSkyMaterial } from './CinematicSky.ts';
 import { UnloadedChunkPlaceholderLayer } from './UnloadedChunkPlaceholderLayer.ts';
 import { DEFAULT_WORLD_LOOK, worldLookFor, type WorldLook } from './WorldLook.ts';
 import {
-  DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, normalizeLightingQuality,
+  DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, isCinematicQuality, normalizeLightingQuality,
   type LightingQuality,
 } from './LightingQuality.ts';
 import type { GpuBenchmarkContext } from './PerformanceBenchmark.ts';
@@ -1842,7 +1842,7 @@ export class SceneRenderer {
   setLightingQuality(quality: LightingQuality) {
     this.lightingQuality = normalizeLightingQuality(quality);
     if (this.adaptiveResolution) {
-      this.adaptiveResolution.setTargetFps(this.lightingQuality === 'ultra' ? 60 : 120);
+      this.adaptiveResolution.setTargetFps(isCinematicQuality(this.lightingQuality) ? 60 : 120);
     }
     this.applyLightingQuality();
     if (this.adaptiveResolution) this.notifyResolutionScaleChange();
@@ -1855,7 +1855,7 @@ export class SceneRenderer {
 
   private applyLightingQuality() {
     const preset = LIGHTING_PRESETS[this.lightingQuality];
-    const cinematic = this.lightingQuality === 'ultra';
+    const cinematic = isCinematicQuality(this.lightingQuality);
     this.sunLight.color.setHex(preset.sunColor);
     this.sunLight.intensity = preset.sunIntensity;
     this.hemiLight.color.setHex(preset.hemisphereSkyColor);
@@ -1877,7 +1877,7 @@ export class SceneRenderer {
     this.skyDomeUniforms.uCinematic.value = cinematic ? 1 : 0;
     // Targets are allocated lazily on the next Ultra frame and released when
     // leaving the preset.
-    if (!cinematic && this.cinematicEffects) {
+    if (this.cinematicEffects && (!cinematic || !!this.cinematicEffects.rayTracing !== (this.lightingQuality === 'ultra-rt'))) {
       this.cinematicEffects.dispose();
       this.cinematicEffects = null;
     }
@@ -2325,7 +2325,7 @@ export class SceneRenderer {
 
     // Ultra's lower morning sun creates long shadows and warm grazing light.
     const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
-    const sunHour = this.lightingQuality === 'ultra' ? look.ultraSunHour : look.sunHour;
+    const sunHour = isCinematicQuality(this.lightingQuality) ? look.ultraSunHour : look.sunHour;
     const sunAngle = ((sunHour - 6) / 24) * Math.PI * 2;
     const sunDist = 80;
     bendPoint(playerPos.x, playerPos.y, playerPos.z, this.bentLightTarget);
@@ -2358,7 +2358,7 @@ export class SceneRenderer {
     bendDirection(playerPos.x, playerPos.y, playerPos.z, east, east);
     bendDirection(playerPos.x, playerPos.y, playerPos.z, north, north);
     this.skyDomeUniforms.uTime.value += Math.min(Math.max(dt, 0), 0.1);
-    const metalEnvIntensity = this.lightingQuality === 'ultra' ? 1.15 : this.lightingQuality === 'high' ? 1.05 : 0.95;
+    const metalEnvIntensity = isCinematicQuality(this.lightingQuality) ? 1.15 : this.lightingQuality === 'high' ? 1.05 : 0.95;
     setVoxelMetalLighting(
       this.bentSurfaceUp,
       this.bentLightDirection,
@@ -2428,10 +2428,12 @@ export class SceneRenderer {
 
   private renderWorld() {
     const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
-    const cinematic = this.lightingQuality === 'ultra';
+    const cinematic = isCinematicQuality(this.lightingQuality);
     if (cinematic) {
-      this.cinematicEffects ??= new CinematicEffects();
+      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt');
       this.cinematicEffects.setAtmosphere?.(look);
+      this.cinematicEffects.rayTracing?.update(this.world, this.flatCameraPosition, this.flatCameraQuaternion,
+        this.camera, this.bentLightDirection, this.shadowsEnabled);
       // The HDR atmosphere pass owns distance haze.
       // Stacking material fog on top bleaches the kilometre-scale opposite ring.
       // Keep the fog object/program intact and restore it for non-HDR rendering.
@@ -2571,8 +2573,8 @@ export class SceneRenderer {
       roots.push(this.world.distantSurface.mesh, this.world.distantSurface.sideMesh);
     }
     // Match the color/depth attachments used for gameplay, including HDR effects.
-    if (this.lightingQuality === 'ultra') {
-      this.cinematicEffects ??= new CinematicEffects();
+    if (isCinematicQuality(this.lightingQuality)) {
+      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt');
     } else {
       this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
     }
@@ -2729,7 +2731,7 @@ export class SceneRenderer {
       applyCameraBend(this.camera);
       cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false);
       if (this.terrainOcclusion) {
-        const target = this.lightingQuality === 'ultra' ? undefined : this.emissiveBloom?.sceneTarget;
+        const target = isCinematicQuality(this.lightingQuality) ? undefined : this.emissiveBloom?.sceneTarget;
         this.world.distantSurface.voxels.setOcclusion(this.terrainOcclusion.update(this.renderer, this.world, this.camera, target));
       }
       // Auto resolution responds to GPU pressure while turning. It must not

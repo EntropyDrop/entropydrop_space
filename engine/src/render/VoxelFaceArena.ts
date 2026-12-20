@@ -2,7 +2,7 @@ import * as THREE from 'three/webgpu';
 import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, min, uniform, wgslFn } from 'three/tsl';
 import { VOXEL_FACE_BLOCK, VOXEL_VISIBILITY_STRIDE } from './VoxelFaceVisibility.ts';
 import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
-import { VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
+import { voxelPlaneLengths, VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { orderVoxelPages } from './VoxelDrawOrder.ts';
 import { getWorldProjection, getWorldProjectionRevision } from '../torus/TorusWorld.ts';
@@ -64,6 +64,7 @@ export const ARENA_COPY_MS = .75;
 const names = ['voxelOffset', 'voxelSpan', 'voxelDirection', 'voxelEmission', 'color'] as const;
 const unpackColor = wgslFn('fn voxelArenaColor(value: u32) -> vec3<f32> { return unpack4x8unorm(value).xyz; }');
 type Range = { start: number; count: number };
+type GuardMode = 'motion' | 'turn' | 'idle';
 type OcclusionTest = Pick<TerrainDepthPyramid, 'occluded'>;
 // Entries arrive in increasing page offset. A short gap costs less to
 // overwrite than an extra queue write. Bound fragmentation on busy turns.
@@ -153,6 +154,7 @@ export class VoxelFaceArena {
   private nextMaterials: THREE.Material[] = [];
   private readonly camera = new THREE.Vector3();
   private readonly frustum = new THREE.Frustum();
+  private readonly planeLengths = voxelPlaneLengths(this.frustum, new Float64Array(6));
   private coverage: THREE.DataTexture | null = null;
   private coverageVersion = -1;
   private coverageEpoch = 0;
@@ -188,7 +190,7 @@ export class VoxelFaceArena {
   private refreshAhead = REFRESH_AHEAD;
   private tightIdleCulling = false;
   private idleFrames = 0;
-  private idleTight = false;
+  private guardMode: GuardMode = 'motion';
   private readonly lastViewCamera = new THREE.Vector3(Infinity, Infinity, Infinity);
   private readonly lastViewFrustum = new THREE.Frustum();
   private cachedBlockTests = true;
@@ -245,9 +247,8 @@ export class VoxelFaceArena {
     this.motionViewReuse.padding = translation + 2;
     this.motionViewReuse.normal = normal;
     this.motionViewReuse.angular = normal + 0.002;
-    if (!this.idleTight) Object.assign(this.viewReuse, this.motionViewReuse);
     this.refreshAhead = Math.min(0.9, Math.max(0.25, refreshAhead));
-    this.resetView = true;
+    this.setViewGuard(this.guardMode, true);
   }
 
   /** Native hierarchy port; the linear cache remains an exact A/B reference. */
@@ -259,19 +260,26 @@ export class VoxelFaceArena {
   }
   getHierarchicalVisibilityEnabled() { return this.hierarchicalVisibility; }
 
-  /** Tighten only a stationary view; movement restores the conservative reuse guard immediately. */
+  /** A stationary eye can use smaller translation margins even while looking around. */
   setTightIdleCullingEnabled(enabled: boolean) {
     if (enabled === this.tightIdleCulling) return;
     this.tightIdleCulling = enabled; this.idleFrames = 0;
-    this.setIdleTight(false); this.resetView = true;
+    this.setViewGuard('motion', true);
   }
   getTightIdleCullingEnabled() { return this.tightIdleCulling; }
-  private setIdleTight(tight: boolean) {
-    if (tight === this.idleTight) return;
-    this.idleTight = tight;
-    this.stats.tightIdle = tight;
-    Object.assign(this.viewReuse, tight ? { translation: .001, normal: .000001, padding: .01, angular: .000002 }
+  private setViewGuard(mode: GuardMode, force = false) {
+    if (this.guardMode === mode && !force) return;
+    this.guardMode = mode;
+    this.stats.tightIdle = mode === 'idle';
+    Object.assign(this.viewReuse, mode === 'idle' ? { translation: .001, normal: .000001, padding: .01, angular: .000002 }
       : this.motionViewReuse);
+    // Keep the full angular guard so a turn doesn't refresh maps more often.
+    // The first actual translation invalidates this query before drawing.
+    if (mode === 'turn') {
+      this.viewReuse.translation = Math.min(6, this.motionViewReuse.translation);
+      this.viewReuse.padding = this.viewReuse.translation + 2;
+    }
+    // Facing and local-flattening exemptions both depend on padding.
     this.positionEpoch++; this.resetView = true;
   }
 
@@ -401,10 +409,13 @@ export class VoxelFaceArena {
   setView(camera: THREE.Vector3, frustum: THREE.Frustum, coverage: THREE.DataTexture, enabled: boolean) {
     const oldEpoch = this.viewEpoch;
     if (this.tightIdleCulling) {
-      const stationary = camera.equals(this.lastViewCamera)
-        && frustum.planes.every((plane, i) => plane.equals(this.lastViewFrustum.planes[i]));
+      const samePosition = camera.equals(this.lastViewCamera);
+      const stationary = samePosition && frustum.planes.every((plane, i) => plane.equals(this.lastViewFrustum.planes[i]));
       this.idleFrames = stationary ? this.idleFrames + 1 : 0;
-      this.setIdleTight(this.idleFrames >= 6);
+      // Enter the turn guard only after settling. A pause of a frame or two
+      // in a moving view should not repeatedly invalidate the cache.
+      const turning = samePosition && this.guardMode !== 'motion';
+      this.setViewGuard(this.idleFrames >= 6 ? 'idle' : turning ? 'turn' : 'motion');
       this.lastViewCamera.copy(camera); this.lastViewFrustum.copy(frustum);
     }
     if (this.projectionRevision !== getWorldProjectionRevision()) {
@@ -436,7 +447,7 @@ export class VoxelFaceArena {
         this.staleUse = use;
         if (rate > 0) this.refreshSlices = Math.max(1, Math.min(this.refreshSlices, Math.floor((1 - use) / rate) - 1));
       }
-    } else if (this.progressiveRefresh && enabled && !this.idleTight && this.refreshPending === 0) {
+    } else if (this.progressiveRefresh && enabled && this.guardMode !== 'idle' && this.refreshPending === 0) {
       const use = this.guardUse(camera, frustum, this.camera, this.frustum), rate = use - this.guardUsed;
       this.guardUsed = use;
       // Most of the guard is used, and at this pace it lasts long enough to
@@ -451,6 +462,7 @@ export class VoxelFaceArena {
         this.visibilityDirty = true;
       }
     }
+    if (oldEpoch !== this.viewEpoch) voxelPlaneLengths(this.frustum, this.planeLengths);
     if (this.staleEpoch >= 0 || this.refreshPending > 0) this.visibilityDirty = true;
     const version = coverage.userData.voxelVisibilityVersion ?? coverage.version;
     if (coverage !== this.coverage || version !== this.coverageVersion) {
@@ -466,7 +478,7 @@ export class VoxelFaceArena {
    * cover every translation, rotation and clip-plane offset since then. */
   private outsideGuard(camera: THREE.Vector3, frustum: THREE.Frustum, queryCamera: THREE.Vector3, queryFrustum: THREE.Frustum) {
     if (camera.distanceToSquared(queryCamera) >= this.viewReuse.translation ** 2) return true;
-    const offset = this.idleTight ? .0001 : 1;
+    const offset = this.guardMode === 'idle' ? .0001 : 1;
     for (let i = 0; i < 6; i++) {
       const p = frustum.planes[i], old = queryFrustum.planes[i];
       if (p.normal.distanceToSquared(old.normal) >= this.viewReuse.normal ** 2
@@ -478,7 +490,7 @@ export class VoxelFaceArena {
   /** The largest share of a query's reuse guard that a view has used (>= 1 is outside). */
   private guardUse(camera: THREE.Vector3, frustum: THREE.Frustum, queryCamera: THREE.Vector3, queryFrustum: THREE.Frustum) {
     let use = camera.distanceTo(queryCamera) / this.viewReuse.translation;
-    const offset = this.idleTight ? .0001 : 1;
+    const offset = this.guardMode === 'idle' ? .0001 : 1;
     for (let i = 0; i < 6; i++) {
       const p = frustum.planes[i], old = queryFrustum.planes[i];
       use = Math.max(use, p.normal.distanceTo(old.normal) / this.viewReuse.normal,
@@ -584,7 +596,8 @@ export class VoxelFaceArena {
     if (cache.tree) {
       if (cache.treeView !== this.viewEpoch || cache.treeMasked !== masked || (masked && cache.treeCoverage !== this.coverageEpoch)) {
         cache.tree.select(this.camera, this.frustum, this.viewReuse.padding, this.viewReuse.angular,
-          !this.flatBlockCulling || getWorldProjection() !== 'flat', this.positionEpoch, cache.distance, cache.facing, masked ? cache.coveredPrefix : undefined);
+          !this.flatBlockCulling || getWorldProjection() !== 'flat', this.positionEpoch, cache.distance, cache.facing,
+          masked ? cache.coveredPrefix : undefined, this.planeLengths);
         this.stats.positionBlockTests += cache.tree.positionTests;
         cache.treeView = this.viewEpoch; cache.treeCoverage = this.coverageEpoch; cache.treeMasked = masked;
       }
@@ -610,7 +623,7 @@ export class VoxelFaceArena {
         const p = this.frustum.planes[plane], value = p.distanceToPoint(center);
         // Match the reference even for non-unit planes supplied by tests or
         // custom cameras. Standard camera frustum planes are normalized.
-        const extent = radius * Math.max(1, p.normal.length());
+        const extent = radius * this.planeLengths[plane];
         if (value + extent + margin < 0) { cache.planeMask = -1; break; }
         if (!(value - extent >= 0)) cache.planeMask |= 1 << plane;
       }
@@ -664,6 +677,13 @@ export class VoxelFaceArena {
     const tree = tests?.tree;
     if (tree) {
       const blocks = tree.result.length, last = blocks - 1, padding = blocks * BLOCK - entry.count;
+      // Full selections always contain the same ordered records, including
+      // the short final block. An entry never moves within its allocation.
+      if (cached && !this.occlusion && previousBlocks === blocks && tree.count === blocks) {
+        result.blocks = blocks;
+        result.faces = entry.count;
+        return result;
+      }
       const lastCovered = masked && tests.covered[last] !== 0;
       result.back = tree.back * BLOCK - (padding && !lastCovered && tree.result[last] === 1 ? padding : 0);
       result.outside = tree.outside * BLOCK - (padding && !lastCovered && tree.result[last] === 2 ? padding : 0);

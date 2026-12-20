@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { CharacterSkinPreview } from '../ui/react/components/CharacterSkinPreview.tsx';
 import { DEFAULT_PLAYER_SKIN_URL } from '../bootstrap/SpaceBootstrap.ts';
 import { ENTITY_PREVIEW_LAYER } from '../engine/render/SceneRenderer.ts';
+import { LIGHTING_QUALITY_LEVELS } from '../engine/render/LightingQuality.ts';
 import { InventoryThumbnailRenderer } from '../engine/render/InventoryThumbnailRenderer.ts';
 import { Contraption } from '@entropydrop/space-engine/contraption/Contraption.ts';
 import { hookSceneMaterials } from '@entropydrop/space-engine/torus/TorusWorld.ts';
@@ -13,7 +14,8 @@ export function installWebGPUMigrationSmoke(game: any) {
   const sr = game.sceneRenderer;
   const panel = document.createElement('section');
   panel.id = 'dev-webgpu-migration';
-  panel.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:20000;background:#10202eee;color:white;padding:12px;max-width:720px;max-height:70vh;overflow:auto;font:12px monospace';
+  // Keep diagnostics above the HUD but below the Play / Resume overlay.
+  panel.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:490;background:#10202eee;color:white;padding:12px;max-width:720px;max-height:70vh;overflow:auto;font:12px monospace';
   const status = document.createElement('pre'); status.style.whiteSpace='pre-wrap';
   const previews = document.createElement('div'); previews.style.display='flex';
   const report: any = { backend: sr.renderer.backend.isWebGPUBackend ? 'webgpu' : 'INVALID', cases: [], errors: [] };
@@ -36,7 +38,7 @@ export function installWebGPUMigrationSmoke(game: any) {
   button('Run WebGPU migration checks', async () => {
     report.cases=[];report.errors=[];report.complete=false;
     try {
-      for(const quality of ['low','medium','high','ultra','low','ultra']) {
+      for(const quality of [...LIGHTING_QUALITY_LEVELS,'low','ultra']) {
         sr.setLightingQuality(quality);sr.setShadowsEnabled(true);
         for(let i=0;i<4;i++) await frame();
         sr.render();await device.queue.onSubmittedWorkDone();
@@ -47,13 +49,18 @@ export function installWebGPUMigrationSmoke(game: any) {
       const adaptiveUpdate=sr.updateAdaptiveResolution;
       sr.updateAdaptiveResolution=()=>{};
       try {
-        for(const scale of [.5, 1]) {
-          sr.setResolutionScale(scale);
-          for(let i=0;i<4;i++)await frame();
-          sr.render();await device.queue.onSubmittedWorkDone();sr.render();
-          report.cases.push({quality:sr.getLightingQuality(),scale,...pixels(sr.renderer.domElement)});update();
+        for(const quality of ['ultra', 'ultra-rt']) {
+          sr.setLightingQuality(quality);
+          for(const scale of [.5, 1]) {
+            sr.setResolutionScale(scale);
+            for(let i=0;i<4;i++)await frame();
+            sr.render();await device.queue.onSubmittedWorkDone();sr.render();
+            if (!!sr.cinematicEffects?.rayTracing !== (quality === 'ultra-rt'))
+              throw new Error('Incorrect ray tracing pipeline after resize');
+            report.cases.push({quality:sr.getLightingQuality(),scale,...pixels(sr.renderer.domElement)});update();
+          }
         }
-      } finally { sr.updateAdaptiveResolution=adaptiveUpdate;sr.setResolutionScale(1); }
+      } finally { sr.updateAdaptiveResolution=adaptiveUpdate;sr.setResolutionScale(1);sr.setLightingQuality('ultra'); }
       const item={kind:'blockset',name:'WebGPU fixture',blocks:[{dx:0,dy:0,dz:0,size:1,color:0x40bbff},{dx:1,dy:0,dz:0,size:.5,color:0xff6633,materialId:1}]};
       const thumbnails=InventoryThumbnailRenderer.getInstance();
       let url=thumbnails.getThumbnail(item);
@@ -83,7 +90,7 @@ export function installWebGPUMigrationSmoke(game: any) {
       report.complete=report.errors.length===0;update();
     } catch(error) {report.errors.push(String(error));update();}
   });
-  for(const quality of ['low','medium','high','ultra'])button(`View ${quality}`,()=>{sr.setLightingQuality(quality);sr.setShadowsEnabled(true);});
+  for(const quality of LIGHTING_QUALITY_LEVELS)button(`View ${quality}`,()=>{sr.setLightingQuality(quality);sr.setShadowsEnabled(true);});
   button('Near view',()=>{game.controller.pitch=-.85;game.controller.yaw=Math.PI/2;});
   button('Save WebGPU screenshot',()=>save(sr.captureCleanScreenshotPng(),'space-webgpu-migrated.png'));
   button('Save migration report',()=>save(URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'})),'space-webgpu-migration.json'));

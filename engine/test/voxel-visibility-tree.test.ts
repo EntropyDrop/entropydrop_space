@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { VoxelVisibilityTree } from '../src/render/VoxelVisibilityTree.ts';
+import { voxelPlaneLengths, VoxelVisibilityTree } from '../src/render/VoxelVisibilityTree.ts';
 
 function reference(data: Float32Array, camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number, flattening: boolean) {
   return Uint8Array.from({ length: data.length / 12 }, (_, i) => {
@@ -27,6 +27,7 @@ test('hierarchy matches ordered linear visibility through motion, nonunit planes
   }
   const tree = new VoxelVisibilityTree(data), distances = new Float64Array(data.length/12), facing = new Uint8Array(distances.length);
   const camera = new THREE.PerspectiveCamera(), frustum = new THREE.Frustum();
+  const lengths = new Float64Array(6);
   for (let frame = 0; frame < 240; frame++) {
     const position = Math.floor(frame/3);
     if (frame % 3 === 0) camera.position.set(rand()*2000-1000, rand()*400-200, rand()*2000-1000);
@@ -42,7 +43,8 @@ test('hierarchy matches ordered linear visibility through motion, nonunit planes
       reference(data, camera.position, frustum, padding, angular, flattening).map(reason => Number(reason !== 0)), `frame ${frame}`);
     const prefix = new Uint32Array(distances.length + 1);
     for (let i = 0; i < distances.length; i++) prefix[i + 1] = prefix[i] + Number((i + frame) % 7 === 0);
-    tree.select(camera.position, frustum, padding, angular, flattening, position, distances, facing, prefix);
+    voxelPlaneLengths(frustum, lengths);
+    tree.select(camera.position, frustum, padding, angular, flattening, position, distances, facing, prefix, lengths);
     const expected = Array.from(reference(data, camera.position, frustum, padding, angular, flattening), (reason, i) => ({reason, i}))
       .filter(({reason, i}) => reason === 0 && prefix[i + 1] === prefix[i]).map(({i}) => i);
     assert.deepEqual(Array.from(tree.selected.subarray(0, tree.count)), expected, `ordered covered selection ${frame}`);

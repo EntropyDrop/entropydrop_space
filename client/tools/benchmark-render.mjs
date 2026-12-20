@@ -23,7 +23,7 @@ if (options.help) {
   --batches N                     4-512 batches of eight frames, default 120
   --steps N                       1-64 moves of 16 m, default 24
   --pitch=RADIANS                 View angle from -1.5 to 1.5, default 0.2
-  --profile auto | low | medium | high | ultra
+  --profile auto | low | medium | high | ultra | ultra-rt
                                   Test first entry or a fixed quality preset
   --reference-maps                Compare the previous single upload span
   --screen-error                  Use complexity-aware screen error
@@ -42,9 +42,9 @@ for (const [key, min, max] of [['batches', 4, 512], ['steps', 1, 64]]) {
 if (!options.pitch.trim() || !Number.isFinite(Number(options.pitch)) || Math.abs(Number(options.pitch)) > 1.5)
   throw Error('Use --pitch=RADIANS between -1.5 and 1.5.');
 if (!['off', 'full', 'split'].includes(options.shadows)) throw Error('Choose shadows off, full or split.');
-if (options.profile !== undefined && (!['auto', 'low', 'medium', 'high', 'ultra'].includes(options.profile)
+if (options.profile !== undefined && (!['auto', 'low', 'medium', 'high', 'ultra', 'ultra-rt'].includes(options.profile)
   || options['screen-error'] || options.shadows !== 'off' || options['gpu-auto'] || options.hiz))
-  throw Error('Use --profile auto, low, medium, high or ultra without manual quality overrides.');
+  throw Error('Use --profile auto, low, medium, high, ultra or ultra-rt without manual quality overrides.');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const server = await createServer({ root, base: '/space/app/', logLevel: 'error',
   server: { host: '127.0.0.1', port: 4182, hmr: false } });

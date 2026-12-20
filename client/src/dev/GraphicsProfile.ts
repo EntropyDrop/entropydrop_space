@@ -20,12 +20,15 @@ export async function applyBenchmarkProfile(store: SpaceUiStore, profile: string
     return { profile, ...result, repeatSkipped: true };
   }
   const scores: Record<PerformanceTier, number> = { low: 28, medium: 50, high: 70, ultra: 95 };
-  if (!Object.hasOwn(scores, profile)) throw Error('Unknown graphics profile');
+  const requestedTier = profile === 'ultra-rt' ? 'ultra' : profile;
+  if (!Object.hasOwn(scores, requestedTier)) throw Error('Unknown graphics profile');
   const env = detectBenchmarkEnvironment(store.getSnapshot().sceneRenderer?.getPerformanceBenchmarkContext?.());
-  const preset = selectGraphicsPreset({
-    score: scores[profile as PerformanceTier], targetPixels: computeEffectiveTargetPixels(env), gpuMeasured: true,
+  const recommended = selectGraphicsPreset({
+    score: scores[requestedTier as PerformanceTier], targetPixels: computeEffectiveTargetPixels(env), gpuMeasured: true,
   }, env);
-  if (preset.tier !== profile) throw Error('The device cannot support the requested benchmark tier.');
+  if (recommended.tier !== requestedTier) throw Error('The device cannot support the requested benchmark tier.');
+  // Ray tracing is an explicit lighting option, never an automatic calibration result.
+  const preset = profile === 'ultra-rt' ? { ...recommended, lightingQuality: 'ultra-rt' as const } : recommended;
   store.applyGraphicsPreset(preset, { persist: false, overwriteExisting: true });
   return { profile, preset };
 }

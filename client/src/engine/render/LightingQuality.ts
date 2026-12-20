@@ -1,8 +1,11 @@
-export type LightingQuality = 'low' | 'medium' | 'high' | 'ultra';
+export const LIGHTING_QUALITY_LEVELS = ['low', 'medium', 'high', 'ultra', 'ultra-rt'] as const;
+export type LightingQuality = typeof LIGHTING_QUALITY_LEVELS[number];
 
 export const DEFAULT_LIGHTING_QUALITY: LightingQuality = 'medium';
 export const LIGHTING_QUALITY_SETTING_KEY = 'space_setting_lighting_quality';
-export const LIGHTING_QUALITY_LEVELS = ['low', 'medium', 'high', 'ultra'] as const;
+export function isCinematicQuality(quality: LightingQuality) {
+  return quality === 'ultra' || quality === 'ultra-rt';
+}
 
 interface LightingPreset {
   readonly label: string;
@@ -19,6 +22,20 @@ interface LightingPreset {
   readonly skyGradient: number;
   readonly sunGlow: number;
 }
+
+const cinematicLighting = {
+  shadowMapSize: 4096,
+  shadowExtent: 64,
+  sunColor: 0xffdfad,
+  sunIntensity: 3.2,
+  hemisphereIntensity: 0.85,
+  hemisphereSkyColor: 0xb8d9ff,
+  hemisphereGroundColor: 0x879c61,
+  fillIntensity: 0.24,
+  exposure: 1.08,
+  skyGradient: 0.78,
+  sunGlow: 0.24,
+};
 
 /** Medium preserves the existing daylight look and GPU budget. */
 export const LIGHTING_PRESETS: Readonly<Record<LightingQuality, LightingPreset>> = {
@@ -69,18 +86,13 @@ export const LIGHTING_PRESETS: Readonly<Record<LightingQuality, LightingPreset>>
   },
   ultra: {
     label: 'Ultra',
-    description: 'Shader-pack look · cinematic clouds, sun rays, bloom and contact shadows · highest GPU cost',
-    shadowMapSize: 4096,
-    shadowExtent: 64,
-    sunColor: 0xffdfad,
-    sunIntensity: 3.2,
-    hemisphereIntensity: 0.85,
-    hemisphereSkyColor: 0xb8d9ff,
-    hemisphereGroundColor: 0x879c61,
-    fillIntensity: 0.24,
-    exposure: 1.08,
-    skyGradient: 0.78,
-    sunGlow: 0.24,
+    description: 'Shader-pack look · cinematic clouds, sun rays, bloom and contact shadows',
+    ...cinematicLighting,
+  },
+  'ultra-rt': {
+    label: 'Ultra RT',
+    description: 'Ultra with ray-traced reflections, indirect light and occlusion on nearby voxels · highest GPU cost',
+    ...cinematicLighting,
   },
 };
 

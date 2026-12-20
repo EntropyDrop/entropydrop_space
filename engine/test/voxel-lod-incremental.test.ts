@@ -8,7 +8,8 @@ import { unpackVoxelAttributes } from '../src/render/VoxelFaceArena.ts';
 import { VoxelVisibilityTree } from '../src/render/VoxelVisibilityTree.ts';
 import { DistantVoxelLayer } from '../src/render/DistantVoxelLayer.ts';
 import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
-import { setWorldProjection } from '../src/torus/TorusWorld.ts';
+import { voxelFaceVisibility } from '../src/render/VoxelFaceVisibility.ts';
+import { bendTorusPoint, setWorldProjection } from '../src/torus/TorusWorld.ts';
 import { NodeVoxelLodWorker } from './helpers/voxel-lod-worker.ts';
 import { createVoxelLodService, type VoxelLodResponse } from '../src/render/VoxelLodService.ts';
 
@@ -241,4 +242,35 @@ test('budget probes keep the nearest brick fine and recover after the budget is 
   assert.equal(expanded.effectiveAreaPx2, view.area);
   assert.equal(expanded.faces, 320);
   assert.equal(expanded.packets.length, 1);
+});
+
+test('packed visibility matches analytic torus corners at seams and fractional offsets', () => {
+  for (const [x, z] of [[0, 0], [16, 2], [31, 3]]) {
+    const planner = new VoxelLodPlanner();
+    const level = mip(1, 96);
+    const dv = new DataView(level.faces.buffer);
+    for (let i = 0; i < level.faces.length / 16; i++) {
+      const at = i * 16;
+      dv.setUint16(at, 511 * 8 - (i % 4), true);
+      dv.setUint16(at + 2, 64 * 8 + i, true);
+      dv.setUint16(at + 4, 511 * 8 - (i % 3), true);
+      level.faces[at + 10] = i % 6;
+    }
+    Array.from(planner.install({ key: 'edge', token: 1, x, z, mips: [level] }));
+    const built = [...planner.build({ ...view, projection: 'torus', fixedCellSize: 1 }, true)];
+    let faces = 0;
+    for (const tile of built) {
+      if (!tile || !('parts' in tile)) continue;
+      for (const part of tile.parts) {
+        if (!part.count) continue;
+        faces += part.count;
+        const ref = voxelFaceVisibility({ count: part.count, records: part.arenaRecords },
+          x * 512, z * 512, bendTorusPoint);
+        let result = ref.next();
+        while (!result.done) result = ref.next();
+        assert.deepEqual(part.visibility, result.value);
+      }
+    }
+    assert.equal(faces, level.faces.length / 16);
+  }
 });

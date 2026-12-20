@@ -630,9 +630,19 @@
   gap: 8px;
 }
 
+.settings-lighting-control {
+  flex-wrap: wrap;
+}
+
 .settings-lighting-control .segment-btn {
-  flex: 1;
+  flex: 1 0 52px;
   min-width: 0;
+  padding-inline: 5px;
+  white-space: nowrap;
+}
+
+.settings-lighting-control .segment-btn:last-child {
+  flex-basis: 68px;
 }
 
 .segment-btn {

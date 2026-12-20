@@ -9,7 +9,7 @@ import { AdaptiveResolutionController } from '../src/engine/render/AdaptiveResol
 import { EmissiveBloom } from '../src/engine/render/EmissiveBloom.ts';
 import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
 import {
-  LIGHTING_QUALITY_SETTING_KEY, normalizeLightingQuality,
+  LIGHTING_QUALITY_LEVELS, LIGHTING_QUALITY_SETTING_KEY, isCinematicQuality, normalizeLightingQuality,
 } from '../src/engine/render/LightingQuality.ts';
 import { SpaceUiStore } from '../src/ui/react/store/SpaceUiStore.ts';
 
@@ -42,6 +42,36 @@ test('lighting defaults are safe for missing, invalid and prototype-key preferen
     assert.equal(normalizeLightingQuality(value), 'medium');
   }
   assert.equal(normalizeLightingQuality('ultra'), 'ultra');
+  assert.equal(normalizeLightingQuality('ultra-rt'), 'ultra-rt');
+});
+
+test('Ultra RT reuses the Ultra look and shadow map, retiring only incompatible effects', () => {
+  const renderer = lightingRenderer();
+  renderer.adaptiveResolution = new AdaptiveResolutionController();
+  renderer.setLightingQuality('ultra');
+  const shadow = renderer.sunLight.shadow;
+  const map = shadow.map = new THREE.WebGLRenderTarget(shadow.mapSize.x, shadow.mapSize.y);
+  const intensity = renderer.sunLight.intensity;
+  let disposed = 0;
+  const pipeline = (rt: boolean) => ({ rayTracing: rt ? {} : null, dispose: () => disposed++ });
+  renderer.cinematicEffects = pipeline(false) as any;
+  renderer.setLightingQuality('ultra-rt');
+  assert.equal(disposed, 1);
+  assert.equal(renderer.cinematicEffects, null);
+  assert.equal(renderer.adaptiveResolution.getState().targetFps, 60);
+  assert.equal(renderer.sunLight.intensity, intensity);
+  assert.equal(shadow.map, map);
+  assert.equal(shadow.mapSize.x, 4096);
+  assert.equal(renderer.skyDomeUniforms.uCinematic.value, 1);
+  renderer.cinematicEffects = pipeline(true) as any;
+  renderer.setLightingQuality('ultra-rt');
+  assert.equal(disposed, 1);
+  renderer.setLightingQuality('ultra');
+  assert.equal(disposed, 2);
+  assert.equal(renderer.cinematicEffects, null);
+  renderer.setLightingQuality('high');
+  assert.equal(renderer.adaptiveResolution.getState().targetFps, 120);
+  map.dispose();
 });
 
 test('quality switches resize shadow storage without invalidating WebGPU depth samplers', () => {
@@ -123,16 +153,15 @@ test('slow frames and resolution settings preserve manual lighting, shadows and 
   let now = 0;
   t.mock.method(performance, 'now', () => now);
   const emissiveRender = t.mock.method(EmissiveBloom.prototype, 'render', () => {});
-  for (const quality of ['low', 'medium', 'high', 'ultra'] as const) {
+  for (const quality of LIGHTING_QUALITY_LEVELS) {
     for (const shadows of [false, true]) {
       const renderer = lightingRenderer();
+      renderer.adaptiveResolution = new AdaptiveResolutionController();
       renderer.setLightingQuality(quality);
       renderer.setShadowsEnabled(shadows);
       let pixelRatio = 2;
       renderer.renderer.getPixelRatio = () => pixelRatio;
       renderer.renderer.setPixelRatio = value => { pixelRatio = value ?? 1; };
-      renderer.adaptiveResolution = new AdaptiveResolutionController();
-      renderer.adaptiveResolution.setTargetFps(quality === 'ultra' ? 60 : 120);
       let hdrFrames = 0;
       const effects = { render: () => { hdrFrames++; }, dispose() { assert.fail('resolution must not dispose cinematic effects'); } };
       renderer.cinematicEffects = effects as any;
@@ -157,8 +186,8 @@ test('slow frames and resolution settings preserve manual lighting, shadows and 
         (renderer as any).renderWorld();
         assert.equal(renderer.cinematicEffects, effects);
       }
-      assert.equal(hdrFrames, quality === 'ultra' ? 4 : 0);
-      assert.equal(emissiveRender.mock.callCount(), quality === 'ultra' ? 0 : 4);
+      assert.equal(hdrFrames, isCinematicQuality(quality) ? 4 : 0);
+      assert.equal(emissiveRender.mock.callCount(), isCinematicQuality(quality) ? 0 : 4);
     }
   }
 });
@@ -221,6 +250,13 @@ test('lighting persists with legacy disabled shadows and ignores the retired blo
   assert.equal(restored.getSnapshot().lightingQuality, 'ultra');
   assert.equal(restored.getSnapshot().shadowsEnabled, false);
   assert.deepEqual(applied, ['medium', 'ultra', 'ultra']);
+  restored.setLightingQuality('ultra-rt');
+  assert.equal(values.get(LIGHTING_QUALITY_SETTING_KEY), 'ultra-rt');
+  const rt = new SpaceUiStore();
+  rt.setSceneRenderer(uiStub('sceneRenderer', bridge));
+  assert.equal(rt.getSnapshot().lightingQuality, 'ultra-rt');
+  assert.equal(rt.getSnapshot().shadowsEnabled, false);
+  assert.equal(applied.at(-1), 'ultra-rt');
 
   values.set(LIGHTING_QUALITY_SETTING_KEY, 'invalid');
   restored.setSceneRenderer(uiStub('sceneRenderer', bridge));

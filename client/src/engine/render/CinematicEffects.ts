@@ -1,9 +1,10 @@
 import * as THREE from 'three/webgpu';
-import { Fn, If, Loop, Continue, Break, uv, texture, uniform, vec2, vec3, vec4, float, int,
+import { Fn, If, Loop, Continue, Break, uv, texture, uniform, vec2, vec3, vec4, float, int, outputStruct, property,
   max, min, abs, dot, cross, mix, clamp, select, smoothstep, exp, exp2, log2, pow, sin, cos, sqrt, floor, fract, renderOutput } from 'three/tsl';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
 import { applyVoxelMetalSSR } from './VoxelMetalSSR.ts';
+import { VoxelRayTracing } from './VoxelRayTracing.ts';
 import type { WorldLook } from './WorldLook.ts';
 
 const ATMOSPHERE_BLOOM_STRENGTH = .06;
@@ -19,8 +20,8 @@ export class CinematicEffects {
     type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(1,1,THREE.UnsignedIntType),
   });
   readonly atmosphereTarget = new THREE.RenderTarget(1,1,{type:THREE.HalfFloatType,depthBuffer:false});
-  readonly secondaryTarget = new THREE.RenderTarget(1,1,{type:THREE.HalfFloatType,depthBuffer:false,
-    minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter});
+  readonly secondaryTarget: THREE.RenderTarget;
+  readonly rayTracing: VoxelRayTracing | null;
   readonly displayTarget = new THREE.RenderTarget(1,1,{depthBuffer:false});
   readonly resolution = uniform(new THREE.Vector2(1,1));
   readonly secondaryResolution = uniform(new THREE.Vector2(1,1));
@@ -47,7 +48,20 @@ export class CinematicEffects {
   private readonly projectedSun = new THREE.Vector3();
   private disposed = false;
 
-  constructor() {
+  constructor(enableRayTracing = false) {
+    const rays = this.rayTracing = enableRayTracing ? new VoxelRayTracing() : null;
+    // RT folds bounce and occlusion into the existing half-resolution pass.
+    // Only the scalar sun shafts need an extra attachment. They use ordinary
+    // bilinear filtering, unlike the depth-aware reconstruction of irradiance.
+    this.secondaryTarget = new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false,
+      count: rays ? 2 : 1, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    const indirect = rays ? property('vec4') : null;
+    if (rays) {
+      const shaft = this.secondaryTarget.textures[1];
+      shaft.name = 'Space.UltraRT.Shafts';
+      shaft.format = THREE.RedFormat;
+      shaft.minFilter = shaft.magFilter = THREE.LinearFilter;
+    }
     this.sceneTarget.texture.name = 'Space.Ultra.SceneHDR';
     this.sceneTarget.texture.userData.voxelEmissionMask = true;
     this.atmosphereTarget.texture.name = 'Space.Ultra.AtmosphereHDR';
@@ -82,6 +96,7 @@ export class CinematicEffects {
         const dx = abs(l.z.sub(center.z)).lessThan(abs(r.z.sub(center.z))).select(center.sub(l),r.sub(center));
         const dy = abs(b.z.sub(center.z)).lessThan(abs(t.z.sub(center.z))).select(center.sub(b),t.sub(center));
         const normal = cross(dx,dy).add(vec3(0,0,.0000001)).normalize();
+        if (rays && indirect) indirect.assign(rays.indirect(center, normal));
         const pixels = clamp(float(1.3).mul(this.resolution.y).div(center.z.negate().mul(vec4(this.inverseProjection.element(int(1))).y).mul(2)),2,72);
         const occlusion = float(0).toVar();
         const jitter = fract(fract(dot(floor(uv().mul(this.secondaryResolution)), vec2(.06711056, .00583715))).mul(52.9829189));
@@ -119,21 +134,32 @@ export class CinematicEffects {
       });
       return illumination.mul(.028).mul(this.sunVisibility);
     })();
-    this.secondary = fullscreen(Fn(() => {
+    const secondary = Fn(() => {
+      if (indirect) indirect.assign(vec4(0));
       const p = positionAt(uv());
-      return vec4(depthAt(uv()).lessThan(.999999).select(contact(p),1), shafts, log2(max(p.z.negate(),0).add(1)),1);
-    })(), 'Space.Ultra.Secondary');
+      const ao = depthAt(uv()).lessThan(.999999).select(contact(p),1).toVar();
+      const depth = log2(max(p.z.negate(),0).add(1));
+      if (indirect) return vec4(indirect.rgb.add(ao.mul(indirect.a.oneMinus())),depth);
+      return vec4(ao,shafts,depth,1);
+    })();
+    this.secondary = fullscreen(rays ? outputStruct(secondary, shafts) : secondary, 'Space.Ultra.Secondary');
     const secondaryAt = (position: any) => Fn(() => {
       const grid = uv().mul(this.secondaryResolution).sub(.5), base = floor(grid), fraction = fract(grid);
       const depth = log2(max(position.z.negate(),0).add(1));
-      const ao = float(0).toVar(), weight = float(0).toVar(), shaft = float(0).toVar();
+      const ambient = vec3(0).toVar(), weight = float(0).toVar(), shaft = float(0).toVar();
       for(let y=0;y<2;y++) for(let x=0;x<2;x++) {
-        const offset = vec2(x,y), effect = texture(this.secondaryTarget.texture,base.add(offset).add(.5).div(this.secondaryResolution)).rgb;
+        const offset = vec2(x,y), sampleUv = base.add(offset).add(.5).div(this.secondaryResolution);
+        const effect = texture(this.secondaryTarget.texture,sampleUv);
         const blend = fraction.oneMinus().mul(offset.oneMinus()).add(fraction.mul(offset)), spatial = blend.x.mul(blend.y);
-        const bilateral = spatial.mul(exp2(abs(effect.b.sub(depth)).mul(-128)));
-        ao.addAssign(effect.r.mul(bilateral)); weight.addAssign(bilateral); shaft.addAssign(effect.g.mul(spatial));
+        const bilateral = spatial.mul(exp2(abs((rays ? effect.a : effect.b).sub(depth)).mul(-128)));
+        ambient.addAssign((rays ? effect.rgb : effect.rrr).mul(bilateral));
+        weight.addAssign(bilateral);
+        if (!rays) shaft.addAssign(effect.g.mul(spatial));
       }
-      return vec2(weight.greaterThan(.0001).select(ao.div(max(weight,.0001)),1),shaft);
+      if (rays) If(this.sunVisibility.greaterThan(0), () => {
+        shaft.assign(texture(this.secondaryTarget.textures[1],uv()).r);
+      });
+      return vec4(weight.greaterThan(.0001).select(ambient.div(max(weight,.0001)),vec3(1)),shaft);
     })();
     this.atmosphere = fullscreen(Fn(() => {
       const scene = colorAt(uv()), coverage = clamp(scene.a.sub(1),0,1);
@@ -144,11 +170,12 @@ export class CinematicEffects {
         resolution: this.resolution,
         projection: this.projection,
         inverseProjection: this.inverseProjection,
+        rayTracing: rays,
       }).toVar();
       const p = positionAt(uv()).toVar(), ray = this.cameraWorld.mul(vec4(p,0)).xyz.normalize();
       const effects = secondaryAt(p);
       If(depthAt(uv()).lessThan(.999999).and(p.z.negate().greaterThan(.8)), () => {
-        color.mulAssign(mix(effects.x,1,coverage));
+        color.mulAssign(mix(effects.rgb,vec3(1),coverage));
         const distance = p.length(), elevation = dot(ray,this.surfaceUp);
         const mist = exp(max(elevation.mul(distance).add(12),0).mul(-.012));
         const haze = exp(distance.mul(mist.mul(.0005).add(this.hazeDensity)).negate()).oneMinus().mul(this.hazeStrength);
@@ -158,7 +185,7 @@ export class CinematicEffects {
       const luminance = dot(color,vec3(.2126,.7152,.0722)).toVar();
       color.assign(mix(vec3(luminance),color,this.saturation));
       color.mulAssign(mix(vec3(.91,.97,1.06),vec3(1.035,1.015,.96),smoothstep(.05,.9,luminance)));
-      If(p.z.negate().greaterThan(.8), () => { color.addAssign(vec3(1,.72,.38).mul(effects.y).mul(coverage.oneMinus())); });
+      If(p.z.negate().greaterThan(.8), () => { color.addAssign(vec3(1,.72,.38).mul(effects.w).mul(coverage.oneMinus())); });
       return vec4(max(color,vec3(0)),1);
     })(), 'Space.Ultra.Atmosphere');
     const scene = colorAt(uv()), atmosphere = texture(this.atmosphereTarget.texture);
@@ -294,6 +321,7 @@ export class CinematicEffects {
     this.sceneTarget.depthTexture?.dispose();
     for(const target of [this.sceneTarget,this.atmosphereTarget,this.secondaryTarget,this.displayTarget]) target.dispose();
     for(const material of [this.atmosphere,this.secondary,this.output]) material.dispose();
+    this.rayTracing?.dispose();
     this.bloom.dispose(); this.pipeline?.dispose();
   }
 }

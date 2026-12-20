@@ -5,6 +5,8 @@ import { CinematicEffects } from '../src/engine/render/CinematicEffects.ts';
 
 test('cinematic buffers follow render resolution and cap HDR allocation while retaining aspect ratio', () => {
   const effects = new CinematicEffects();
+  assert.equal(effects.rayTracing, null);
+  assert.equal(effects.secondaryTarget.textures.length, 1);
   effects.setSize(7680, 4320);
   assert.equal(effects.sceneTarget.width, 2560);
   assert.equal(effects.sceneTarget.height, 1440);
@@ -31,6 +33,25 @@ test('cinematic buffers follow render resolution and cap HDR allocation while re
   assert.equal(effects.secondaryTarget.width, 481);
   assert.equal(effects.secondaryTarget.height, 271);
   effects.dispose();
+});
+
+test('only Ultra RT adds one scalar shaft buffer and a disposable voxel texture', () => {
+  const effects = new CinematicEffects(true);
+  effects.setSize(2560, 1440);
+  const secondary = effects.secondaryTarget;
+  assert.equal(secondary.width, 1280);
+  assert.equal(secondary.height, 720);
+  assert.equal(secondary.textures.length, 2);
+  assert.equal(secondary.texture.format, THREE.RGBAFormat);
+  assert.equal(secondary.texture.magFilter, THREE.NearestFilter);
+  assert.equal(secondary.textures[1].format, THREE.RedFormat);
+  assert.equal(secondary.textures[1].type, THREE.HalfFloatType);
+  assert.equal(secondary.textures[1].magFilter, THREE.LinearFilter);
+  let releases = 0;
+  effects.rayTracing!.volume.texture.addEventListener('dispose', () => releases++);
+  effects.dispose();
+  effects.dispose();
+  assert.equal(releases, 1);
 });
 
 test('leaving cinematic quality disposes all render targets, shaders and bloom buffers once', () => {

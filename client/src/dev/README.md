@@ -373,13 +373,21 @@ expanded to WebGPU-compatible vertex strides before upload; the voxel geometry
 budget accounts for 32 GPU attribute bytes per directed face.
 
 Open `/space/app/?dev_offline=1&world=aether-archipelago&dev_lod=1&dev_webgpu=1`
-and click **Play**, then **Run WebGPU migration checks**. This runs the real scene
-at Low, Medium, High, Ultra, Low and Ultra again, waits for submitted GPU work,
+and click **Play**. If the game captures the pointer, release it with Escape.
+Click **Run WebGPU migration checks**. This runs the real scene
+at Low, Medium, High, Ultra, Ultra RT, Low and Ultra again, waits for submitted GPU work,
 checks nonempty frames, and exercises thumbnail readback plus both preview paths.
-It also changes resolution while reducing/restoring Ultra effects, ensuring that
-skipped passes retain valid texture bindings after target resizing.
+It also changes resolution in both Ultra and Ultra RT to exercise texture
+bindings and the extra ray tracing attachment after target resizing.
 It collects runtime exceptions and uncaptured main-device GPU errors. The fixture is local, ephemeral,
 and excluded from production bundles. Reload before repeating the checks.
+
+For a fixed-profile comparison, run `npm run bench:render` from the workspace
+root with `-- --profile ultra` and `-- --profile ultra-rt` using identical world,
+pitch and DPR options. Use `--world nature --pitch=-0.58` to include nearby
+surfaces. The offline fixture also accepts `dev_graphics_profile=ultra-rt`.
+Run `npm run test:e2e -- voxel-ray-tracing.spec.ts` on a WebGPU browser to
+check off-screen reflections, both torus seams, voxel edits and the settings UI.
 
 The retained [production smoke report](../../../benchmarks/results/webgpu-production-2026-10-03.json)
 passed on an Apple M1 Pro with no captured GPU errors. Shadow targets were
