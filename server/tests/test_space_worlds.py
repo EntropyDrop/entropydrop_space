@@ -119,6 +119,25 @@ def test_unknown_world_never_joins_or_falls_back(client, db, selector):
     assert db.query(models.SpaceWorldPlayerProfile).count() == 0
 
 
+@pytest.mark.parametrize('environment', ['local', 'development', 'production'])
+def test_withdrawn_world_does_not_resurface_as_a_custom_membership(client, db, monkeypatch, environment):
+    monkeypatch.setattr(settings, 'ENVIRONMENT', environment)
+    owner, headers = connection(db)
+    former_ids = ['00000000-0000-4000-8000-000000000013', str(uuid.uuid4())]
+    for world_id in former_ids:
+        db.add(models.SpaceWorld(id=world_id, name='Astra 63', seed=42, terrain_generator_version=17))
+        db.add(models.SpaceWorldPlayerProfile(world_id=world_id, user_id=owner.id))
+    db.commit()
+    catalog = client.get('/space/api/v2/worlds', headers=headers).json()['worlds']
+    assert all(row['slug'] != 'astra-63' and row['id'] not in former_ids for row in catalog)
+    assert any(row['slug'] == 'aether-archipelago' for row in catalog)
+    for selector in ('astra-63', 'astra63', *former_ids):
+        assert client.get(f'/space/api/v2/worlds/{selector}', headers=headers).status_code == 404
+        assert client.post(f'/space/api/v2/worlds/{selector}/join', headers=headers).status_code == 404
+        assert client.get(f'/space/api/v2/players/me/position?world={selector}', headers=headers).status_code == 404
+    assert db.query(models.SpaceWorldPlayerProfile).filter_by(user_id=owner.id).count() == len(former_ids)
+
+
 def test_development_worlds_remain_unavailable_in_production_even_with_old_membership(client, db, monkeypatch):
     _, headers = connection(db)
     experimental = join(client, headers, 'colossus-harbor')

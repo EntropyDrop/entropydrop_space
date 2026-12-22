@@ -6,6 +6,7 @@ interface InitialDistantTerrainOptions {
   remote: SpaceSurfaceSnapshotRemote | null;
   world: Pick<World, 'distantSurface' | 'installSurfaceZone' | 'removeSurfaceZone'
     | 'finalizeSurfaceConnections'>;
+  getDataBudgetBytes?: () => number;
   drawFrame(): void;
   preparePipelines(): Promise<void>;
   waitForGpu(): Promise<void>;
@@ -65,7 +66,7 @@ function describeProgress(progress: SurfaceStreamProgress): string {
 
 /** Prepare available overview coverage; the gameplay poll handles refinement. */
 export async function preloadInitialDistantTerrain({
-  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, installMissingOverview,
+  remote, world, drawFrame, preparePipelines, waitForGpu, reportProgress, framesAfter, installMissingOverview, getDataBudgetBytes,
 }: InitialDistantTerrainOptions): Promise<void> {
   if (!remote || !world.distantSurface.isEnabled()) return;
   // The overlapped stage owns the progress line until it finishes.
@@ -93,6 +94,7 @@ export async function preloadInitialDistantTerrain({
   const deadline = AbortSignal.timeout(INITIAL_DISTANT_OVERVIEW_TIMEOUT_MS);
   const options: SurfaceStreamOptions = {
     overviewOnly: true,
+    getDataBudgetBytes,
     signal: AbortSignal.any([controller.signal, deadline]),
     getZoneDemand: (x, z) => world.distantSurface.getZoneDemand(x, z),
     onProgress: progress => {

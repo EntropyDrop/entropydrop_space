@@ -13,7 +13,8 @@ import { prepareSurfaceSelection, surfaceNodeIndex } from '../wasm/SurfaceSelect
 import { surfaceSubdivisionWorldArea, voxelSubdivisionWorldArea, surfaceSubdivisionDistance, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import {
   TORUS_SIZE_X, TORUS_SIZE_Z, TORUS_RHO, TORUS_GREF,
-  computeBentBoundsSphere, getWorldProjection, getWorldProjectionRevision, hookSceneMaterials,
+  computeBentBoundsSphere, flatViewDistance, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision,
+  hookSceneMaterials, projectBentSphereForView, setFlatViewOwner,
 } from '../torus/TorusWorld.ts';
 
 const CHUNK_SIZE = 16;
@@ -219,6 +220,9 @@ function createMaterial(handoffTexture: THREE.DataTexture, side = false, coverag
     maskPosition = xz;
   }
   material.positionNode = flat;
+  // The whole quad belongs to the same heightfield cell, including skirts.
+  const owner = side ? offset.sub(normal.mul(.01)) : offset.add(size.mul(.5));
+  setFlatViewOwner(material, vec3(owner.x, 0, owner.y));
   const handoff = terrainCoverage(handoffTexture, maskPosition);
   discardWhen(material, varying(height).lessThan(.5).or(handoff.g.greaterThan(.5)).or(terrainDither().lessThan(handoff.r)));
   const pixel = terrainDither(screenCoordinate.xy.add(vec2(37,19))), range = uniform(new THREE.Vector2(0,1)).onObjectUpdate(({object}) => object?.userData.terrainCoverage ?? coverage);
@@ -404,6 +408,12 @@ export class DistantSurfaceLayer {
   private readonly lodPosition = new THREE.Vector3();
 
   private readonly cellBounds = new THREE.Sphere();
+  private readonly flatBounds = new THREE.Sphere();
+  private flatWindow = getFlatViewWindow();
+
+  private inFrustum(sphere: THREE.Sphere) {
+    return this.frustum.intersectsSphere(this.flatWindow ? projectBentSphereForView(sphere, this.flatBounds) : sphere);
+  }
   private readonly zoneDemandSizes = new Map<string, number>();
   // 683 bytes per touched 64m root (bounded by the 8192 roots on the torus).
   private readonly rootSplits = new Map<number, Uint8Array>();
@@ -504,7 +514,8 @@ export class DistantSurfaceLayer {
   updateView(camera: THREE.PerspectiveCamera, viewportHeight: number) {
     this.updateHandoffs();
     if (!this.enabled) return;
-    if (this.projectionRevision !== getWorldProjectionRevision()) {
+    if (this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow()) {
+      this.flatWindow = getFlatViewWindow();
       this.projectionRevision = getWorldProjectionRevision();
       this.hasView = false;
       this.lodViewKey = '';
@@ -537,7 +548,7 @@ export class DistantSurfaceLayer {
     const now = performance.now();
     for (const batch of this.batches.values()) {
       batch.advance(now);
-      if (cullChanged) batch.setVisible(this.frustum.intersectsSphere(batch.bounds));
+      if (cullChanged) batch.setVisible(this.inFrustum(batch.bounds));
     }
     this.voxels.updateView(this.frustum, this.cameraPosition, scale, this.settings.subdivisionSizePx2,
       this.settings.renderDistanceChunks * CHUNK_SIZE, voxelFaceBudget(this.settings.geometryBudgetMiB));
@@ -566,7 +577,7 @@ export class DistantSurfaceLayer {
     // Residency is a 360-degree, position-based working set. Frustum visibility
     // only controls drawing, never source resolution, eviction or allocation.
     // Use the same hysteretic position as topology selection (not head bob).
-    const distance = Math.max(0, this.lodPosition.distanceTo(sphere.center) - sphere.radius);
+    const distance = Math.max(0, flatViewDistance(this.lodPosition, sphere.center) - sphere.radius);
     let sampleSize = 64;
     const zone = this.zones.get(key);
     if (distance <= (this.settings.renderDistanceChunks * CHUNK_SIZE)) {
@@ -667,7 +678,7 @@ export class DistantSurfaceLayer {
       }
       batch.bounds.copy(bounds);
       batch.advance(now);
-      const visible = !this.hasView || this.frustum.intersectsSphere(bounds);
+      const visible = !this.hasView || this.inFrustum(bounds);
       batch.setVisible(visible);
       batch.submit(this.mesh, range.topStart, range.topCount, this.sideMesh,
         range.sideStart, range.sideCount, this.hasView && visible, now);
@@ -907,7 +918,7 @@ export class DistantSurfaceLayer {
       computeBentBoundsSphere({ minX: worldX, maxX: worldX + cellSize,
         minZ: worldZ, maxZ: worldZ + cellSize,
         minY: minHeight * MICRO_SIZE, maxY: height * MICRO_SIZE }, this.cellBounds);
-      distance = Math.max(1, (this.connectionBuildPending ? this.buildPosition : this.lodPosition).distanceTo(this.cellBounds.center) - this.cellBounds.radius);
+      distance = Math.max(1, flatViewDistance(this.connectionBuildPending ? this.buildPosition : this.lodPosition, this.cellBounds.center) - this.cellBounds.radius);
     }
     this.rootMotionTolerance = Math.min(this.rootMotionTolerance, Math.abs(distance - (this.settings.renderDistanceChunks * CHUNK_SIZE)));
     if (distance > (this.settings.renderDistanceChunks * CHUNK_SIZE)) return;
@@ -1378,7 +1389,7 @@ export class DistantSurfaceLayer {
     const previousCount = this.sideMesh.geometry.instanceCount;
     const orderedZones = [...this.zones.values()];
     if (this.hasView) orderedZones.sort((a, b) => {
-      const priority = (zone: StoredSurfaceZone) => this.lodPosition.distanceTo(zone.bounds.center) - zone.bounds.radius;
+      const priority = (zone: StoredSurfaceZone) => flatViewDistance(this.lodPosition, zone.bounds.center) - zone.bounds.radius;
       return priority(a) - priority(b) || a.zoneX - b.zoneX || a.zoneZ - b.zoneZ;
     });
     const rootCells = orderedZones.flatMap(zone => SURFACE_ROOT_ORIGINS

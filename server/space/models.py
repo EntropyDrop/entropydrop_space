@@ -24,6 +24,12 @@ class SpaceWorld(Base):
     """Space world control-plane metadata; user identity remains in users."""
     __tablename__ = "worlds"
 
+    @classmethod
+    def has_active_terrain(cls):
+        # Generator 17 was withdrawn from Space. Keep existing saves, including
+        # worlds created with a non-default UUID, out of discovery and live jobs.
+        return cls.terrain_generator_version != 17
+
     id = Column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
     owner_user_id = Column(String(16), ForeignKey(f"{ACCOUNT_TABLE}.id", ondelete="RESTRICT"), nullable=True, index=True)
     name = Column(String(128), nullable=False, default="EntropyDrop Space")

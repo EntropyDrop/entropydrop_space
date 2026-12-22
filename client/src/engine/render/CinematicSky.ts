@@ -73,7 +73,34 @@ export function createSkyMaterial(values: Record<string, { value: any }>) {
       color.addAssign(vec3(1, .72, .42).mul(pow(sunDot, 6)).mul(.16));
       color.addAssign(vec3(1, .8, .56).mul(pow(sunDot, 80)).mul(.9));
       color.addAssign(vec3(1, .9, .7).mul(smoothstep(.9994, .9998, sunDot)).mul(10));
-      If(height.greaterThan(.012), () => {
+      If(f('uStyled').greaterThan(1.5).and(height.greaterThan(.005)), () => {
+        // Project onto the sky dome instead of a horizontal sheet. The
+        // angular scale stays finite at the horizon and the banks retain
+        // vertical relief when viewed from the opposite side of the lake.
+        const east = v('uEast'), north = v('uNorth'), time = f('uTime');
+        const local = vec2(dot(dir,east), dot(dir,north));
+        const wind = vec2(time.mul(.003),time.mul(-.006));
+        const p = local.div(height.add(.92)).mul(f('uCloudScale').mul(8.7)).add(wind).add(vec2(16.5, 4.5));
+        const towardsLight = local.mul(-.68).add(vec2(dot(sun,east),dot(sun,north)).mul(.43));
+        const envelope = (q: any) => cloudFbm(q.mul(.87), 4).mul(.72)
+          .add(cloudBillow(q.mul(1.7)).mul(.16)).add(cloudNoise(q.mul(.43)).mul(.12));
+        const band = smoothstep(.075,.2,height).oneMinus().mul(.085);
+        const shape = envelope(p).add(band).sub(f('uCloudCover'));
+        If(shape.greaterThan(-.13), () => {
+          const detail = cloudFbm(p.mul(6.4).add(16), 5);
+          const density = shape.add(detail.sub(.5).mul(.3));
+          const mask = smoothstep(-.025,.061,density).mul(smoothstep(.012,.1,height));
+          const sunward = envelope(p.add(towardsLight.mul(.14))).add(band).sub(f('uCloudCover'));
+          const lit = clamp(density.sub(sunward).mul(5.9).add(.49), 0, 1);
+          const silver = smoothstep(-.04,.082,sunward).oneMinus().mul(.7);
+          const bright = mix(vec3(.46,.56,.74), vec3(1.92,1.87,1.82), lit);
+          const cloud = bright.add(vec3(1,.91,.79).mul(silver))
+            .add(vec3(1,.77,.56).mul(pow(sunDot, 10)).mul(.55));
+          color.assign(mix(color, cloud, mask.mul(.96)));
+        });
+        const mist = smoothstep(.58,.8,cloudFbm(p.mul(vec2(5,1.5)).add(wind).add(41),4));
+        color.assign(mix(color,vec3(1.18,1.3,1.56),mist.mul(.29)));
+      }).ElseIf(height.greaterThan(.012), () => {
         const time = f('uTime'), east = v('uEast'), north = v('uNorth');
         const wind = vec2(time.mul(.004), time.mul(.0015));
         const plane = vec2(dot(dir, east), dot(dir, north)).div(max(height, .012));

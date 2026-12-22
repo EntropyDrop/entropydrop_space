@@ -18,4 +18,4 @@ export interface PhysicsTerrain extends Pick<World, 'getBlock'>,
   microVoxels?: Pick<MicroVoxelLayer, 'get'>;
 }
 export type PlayerTerrain = Pick<World, 'getBlock' | 'getMicroBlocksInAABB'>
-  & Partial<Pick<World, 'preparePlayerSpawnArea' | 'getTerrainDecorationCollisionBoxesInAABB'>>;
+  & Partial<Pick<World, 'terrainStepHeight' | 'preparePlayerSpawnArea' | 'getTerrainDecorationCollisionBoxesInAABB'>>;

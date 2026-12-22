@@ -11,13 +11,13 @@ import {
 } from '../engine/storage/BrowserStorage.ts';
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import { createLocalDistantTerrainRemote } from './LocalDistantTerrain.ts';
-import { onlineSpaceUrl } from './SpaceSiteLinks.ts';
+import { onlineSpaceUrl, replaceUnavailableWorldLink, resolveOfflineWorldSlug, type OfflineWorldSlug } from './SpaceSiteLinks.ts';
 
 const WORLDS = {
   'aether-archipelago': { name: 'Aether Archipelago', seed: 42, version: 3, x: 819250, y: 18000, z: 102450 },
   nature: { name: 'Nature', seed: 42, version: 1, x: 537760, y: 1800, z: 82130 },
   'copper-metropolis': { name: 'Copper Metropolis', seed: 20260922, version: 2, x: 820000, y: 12800, z: 103200 },
-} as const;
+} as const satisfies Record<OfflineWorldSlug, { name: string; seed: number; version: number; x: number; y: number; z: number }>;
 
 function validPosition(value: any): value is PlayerPositionPayload {
   return value && [value.x_cm, value.y_cm, value.z_cm, value.yaw_q15].every(Number.isSafeInteger)
@@ -29,8 +29,7 @@ function validPosition(value: any): value is PlayerPositionPayload {
 
 /** Local world IDs and saves are separate from every server-authoritative world. */
 export function createOfflineSession(storage: SpaceStorage | null, requestedWorld?: string | null): ReadySpaceSession {
-  const slug = requestedWorld && Object.hasOwn(WORLDS, requestedWorld)
-    ? requestedWorld as keyof typeof WORLDS : 'aether-archipelago';
+  const slug = resolveOfflineWorldSlug(requestedWorld);
   const world = WORLDS[slug];
   const id = `offline-${slug}-v${world.version}`;
   const positionKey = `space.offline.position.${id}`;
@@ -90,7 +89,9 @@ export async function enterOfflineSpace(startGame: (
     report(5, 'Preparing your offline world…');
     const storage = await createSpacePersistentStorage({ namespace: 'offline' })
       ?? createMemorySpaceStorage();
-    const session = createOfflineSession(storage, new URLSearchParams(window.location.search).get('world'));
+    const requested = new URLSearchParams(window.location.search).get('world');
+    const session = createOfflineSession(storage, requested);
+    replaceUnavailableWorldLink(requested, session.world.slug);
     report(92, `Entering ${session.world.name}…`);
     await startGame(session, storage, report);
     report(100, 'Offline world ready');

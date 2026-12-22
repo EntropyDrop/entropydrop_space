@@ -1404,6 +1404,26 @@ LAB_WORLDS = [
 ]
 
 
+def test_removed_terrain_is_not_available_via_saved_ids_or_configuration(client, db, monkeypatch):
+    monkeypatch.setattr(settings, 'ENVIRONMENT', 'local')
+    legacy_id = '00000000-0000-4000-8000-000000000013'
+    assert not hasattr(settings, 'SPACE_ASTRA_63_WORLD_ID')
+    assert not hasattr(settings, 'SPACE_ASTRA_63_WORLD_SEED')
+    assert 17 not in space_surface.RUNTIME_TERRAIN_GENERATORS
+    user = _user(db, 'archive-check', None)
+    app.dependency_overrides[get_current_user] = lambda: user
+    db.add(SpaceWorld(id=legacy_id, name='Astra 63', seed=42, terrain_generator_version=17))
+    db.add(SpaceWorldPlayerProfile(world_id=legacy_id, user_id=user.id))
+    db.commit()
+    for selector in ('astra-63', 'astra63', legacy_id):
+        response = client.post('/space/api/v2/bootstrap', params={'world': selector})
+        assert response.status_code == 404
+        assert response.json()['detail']['code'] == 'WORLD_NOT_FOUND'
+    assert client.post(f'/space/api/v2/worlds/{legacy_id}/join-ticket').status_code == 404
+    assert client.get(f'/space/api/v2/worlds/{legacy_id}/terrain-edits').status_code == 404
+    assert db.get(SpaceWorldPlayerProfile, (legacy_id, user.id)) is not None
+
+
 @pytest.mark.parametrize('alias,key,name,version', LAB_WORLDS)
 def test_development_terrain_lab_world_bootstrap(client, db, alias, key, name, version):
     user = _user(db, 'lab-world-user', None)

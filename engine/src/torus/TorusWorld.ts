@@ -142,6 +142,43 @@ const _viewInverse = new THREE.Matrix3();
 const _viewEnabled = { value: 0 };
 const _viewCamera = new THREE.Vector3();
 let viewCorrectionRevision = 0;
+
+/**
+ * One unfolded copy of the map centred near the viewer. Its outer cuts always
+ * follow 512 m source-zone boundaries. A building on the storage seam keeps
+ * the very same neighbour, even as the player position wraps to the other end.
+ * The immutable centre also travels with asynchronous LOD requests.
+ */
+export type FlatViewWindow = Readonly<{ x: number; z: number }>;
+let flatWindow: FlatViewWindow | undefined;
+const flatWindowUniform = new THREE.Vector3();
+export function getFlatViewWindow() { return flatWindow; }
+
+function updateFlatWindow(eye: THREE.Vector3 | null) {
+  if (!eye) {
+    if (!flatWindow) return;
+    flatWindow = undefined;
+    flatWindowUniform.set(0, 0, 0);
+  } else {
+    const x = Math.round(eye.x / 512) * 512, z = Math.round(eye.z / 512) * 512;
+    if (flatWindow?.x === x && flatWindow.z === z) return;
+    flatWindow = { x, z };
+    flatWindowUniform.set(x, 1, z);
+  }
+  viewCorrectionRevision++;
+}
+
+export function flatViewOffset(center: number, point: number, period: number) {
+  return Math.floor((center - point) / period + .5) * period;
+}
+
+export function flatViewDistance(eye: THREE.Vector3, point: THREE.Vector3) {
+  if (!flatWindow) return eye.distanceTo(point);
+  const x = flatViewOffset(flatWindow.x, point.x, TORUS_SIZE_X);
+  const z = flatViewOffset(flatWindow.z, point.z, TORUS_SIZE_Z);
+  return Math.hypot(eye.x - point.x - x, eye.y - point.y, eye.z - point.z - z);
+}
+
 /** Changes when the camera-local deformation changes, including preview views. */
 export function getTorusViewCorrectionRevision() { return viewCorrectionRevision; }
 /** Undo the linear part of the camera-local deformation for near-field depth samples. */
@@ -341,7 +378,8 @@ export function bendFrameQuaternion(x: number, y: number, z: number, out = _quat
 
 /** Keep the player's nearby cubic geometry in a flat tangent chart. The chart
  * smoothly rejoins the closed torus outside the interaction distance. */
-export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null) {
+export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null, wrapFlat = false) {
+  updateFlatWindow(wrapFlat && !projectionState.torus ? flatCamera : null);
   if (!flatCamera || !projectionState.torus) {
     if (_viewEnabled.value) viewCorrectionRevision++;
     _viewEnabled.value = 0;
@@ -382,6 +420,10 @@ export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null) {
 }
 
 export function projectBentPointForView(point: THREE.Vector3, out = new THREE.Vector3()) {
+  if (flatWindow) {
+    return out.set(point.x + flatViewOffset(flatWindow.x, point.x, TORUS_SIZE_X),
+      point.y, point.z + flatViewOffset(flatWindow.z, point.z, TORUS_SIZE_Z));
+  }
   if (!_viewEnabled.value) return out.copy(point);
   const dx = point.x - _viewOrigin.x;
   const dy = point.y - _viewOrigin.y;
@@ -517,6 +559,14 @@ export function computeChunkBentSphere(
 // GPU bending: inject the torus transform into every material vertex shader.
 // -----------------------------------------------------------------------------
 const hookedMaterials = new WeakSet<THREE.NodeMaterial>();
+// All vertices of a distant primitive must use its owner's offset. Computing
+// the nearest image per corner at the opposite cut can stretch a quad across
+// the entire screen. Keep shader objects out of serializable material metadata.
+const flatOwners = new WeakMap<THREE.Material, ReturnType<typeof vec3>>();
+export function setFlatViewOwner(material: THREE.Material, owner: ReturnType<typeof vec3>) {
+  flatOwners.set(material, owner);
+}
+const flatWindowNode = uniform(flatWindowUniform).setGroup(renderGroup);
 const torusEnabledNode = reference('torus', 'bool', projectionState);
 const viewEnabledNode = reference('value', 'float', _viewEnabled);
 // The camera-local view correction is global per rendered view, not per
@@ -567,7 +617,7 @@ export const torusBendNode = (p: ReturnType<typeof vec3>) => {
 type TorusNodes = { position: any; normal: any };
 
 function torusDeformationNodes(flatPosition: any, flatNormal: any, usesNormal: boolean,
-  naturalVoxel: () => boolean): TorusNodes {
+  naturalVoxel: () => boolean, owner?: ReturnType<typeof vec3>): TorusNodes {
   const bentNormal = varyingProperty('vec3', 'spaceTorusNormal');
   const position = Fn(() => {
     // Instanced callers supply explicit flat attributes: automatic instance
@@ -585,6 +635,12 @@ function torusDeformationNodes(flatPosition: any, flatNormal: any, usesNormal: b
       const blend = smoothstep(VIEW_FLAT_RADIUS, VIEW_TORUS_RADIUS, delta.length()).oneMinus().mul(viewEnabledNode);
       projected.assign(torus.position.add(viewMatrixNode.mul(delta).sub(delta).mul(blend)));
     }).Else(() => {
+      If(flatWindowNode.y.greaterThan(.5), () => {
+        const anchor = owner ?? world;
+        const periods = vec3(TORUS_SIZE_X, 1, TORUS_SIZE_Z);
+        const shift = flatWindowNode.sub(anchor).div(periods).add(.5).floor();
+        projected.assign(world.add(shift.mul(vec3(TORUS_SIZE_X, 0, TORUS_SIZE_Z))));
+      });
       if (usesNormal) bentNormal.assign(cameraViewMatrix.mul(vec4(worldNormal, 0)).xyz.normalize());
     });
     return natural ? projected : modelWorldMatrixInverse.mul(vec4(projected, 1)).xyz;
@@ -607,7 +663,8 @@ function hookMaterialForTorus(source: THREE.Material) {
   const sprite = 'isSpriteNodeMaterial' in material && material.isSpriteNodeMaterial;
   const usesNormal = material.lights && !('flatShading' in material && material.flatShading);
   let nodes: TorusNodes;
-  if (!material.positionNode && !sprite && !material.userData.flatNormalNode
+  const owner = flatOwners.get(material);
+  if (!owner && !material.positionNode && !sprite && !material.userData.flatNormalNode
     && material.userData.voxelIntegerCoordinates !== true) {
     nodes = sharedTorusNodes.get(usesNormal)
       ?? torusDeformationNodes(positionLocal, normalLocal, usesNormal, () => false);
@@ -616,7 +673,7 @@ function hookMaterialForTorus(source: THREE.Material) {
     const flatPosition = material.positionNode ?? (sprite ? vec3(0) : positionLocal);
     const flatNormal = material.userData.flatNormalNode ?? normalLocal;
     nodes = torusDeformationNodes(flatPosition, flatNormal, usesNormal,
-      () => material.userData.voxelIntegerCoordinates === true);
+      () => material.userData.voxelIntegerCoordinates === true, owner);
   }
   material.positionNode = nodes.position;
   if (nodes.normal) material.normalNode = nodes.normal;
@@ -738,9 +795,10 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
 
-    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters, mesh.visible);
+    const projected = projectedCullingBounds(bs);
+    mesh.visible = isBentSphereVisible(camera, projected, retainLocalShadowCasters, mesh.visible);
     const prevCast = mesh.userData?.lastCastShadow === true;
-    const castShadow = mesh.visible && isLocalShadowCaster(camera, bs, prevCast);
+    const castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, prevCast);
     setSubtreeCastShadow(mesh, castShadow);
   }
 
@@ -779,8 +837,9 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphere = bs;
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
-    mesh.visible = isBentSphereVisible(camera, projectedCullingBounds(bs), retainLocalShadowCasters, mesh.visible);
-    mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, bs, mesh.castShadow);
+    const projected = projectedCullingBounds(bs);
+    mesh.visible = isBentSphereVisible(camera, projected, retainLocalShadowCasters, mesh.visible);
+    mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, mesh.castShadow);
   }
   world.microVoxels?.syncRenderCommands?.();
 }

@@ -27,8 +27,11 @@ export class AtomicGenerator {
 
   private readonly seed: number;
 
-  constructor(seed: number) {
+  private readonly rasterize: typeof rasterizeAtomic;
+
+  constructor(seed: number, rasterize: typeof rasterizeAtomic = rasterizeAtomic) {
     this.seed = seed;
+    this.rasterize = rasterize;
   }
 
   private getTile(cx: number, cz: number, includeDetails: boolean): Raster {
@@ -37,7 +40,7 @@ export class AtomicGenerator {
     if (raster) {
       this.tiles.delete(key);
     } else {
-      raster = rasterizeAtomic(buildAtomicConfig(
+      raster = this.rasterize(buildAtomicConfig(
         this.seed,
         cx * CHUNK_SIZE_X + TILE_WIDTH / 2 - TORUS_SPAWN_X,
         cz * CHUNK_SIZE_Z + TILE_DEPTH / 2 - TORUS_SPAWN_Z,

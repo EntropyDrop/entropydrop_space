@@ -1,3 +1,5 @@
+import { monumentWindows } from '@entropydrop/space-engine/worldgen/astra63/AstraSites.ts';
+import { ASTRA_CITY_ZONE, TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
 import { TerrainGenerator } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import {
   encodeVoxelLevels,
@@ -126,8 +128,13 @@ self.onmessage = async (event: MessageEvent<LocalSurfaceWorkerRequest>) => {
     let records: Uint8Array = volume.records;
     const levels: LocalSurfaceWorkerLevel[] = [];
 
+    // Only the lake and districts touched by a sculpture need the 1 m
+    // source (25 cm on the castings), including all four corner pieces.
+    const survey = version === TERRAIN_GENERATOR_ASTRA && (
+      (zoneX === ASTRA_CITY_ZONE.x && (zoneZ === ASTRA_CITY_ZONE.z || zoneZ === ASTRA_CITY_ZONE.z + 1))
+      || monumentWindows(seed, zoneX, zoneZ).length > 0);
     for (let size = 1; size <= 64; size *= 2) {
-      if (size >= 2) {
+      if (size >= 2 || survey) {
         const voxel = encodeVoxelLevels(volume.levels.filter(level => level.cellSize >= size));
         const bytes = new Uint8Array(36 + records.length + voxel.length);
         const view = new DataView(bytes.buffer);

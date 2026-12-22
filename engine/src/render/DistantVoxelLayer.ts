@@ -8,7 +8,8 @@ import { Fn, If, attribute, clamp, uniform, reference, vec2, vec3, vec4, positio
 import { voxelEmissionColor, voxelEmissionMask } from './VoxelEmission.ts';
 import { applyVoxelMetalNodes } from './VoxelMetal.ts';
 import { VOXEL_METAL_POLISH_STEPS, VoxelMaterialIds } from '../voxel/VoxelMaterials.ts';
-import { computeBentBoundsSphere, getWorldProjection, hookSceneMaterials, projectBentSphereForView, type WorldProjection } from '../torus/TorusWorld.ts';
+import { computeBentBoundsSphere, flatViewDistance, getFlatViewWindow, getWorldProjection, hookSceneMaterials,
+  projectBentSphereForView, setFlatViewOwner, type WorldProjection } from '../torus/TorusWorld.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { VoxelLodPlanner, type PackedVoxelPart, type VoxelLodTile, type VoxelLodUpdate, type VoxelLodView } from './VoxelLodPlanner.ts';
 import { createCooperativeVoxelLodPort, createWorkerVoxelLodPort, type VoxelLodPort, type VoxelLodResponse } from './VoxelLodService.ts';
@@ -54,9 +55,11 @@ export function createVoxelSurfaceMaterial(mask: THREE.DataTexture, coverage: TH
   const surfaceUv = vec2(dir.mod(2).lessThan(.5).select(corner.x.oneMinus(), corner.x), corner.y);
   const span = arena?.span ?? attribute<'vec2'>('voxelSpan', 'vec2');
   const normal = dir.lessThan(2).select(vec3(1,0,0), dir.lessThan(4).select(vec3(0,1,0), vec3(0,0,1))).mul(dir.mod(2).mul(2).sub(1));
+  const zoneOrigin = arena?.origin ?? uniform(new THREE.Vector3()).onObjectUpdate(({object}) => object?.userData.voxelOrigin ?? origin);
+  setFlatViewOwner(result, zoneOrigin.add(vec3(256, 0, 256)));
   const flat = Fn(() => {
     const p = surfaceUv.mul(span).mul(.125);
-    return (arena?.origin ?? uniform(new THREE.Vector3()).onObjectUpdate(({object}) => object?.userData.voxelOrigin ?? origin)).add((arena?.offset ?? attribute<'vec3'>('voxelOffset', 'vec3')).mul(.125)).add(
+    return zoneOrigin.add((arena?.offset ?? attribute<'vec3'>('voxelOffset', 'vec3')).mul(.125)).add(
       dir.lessThan(2).select(vec3(0,p.x,p.y), dir.lessThan(4).select(vec3(p.y,0,p.x), vec3(p.x,p.y,0))));
   })();
   result.positionNode = arena ? arena.valid.select(flat, vec3(0)) : flat;
@@ -663,7 +666,7 @@ export class DistantVoxelLayer {
       // Tightening must still cover the camera-local flattening deformation.
       projectBentSphereForView(bounds, this.projectedBounds);
       state.inView = frustum.intersectsSphere(this.projectedBounds)
-        && this.cullCamera.distanceTo(bounds.center) - bounds.radius <= this.view.distance;
+        && flatViewDistance(this.cullCamera, bounds.center) - bounds.radius <= this.view.distance;
     }
     // Ownership is resident state, independent of camera direction. Classify
     // hidden tiles too so the entry gate can finish their arena migration;
@@ -767,6 +770,11 @@ export class DistantVoxelLayer {
     faceBudget = MAX_VOXEL_LOD_FACES) {
     this.updateTexturePool();
     const projection = getWorldProjection();
+    const window = getFlatViewWindow();
+    if (this.view.flatWindow !== window) {
+      this.view.flatWindow = window;
+      this.dirty = this.cullDirty = this.arenaDirty = true;
+    }
     if (this.view.projection !== projection) {
       this.view.projection = projection;
       this.dirty = this.cullDirty = this.arenaDirty = true;

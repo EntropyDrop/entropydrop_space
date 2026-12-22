@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { bendTorusGridPoint, computeBentBoundsSphere, type WorldProjection } from '../torus/TorusWorld.ts';
+import { bendTorusGridPoint, computeBentBoundsSphere, flatViewOffset, TORUS_SIZE_X, TORUS_SIZE_Z,
+  type FlatViewWindow, type WorldProjection } from '../torus/TorusWorld.ts';
 import { voxelSubdivisionWorldArea, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import type { VoxelSurfaceMip } from '../voxel/SurfaceZoneSnapshot.ts';
 import { prepareVisibilityTree } from './VoxelVisibilityTree.ts';
@@ -8,9 +9,17 @@ import { bakeVoxelTile, type BakedVoxelTile, type VoxelTextureBakeSettings } fro
 
 export type VoxelLodSource = { key: string; x: number; z: number; token: number; mips: VoxelSurfaceMip[] };
 export type VoxelLodView = { camera: [number, number, number]; focal: number; area: number;
-  distance: number; faceBudget: number; hasView: boolean; projection?: WorldProjection;
+  distance: number; faceBudget: number; hasView: boolean; projection?: WorldProjection; flatWindow?: FlatViewWindow;
   /** Explicit development reference; never silently relax its quality to fit a budget. */
   fixedCellSize?: number; screenError?: boolean; bake?: VoxelTextureBakeSettings; bakeRevision?: number };
+// Use the immutable window captured for this job, including on worker threads.
+function distanceToView(view: VoxelLodView, c: THREE.Vector3) {
+  const window = view.flatWindow;
+  const sx = window ? flatViewOffset(window.x, c.x, TORUS_SIZE_X) : 0;
+  const sz = window ? flatViewOffset(window.z, c.z, TORUS_SIZE_Z) : 0;
+  return Math.hypot(view.camera[0] - c.x - sx, view.camera[1] - c.y, view.camera[2] - c.z - sz);
+}
+
 export type VoxelLodStats = { faces: number; budget: number; requestedAreaPx2: number; effectiveAreaPx2: number };
 export type VoxelLodTile = { key: string; token: number; tile: number; count: number;
   bounds: [number, number, number, number]; offset: Uint16Array; span: Uint16Array;
@@ -247,8 +256,7 @@ export class VoxelLodPlanner {
       for (const brick of zone.bricks.values()) {
         if (scale === 1) {
           const c = brick.bounds.center;
-          const d = Math.max(1, Math.hypot(view.camera[0] - c.x, view.camera[1] - c.y,
-            view.camera[2] - c.z) - brick.bounds.radius);
+          const d = Math.max(1, distanceToView(view, c) - brick.bounds.radius);
           brick.pixelScale = view.hasView && d <= view.distance ? (view.focal / d) ** 2 : 0;
         }
         for (let i = 0; i < zone.levels.length; i++) {
@@ -313,8 +321,7 @@ export class VoxelLodPlanner {
     const ordered = [...this.zones.values()];
     if (view.bake?.textureProxyEnabled) {
       const distances = new Map(ordered.map(zone => [zone, Math.min(...[...zone.bricks.values()].map(brick =>
-        Math.hypot(view.camera[0] - brick.bounds.center.x, view.camera[1] - brick.bounds.center.y,
-          view.camera[2] - brick.bounds.center.z) - brick.bounds.radius))]));
+        distanceToView(view, brick.bounds.center) - brick.bounds.radius))]));
       ordered.sort((a, b) => distances.get(a)! - distances.get(b)!);
     }
     for (const zone of ordered) {
@@ -335,8 +342,7 @@ export class VoxelLodPlanner {
         if (view.bake?.textureProxyEnabled && view.hasView) {
           const tileBounds = computeBentBoundsSphere({ minX: zone.source.x * 512 + tx * 128, maxX: zone.source.x * 512 + (tx + 1) * 128,
             minY: 0, maxY: 256, minZ: zone.source.z * 512 + tz * 128, maxZ: zone.source.z * 512 + (tz + 1) * 128 }, undefined, projection);
-          bakeAllowed = Math.hypot(view.camera[0] - tileBounds.center.x, view.camera[1] - tileBounds.center.y,
-            view.camera[2] - tileBounds.center.z) - tileBounds.radius >= view.bake.textureProxyDistance;
+          bakeAllowed = distanceToView(view, tileBounds.center) - tileBounds.radius >= view.bake.textureProxyDistance;
         }
         const previous = zone.signatures.get(tile);
         const prefix = `${view.bakeRevision ?? 0}:${Number(bakeAllowed)}:${Number(packed)}`;

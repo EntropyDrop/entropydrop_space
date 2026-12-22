@@ -12,10 +12,12 @@ import { TERRAIN_GENERATOR_MATCHED, matchedHeight, MATCHED_ORIGIN_X, MATCHED_ORI
 import { generateAetherArchipelagoChunk } from './aether/AetherArchipelagoGenerator.ts';
 import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './terrain-lab/MixedBiomeGenerator.ts';
 import { AtomsGenerator, TERRAIN_GENERATOR_ATOMS } from './atoms/AtomsGenerator.ts';
+import { TERRAIN_GENERATOR_ASTRA, astraHeight } from './astra63/AstraTerrain.ts';
+import { rasterizeAstra } from './astra63/AstraRaster.ts';
 import { AtomicGenerator, TERRAIN_GENERATOR_ATOMIC } from './atomic/AtomicGenerator.ts';
 import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './skyweave/SkyweaveGenerator.ts';
 import { generateTutorialChunk, TERRAIN_GENERATOR_TUTORIAL, TUTORIAL_GROUND_HEIGHT } from './TutorialGenerator.ts';
-export { TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
+export { TERRAIN_GENERATOR_ASTRA, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
 import { generateTerrainLabChunk, TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON,
   TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './terrain-lab/TerrainLabGenerator.ts';
 export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
@@ -59,13 +61,14 @@ export class TerrainGenerator {
   private readonly skyweaveGenerator?: SkyweaveGenerator;
   private readonly atomsGenerator?: AtomsGenerator;
   private readonly atomicGenerator?: AtomicGenerator;
+  private astraSurface?: AtomicGenerator;
 
   constructor(seed = 42, version = TERRAIN_GENERATOR_NATURE) {
     this.seed = Number.isFinite(Number(seed)) ? Math.floor(Number(seed)) : 42;
     this.version = [TERRAIN_GENERATOR_COPPER_METROPOLIS, TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
       TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
       TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_TUTORIAL, TERRAIN_GENERATOR_MATCHED,
-      TERRAIN_GENERATOR_SKYWEAVE, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_ATOMIC, 11, 12, 13].includes(version)
+      TERRAIN_GENERATOR_SKYWEAVE, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ASTRA, 11, 12, 13].includes(version)
       ? version
       : TERRAIN_GENERATOR_NATURE;
     // Versions 11–13 are bounded standard-cell fixtures for the native torus comparison.
@@ -73,6 +76,7 @@ export class TerrainGenerator {
     if (this.version === TERRAIN_GENERATOR_SKYWEAVE) this.skyweaveGenerator = new SkyweaveGenerator(this.seed);
     if (this.version === TERRAIN_GENERATOR_ATOMS) this.atomsGenerator = new AtomsGenerator(this.seed);
     if (this.version === TERRAIN_GENERATOR_ATOMIC) this.atomicGenerator = new AtomicGenerator(this.seed);
+    if (this.version === TERRAIN_GENERATOR_ASTRA) this.atomicGenerator = new AtomicGenerator(this.seed, rasterizeAstra);
     let state = this.seed;
     const random = () => {
       state = (state * 9301 + 49297) % 233280;
@@ -84,6 +88,7 @@ export class TerrainGenerator {
   }
 
   sampleHeight(wx: number, wz: number) {
+    if (this.version === TERRAIN_GENERATOR_ASTRA) return Math.round(astraHeight(wx - TORUS_SIZE_X/2, wz - TORUS_SIZE_Z/2, this.seed))-1;
     if (this.version === TERRAIN_GENERATOR_MATCHED) return matchedHeight(wx - MATCHED_ORIGIN_X, wz - MATCHED_ORIGIN_Z, this.seed);
     if (this.version === TERRAIN_GENERATOR_TUTORIAL) return TUTORIAL_GROUND_HEIGHT;
     // Torus angular coordinates.
@@ -125,6 +130,15 @@ export class TerrainGenerator {
     }
 
     return Math.max(TERRAIN_MIN_HEIGHT, Math.min(TERRAIN_MAX_HEIGHT, height));
+  }
+
+  /** Skip micro-ornament expansion for Astra's survey. The distant mesher
+   * adds the casting to each brick separately at 4x the terrain resolution. */
+  generateSurfaceChunk(chunk: Chunk): Uint32Array {
+    if (this.version !== TERRAIN_GENERATOR_ASTRA) return this.generateChunk(chunk);
+    this.astraSurface ??= new AtomicGenerator(this.seed, config => rasterizeAstra(config, false, true));
+    chunk.resetForTerrainGeneration();
+    return this.astraSurface.generateChunk(chunk, false);
   }
 
   generateChunk(chunk: Chunk, includeDetails = true): Uint32Array {

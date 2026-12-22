@@ -5,7 +5,8 @@ import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
 import { voxelPlaneLengths, VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { orderVoxelPages } from './VoxelDrawOrder.ts';
-import { getWorldProjection, getWorldProjectionRevision } from '../torus/TorusWorld.ts';
+import { flatViewOffset, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision,
+  TORUS_SIZE_X, TORUS_SIZE_Z } from '../torus/TorusWorld.ts';
 import { BACKFACE_PROXY_STRIDE, surfaceFacingProxy, surfaceBlockBackFacing } from './TorusBackfaceMath.ts';
 import { buildVoxelVisibilityClusters, updateVoxelVisibilityClusters, type VoxelVisibilityClusters } from './VoxelVisibilityClusters.ts';
 
@@ -94,6 +95,7 @@ type Entry = Range & { mesh: VoxelFaceMesh; geometry: THREE.InstancedBufferGeome
   visibility?: { map: Float32Array; blocks: number; faces: number; view: number; mask: number; masked: boolean;
     back: number; outside: number; covered: number; occluded: number; revision: number };
   uploaded?: { blocks: number; map: THREE.StorageBufferAttribute; start: number; revision: number; pass: number };
+  translated?: { input: Float32Array; bounds: Float32Array; dx: number; dz: number };
   blockTests?: BlockTests; invalid: boolean; releasing: boolean; onDispose: () => void };
 type Page = { baked: boolean; mesh: VoxelFaceMesh; runs: VoxelFaceMesh[]; entries: Set<Entry>; free: Range[];
   varyingMaterials?: Map<boolean, [THREE.MeshStandardNodeMaterial, THREE.MeshStandardNodeMaterial | undefined]>;
@@ -124,6 +126,7 @@ export function unpackVoxelAttributes(data: Uint32Array, count: number, start = 
  * so coplanar boundary faces retain their reference depth-test ordering. */
 export class VoxelFaceArena {
   private projectionRevision = getWorldProjectionRevision();
+  private flatWindow = getFlatViewWindow();
   groupPageDraws = true;
   incrementalMaintenance = true;
   /** Reference switch for same-scene development comparisons. */
@@ -418,7 +421,8 @@ export class VoxelFaceArena {
       this.setViewGuard(this.idleFrames >= 6 ? 'idle' : turning ? 'turn' : 'motion');
       this.lastViewCamera.copy(camera); this.lastViewFrustum.copy(frustum);
     }
-    if (this.projectionRevision !== getWorldProjectionRevision()) {
+    if (this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow()) {
+      this.flatWindow = getFlatViewWindow();
       this.projectionRevision = getWorldProjectionRevision();
       this.resetView = true;
       this.positionEpoch++;
@@ -508,7 +512,29 @@ export class VoxelFaceArena {
 
   private visibilityData(entry: Entry): Float32Array | undefined {
     const mode = entry.geometry.userData.voxelProjection ?? 'torus';
-    return mode === getWorldProjection() ? entry.geometry.userData.voxelVisibility : undefined;
+    const data: Float32Array | undefined = mode === getWorldProjection()
+      ? entry.geometry.userData.voxelVisibility : undefined;
+    if (!this.flatWindow || !data) {
+      if (entry.translated) entry.translated = undefined;
+      return data;
+    }
+    // Shift only the centres of visibility spheres. The coverage mask and
+    // immutable source coordinates still address the original storage cells.
+    const dx = flatViewOffset(this.flatWindow.x, entry.origin.x + 256, TORUS_SIZE_X);
+    const dz = flatViewOffset(this.flatWindow.z, entry.origin.z + 256, TORUS_SIZE_Z);
+    if (!dx && !dz) {
+      entry.translated = undefined;
+      return data;
+    }
+    const prior = entry.translated;
+    if (prior?.input === data && prior.dx === dx && prior.dz === dz) return prior.bounds;
+    const bounds = data.slice();
+    for (let i = 0; i < bounds.length; i += VOXEL_VISIBILITY_STRIDE) {
+      bounds[i] += dx;
+      bounds[i + 2] += dz;
+    }
+    entry.translated = { input: data, bounds, dx, dz };
+    return bounds;
   }
 
   private culled(entry: Entry, block: number, masked: boolean) {
@@ -559,7 +585,8 @@ export class VoxelFaceArena {
     const hierarchical = this.hierarchicalVisibility && !this.torusBackfaceCulling && !this.visibilityClusterSize
       && data.length === cache.distance.length * VOXEL_VISIBILITY_STRIDE;
     if (hierarchical && !cache.tree) {
-      cache.tree = new VoxelVisibilityTree(data, entry.geometry.userData.voxelTree);
+      cache.tree = new VoxelVisibilityTree(data,
+        entry.translated?.bounds === data ? undefined : entry.geometry.userData.voxelTree);
       delete entry.geometry.userData.voxelTree;
       this.stats.blockCacheBytes += cache.tree.bytes;
       cache.treeView = -1;

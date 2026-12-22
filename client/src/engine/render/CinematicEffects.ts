@@ -4,6 +4,8 @@ import { Fn, If, Loop, Continue, Break, uv, texture, uniform, vec2, vec3, vec4, 
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
 import { applyVoxelMetalSSR } from './VoxelMetalSSR.ts';
+import { AstraMetal } from './AstraMetal.ts';
+import { DistantSun } from './DistantSun.ts';
 import { VoxelRayTracing } from './VoxelRayTracing.ts';
 import type { WorldLook } from './WorldLook.ts';
 
@@ -21,6 +23,8 @@ export class CinematicEffects {
   });
   readonly atmosphereTarget = new THREE.RenderTarget(1,1,{type:THREE.HalfFloatType,depthBuffer:false});
   readonly secondaryTarget: THREE.RenderTarget;
+  readonly casting: AstraMetal | null;
+  readonly distantSun: DistantSun | null;
   readonly rayTracing: VoxelRayTracing | null;
   readonly displayTarget = new THREE.RenderTarget(1,1,{depthBuffer:false});
   readonly resolution = uniform(new THREE.Vector2(1,1));
@@ -48,7 +52,9 @@ export class CinematicEffects {
   private readonly projectedSun = new THREE.Vector3();
   private disposed = false;
 
-  constructor(enableRayTracing = false) {
+  constructor(enableRayTracing = false, look?: Readonly<WorldLook>) {
+    this.distantSun = look?.distantShadows ? new DistantSun() : null;
+    this.casting = look?.astraMetal ? new AstraMetal() : null;
     const rays = this.rayTracing = enableRayTracing ? new VoxelRayTracing() : null;
     // RT folds bounce and occlusion into the existing half-resolution pass.
     // Only the scalar sun shafts need an extra attachment. They use ordinary
@@ -175,8 +181,13 @@ export class CinematicEffects {
       const p = positionAt(uv()).toVar(), ray = this.cameraWorld.mul(vec4(p,0)).xyz.normalize();
       const effects = secondaryAt(p);
       If(depthAt(uv()).lessThan(.999999).and(p.z.negate().greaterThan(.8)), () => {
+        const world = this.cameraWorld.mul(vec4(p,1)).xyz;
+        if (this.casting) color.assign(this.casting.shade(color, scene.a, world, ray, this.sunDirection, p.length()));
         color.mulAssign(mix(effects.rgb,vec3(1),coverage));
         const distance = p.length(), elevation = dot(ray,this.surfaceUp);
+        if (this.distantSun) {
+          color.mulAssign(this.distantSun.attenuation(world, distance, coverage));
+        }
         const mist = exp(max(elevation.mul(distance).add(12),0).mul(-.012));
         const haze = exp(distance.mul(mist.mul(.0005).add(this.hazeDensity)).negate()).oneMinus().mul(this.hazeStrength);
         const hazeColor = mix(this.hazeColor,vec3(.78,.58,.38),pow(max(dot(ray,this.sunDirection),0),8));
@@ -322,6 +333,8 @@ export class CinematicEffects {
     for(const target of [this.sceneTarget,this.atmosphereTarget,this.secondaryTarget,this.displayTarget]) target.dispose();
     for(const material of [this.atmosphere,this.secondary,this.output]) material.dispose();
     this.rayTracing?.dispose();
+    this.distantSun?.dispose();
+    this.casting?.dispose();
     this.bloom.dispose(); this.pipeline?.dispose();
   }
 }

@@ -490,6 +490,7 @@ class Game {
     const { seed, version } = this.world.terrainGen;
     await preloadInitialDistantTerrain({
       framesAfter,
+      getDataBudgetBytes: () => this.world.getDistantSurfaceSettings().dataBudgetMiB * 1024 * 1024,
       installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE || version === TERRAIN_GENERATOR_ATOMS || version === TERRAIN_GENERATOR_ATOMIC
         ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone), version)
         : undefined,

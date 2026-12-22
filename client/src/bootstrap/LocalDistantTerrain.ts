@@ -1,3 +1,5 @@
+import { ASTRA_LAYOUT_REVISION } from '@entropydrop/space-engine/worldgen/astra63/AstraSites.ts';
+import { ASTRA_CITY_ZONE, ASTRA_OVERLOOK_ZONES, TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import type {
   SpaceSurfaceSnapshotRemote,
@@ -5,6 +7,7 @@ import type {
   SurfaceStreamProgressDetails,
 } from './SpaceSurfaceSnapshot.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
+import { selectSurfaceLevels } from './SurfaceRefinement.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
 import { parseSurfaceZoneSnapshot } from './SurfaceSnapshotCodec.ts';
 import type {
@@ -50,10 +53,20 @@ export interface LocalDistantWorkerLike {
 }
 
 export interface CreateLocalDistantTerrainOptions {
+  /** Player coordinates in metres, used to warm adjacent Astra zones. */
+  entry?: { x: number; z: number };
   byteCache?: SurfaceByteCache;
   createWorker?: () => LocalDistantWorkerLike;
   yieldMs?: number;
   now?: () => number;
+}
+
+export function astraEntryZones(x: number, z: number): ReadonlyArray<readonly [number, number]> {
+  if (Math.abs(x-8192)<100 && Math.abs(z-1024)<110) return ASTRA_OVERLOOK_ZONES;
+  const u = Math.floor(x/512), v = Math.floor(z/512);
+  const a = (u + (x-u*512 < 256 ? -1 : 1) + ZONE_COUNT_X) % ZONE_COUNT_X;
+  const b = (v + (z-v*512 < 256 ? -1 : 1) + ZONE_COUNT_Z) % ZONE_COUNT_Z;
+  return [[u,v],[a,v],[u,b],[a,b]];
 }
 
 function zoneKey(zoneX: number, zoneZ: number): string {
@@ -133,12 +146,17 @@ export function createLocalDistantTerrainRemote(
     { type: 'module', name: 'space-local-distant-terrain' },
   ));
 
-  const manifestKey = JSON.stringify(['local-distant-v7', seed, generatorVersion]);
+  const manifestKey = JSON.stringify(generatorVersion === TERRAIN_GENERATOR_ASTRA
+    ? ['local-distant-v7', seed, generatorVersion, ASTRA_LAYOUT_REVISION]
+    : ['local-distant-v7', seed, generatorVersion]);
   const cacheWrites = new SurfaceCacheWrites((digest, bytes) => byteCache.put(digest, bytes));
   const readyZones = new Map<string, LocalZoneIndexEntry>();
   const installed = new Map<string, { digest: string; sampleSize: number }>();
   const overviews = new Map<string, { digest: string; zone: SurfaceZoneSnapshot }>();
   const recentRaw = new Map<string, Map<string, Uint8Array>>();
+  // A cold survey needs four zones before the first draw. Hold those exact
+  // buffers across worker completions even when IndexedDB writes are slow.
+  const entryZones = new Set<string>();
   const priorities = new Map<string, number>();
 
   let hydrated = false;
@@ -190,10 +208,13 @@ export function createLocalDistantTerrainRemote(
   function rememberRecentZone(key: string, levels: Map<string, Uint8Array>) {
     recentRaw.delete(key);
     recentRaw.set(key, levels);
-    while (recentRaw.size > MAX_RECENT_ZONES_IN_MEMORY) {
-      const oldest = recentRaw.keys().next().value;
-      if (oldest === undefined) break;
-      recentRaw.delete(oldest);
+    trimRecentZones();
+  }
+
+  function trimRecentZones() {
+    for (const key of recentRaw.keys()) {
+      if (recentRaw.size <= MAX_RECENT_ZONES_IN_MEMORY) break;
+      if (!entryZones.has(key)) recentRaw.delete(key);
     }
   }
 
@@ -399,35 +420,23 @@ export function createLocalDistantTerrainRemote(
   }
 
   function selectTargets(streamOptions?: SurfaceStreamOptions): Map<string, LocalLodIndexEntry> {
-    const targets = new Map<string, LocalLodIndexEntry>();
-    const candidates = [...readyZones.values()].map(entry => {
+    const requests = [...readyZones.values()].map(entry => {
       const key = zoneKey(entry.zone_x, entry.zone_z);
-      const demand = streamOptions?.getZoneDemand(entry.zone_x, entry.zone_z)
+      let demand = streamOptions?.getZoneDemand(entry.zone_x, entry.zone_z)
         ?? { sampleSize: entry.sample_size, priority: priorities.get(key) ?? 0 };
-      const available = levelsCoarseToFine(entry);
-      targets.set(key, available[0]);
-      const previous = installed.get(key);
-      const priority = demand.priority - (previous && previous.sampleSize < 64
-        ? Math.min(128, Math.max(0, demand.priority) * 0.1) : 0);
-      const sampleSize = Math.min(demand.sampleSize, previous?.sampleSize ?? 64);
-      return { key, sampleSize, available, priority, index: 0 };
-    }).sort((a, b) => a.priority - b.priority);
-
-    let refinementBytes = 0;
-    const budget = streamOptions?.getDataBudgetBytes?.() ?? DEFAULT_DATA_BUDGET_BYTES;
-    for (let round = 0; round < 6; round++) {
-      for (const candidate of candidates) {
-        const current = candidate.available[candidate.index];
-        const next = candidate.available[candidate.index + 1];
-        if (!next || current.sample_size <= candidate.sampleSize) continue;
-        const cost = next.byte_length - current.byte_length;
-        if (candidate.available[0].sample_size === 64 && refinementBytes + cost > budget) continue;
-        refinementBytes += cost;
-        candidate.index++;
-        targets.set(candidate.key, next);
+      if (streamOptions?.overviewOnly && generatorVersion === TERRAIN_GENERATOR_ASTRA && !entryZones.has(key)) {
+        // On a return trip, cached terrain can sit directly behind the four
+        // detailed entry zones. A uniform 64 m overview there builds a wall
+        // across the skyline. Spend only the existing budget, doubling the
+        // cell size for every doubling of wrap-aware viewing distance.
+        let limit = 4;
+        while (limit < 64 && demand.priority > limit * 128) limit *= 2;
+        demand = { ...demand, sampleSize: Math.max(limit, demand.sampleSize) };
       }
-    }
-    return targets;
+      return { key, demand, available: levelsCoarseToFine(entry), previous: installed.get(key) };
+    });
+    const budget = streamOptions?.getDataBudgetBytes?.() ?? DEFAULT_DATA_BUDGET_BYTES;
+    return selectSurfaceLevels(requests, budget, generatorVersion);
   }
 
   const run: SpaceSurfaceSnapshotRemote['loadAll'] = async (onZone, _onZoneRemoved, streamOptions) => {
@@ -438,10 +447,33 @@ export function createLocalDistantTerrainRemote(
     await ensureHydrated();
     signal?.throwIfAborted();
 
-    // Always kick off background generation immediately without blocking entry.
+    // On a cold offline entry the generic 64 m overview would replace the
+    // suspended city with solid columns. Overlap the four visible districts
+    // with near terrain preparation, bounded even on a slow or failed worker.
+    const survey = generatorVersion === TERRAIN_GENERATOR_ASTRA && streamOptions?.overviewOnly
+      && (options.entry || streamOptions.getZoneDemand(ASTRA_CITY_ZONE.x, ASTRA_CITY_ZONE.z).priority < 192);
+    if (survey) {
+      const zones = options.entry ? astraEntryZones(options.entry.x,options.entry.z) : ASTRA_OVERLOOK_ZONES;
+      for (const [x,z] of zones) {
+        const key = zoneKey(x,z);
+        entryZones.add(key);
+        priorities.set(key,entryZones.size - 10);
+      }
+    }
     scheduleNextBake(true);
+    if (survey) {
+      const until = performance.now() + 6500;
+      while (!workerFailed && !stopped && !failures.size && performance.now() < until) {
+        const done = [...entryZones].filter(key => readyZones.has(key)).length;
+        if (done === entryZones.size) break;
+        signal?.throwIfAborted();
+        lastPollAt = now();
+        streamOptions.onProgress?.({ loadedZones: done, totalZones: entryZones.size });
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+    }
 
-    const targets = streamOptions?.overviewOnly ? null : selectTargets(streamOptions);
+    const targets = streamOptions?.overviewOnly && !survey ? null : selectTargets(streamOptions);
     const orderedEntries = [...readyZones.values()].sort(
       (a, b) => (priorities.get(zoneKey(a.zone_x, a.zone_z)) ?? Infinity)
         - (priorities.get(zoneKey(b.zone_x, b.zone_z)) ?? Infinity),
@@ -471,13 +503,13 @@ export function createLocalDistantTerrainRemote(
       const key = zoneKey(entry.zone_x, entry.zone_z);
       const levels = levelsCoarseToFine(entry);
       const current = installed.get(key);
-      const desired = streamOptions?.overviewOnly ? levels[0] : (targets?.get(key) ?? levels[0]);
+      const desired = targets?.get(key) ?? levels[0];
       if (current && current.digest === desired.digest && current.sampleSize === desired.sample_size) {
         continue;
       }
 
       // Try desired level first, falling back to coarser cached levels if browser LRU evicted fine bytes.
-      const candidates = streamOptions?.overviewOnly
+      const candidates = !targets
         ? levels
         : levels.filter(level => level.sample_size >= desired.sample_size).reverse();
       let zone: SurfaceZoneSnapshot | null = null;
@@ -585,7 +617,11 @@ export function createLocalDistantTerrainRemote(
         return clearingCache.catch(() => {}).then(() => remote.loadAll(onZone, onZoneRemoved, streamOptions));
       }
       if (inFlight) return inFlight;
-      inFlight = run(onZone, onZoneRemoved, streamOptions).finally(() => { inFlight = null; });
+      inFlight = run(onZone, onZoneRemoved, streamOptions).finally(() => {
+        entryZones.clear();
+        trimRecentZones();
+        inFlight = null;
+      });
       return inFlight;
     },
   };

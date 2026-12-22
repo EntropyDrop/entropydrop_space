@@ -1,3 +1,5 @@
+import { TERRAIN_GENERATOR_ASTRA, ASTRA_CITY_ZONE, ASTRA_REFINEMENT, isAstraLandmarkFace } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
+import { monumentWindows, withinMonument } from '@entropydrop/space-engine/worldgen/astra63/AstraSites.ts';
 import type { SurfaceZoneSnapshot, DistantChunkSnapshot, VoxelSurfaceMip } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { isEmissiveVoxelMaterial, isMetalVoxelMaterial } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
 
@@ -178,13 +180,16 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
       if (bytes[offset + 4] !== sizes.length) throw new Error('Invalid voxel mip count.');
       offset += 8;
       voxelMips = [];
+      const monuments = terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA
+        ? monumentWindows(seed,zoneX,zoneZ) : [];
       for (const cellSize of sizes) {
         if (offset + 8 > bytes.length || bytes[offset] !== cellSize) throw new Error('Invalid voxel mip level.');
         const faceCount = view.getUint32(offset + 4, true);
         offset += 8;
         const end = offset + faceCount * 16;
         if (end > bytes.length) throw new Error('Truncated voxel faces.');
-        const unit = cellSize * 8;
+        const hasLandmarks = terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA
+          && zoneX === ASTRA_CITY_ZONE.x && zoneZ === ASTRA_CITY_ZONE.z;
         for (let at = offset; at < end; at += 16) {
           const x = view.getUint16(at, true);
           const y = view.getUint16(at + 2, true);
@@ -193,6 +198,11 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
           const h = view.getUint16(at + 8, true);
           const dir = bytes[at + 10];
           const faceMaterial = bytes[at + 11];
+          const regular = cellSize * 8;
+          const fine = ((x | y | z | w | h) & (regular-1)) !== 0
+            && ((hasLandmarks && isAstraLandmarkFace(x,y,z,w,h,dir >> 1))
+              || withinMonument(monuments,x,y,z,w,h,dir >> 1));
+          const unit = fine ? regular / ASTRA_REFINEMENT : regular;
           if (faceMaterial !== 0 && !isEmissiveVoxelMaterial(faceMaterial) && !isMetalVoxelMaterial(faceMaterial)) {
             throw new Error('Invalid voxel face emission.');
           }

@@ -1,5 +1,6 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
+import { selectSurfaceLevels } from './SurfaceRefinement.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
 import {
   SURFACE_ZONE_SCHEMA_VERSION,
@@ -276,41 +277,19 @@ export function createSpaceSurfaceSnapshotRemote(
       entry, demand: options?.getZoneDemand(entry.zone_x, entry.zone_z)
         ?? { sampleSize: 2, priority: entry.zone_x * 32 + entry.zone_z },
     })).sort((a, b) => a.demand.priority - b.demand.priority);
-    const targets = new Map<string, SurfaceLodManifestEntry>();
+    let targets = new Map<string, SurfaceLodManifestEntry>();
     const levelsFor = (entry: SurfaceZoneManifestEntry) =>
       [{ ...entry, sample_size: entry.sample_size ?? 2 }, ...(entry.lods ?? [])]
         .sort((a, b) => b.sample_size - a.sample_size);
     const selectTargets = () => {
-      const candidates = zones.map(({ entry }) => {
+      const requests = zones.map(({ entry }) => {
+        const key = `${entry.zone_x},${entry.zone_z}`;
         const demand = options?.getZoneDemand(entry.zone_x, entry.zone_z)
           ?? { sampleSize: entry.sample_size ?? 2, priority: 0 };
-        const available = levelsFor(entry);
-        targets.set(`${entry.zone_x},${entry.zone_z}`, available[0]);
-        const previous = installed.get(`${entry.zone_x},${entry.zone_z}`);
-        // A small priority dead band avoids exchanging two large source mips
-        // every second when walking along their equal-distance boundary.
-        const priority = demand.priority - (previous && previous.sampleSize < 64
-          ? Math.min(128, Math.max(0, demand.priority) * 0.1) : 0);
-        // Downloaded detail is a residency high-water mark. Measuring a
-        // smaller error after refinement must not downgrade that source and
-        // immediately rediscover the coarse error on the following poll.
-        const sampleSize = Math.min(demand.sampleSize, previous?.sampleSize ?? 64);
-        return { entry, sampleSize, available, priority, index: 0 };
-      }).sort((a, b) => a.priority - b.priority);
-      let refinementBytes = 0;
-      // Refine in waves, so a full-detail nearby zone cannot consume the
-      // cache before the rest of the visible terrain gets even its 32m mip.
-      for (let round = 0; round < 6; round++) for (const candidate of candidates) {
-        const { entry, sampleSize, available, index } = candidate;
-        const current = available[index], next = available[index + 1];
-        if (!next || current.sample_size <= sampleSize) continue;
-        const cost = next.byte_length - current.byte_length;
-        if (options && available[0].sample_size === 64 && refinementBytes + cost
-          > (options.getDataBudgetBytes?.() ?? SURFACE_REFINEMENT_BUDGET_BYTES)) continue;
-        refinementBytes += cost;
-        candidate.index++;
-        targets.set(`${entry.zone_x},${entry.zone_z}`, next);
-      }
+        return { key, demand, available: levelsFor(entry), previous: installed.get(key) };
+      });
+      const budget = options ? (options.getDataBudgetBytes?.() ?? SURFACE_REFINEMENT_BUDGET_BYTES) : Infinity;
+      targets = selectSurfaceLevels(requests, budget, expectedGeneratorVersion);
     };
     const download = async (entry: SurfaceZoneManifestEntry, level: SurfaceLodManifestEntry) => {
       signal?.throwIfAborted();

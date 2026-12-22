@@ -1,4 +1,7 @@
 import { Chunk } from '../voxel/Chunk.ts';
+import { TERRAIN_GENERATOR_ASTRA } from './astra63/AstraTerrain.ts';
+import { appendMonumentBricks } from './astra63/AstraMonuments.ts';
+import { landmarkBricks } from './astra63/AstraStamps.ts';
 import type { TerrainGenerator } from './TerrainGenerator.ts';
 import { getTerrainKernels } from '../wasm/TerrainKernels.ts';
 import { isMetalVoxelMaterial, voxelMaterialEmission } from '../voxel/VoxelMaterials.ts';
@@ -113,12 +116,54 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
   const writers = VOXEL_LOD_SIZES.map(() => new FaceWriter());
   const chunk = new Chunk(0, 0, null);
   const column = getTerrainKernels()?.createVoxelSurfaceColumn();
+  const astra = generator.version === TERRAIN_GENERATOR_ASTRA;
+  const generate = astra ? (chunk: Chunk) => generator.generateSurfaceChunk(chunk) : (chunk: Chunk) => generator.generateChunk(chunk);
+  const landmarks = astra ? landmarkBricks(zoneX,zoneZ) : null;
+  if (landmarks) appendMonumentBricks(landmarks,generator.seed,zoneX,zoneZ);
+  // All faces of a 64 m brick must be contiguous in a mip. Both the WASM
+  // and JS paths append refined faces before advancing to the next brick.
+  const scratch = landmarks?.size ? new Uint32Array(64 ** 3) : null;
+  const appendLandmarks = (bx: number, by: number, bz: number) => {
+    if (!landmarks || !scratch) return;
+    for (const { origin, spans } of landmarks.values()) {
+      if (origin[0] >> 6 !== bx || origin[1] >> 6 !== by || origin[2] >> 6 !== bz) continue;
+      scratch.fill(0);
+      for (let i = 0; i < spans.length; i += 4) {
+        const start = spans[i], stride = spans[i+1], end = start + spans[i+2] * 64, value = spans[i+3];
+        for (let at = start; at < end; at += 64) for (let j = 0; j < stride; j++) {
+          const offset = at + j * 4096;
+          scratch.fill(value, offset, offset + stride);
+        }
+      }
+      let data: Uint32Array = scratch, axis = 64;
+      for (let level = 0; level < writers.length; level++) {
+        meshVoxelBrick(data, axis, 16 / axis, origin, writers[level].emit);
+        // At 1 m also merge the height lattice. This keeps culling, distant
+        // surface queries and the coarse upper envelope aware of the landmarks.
+        if (axis === 16) for (let x = 0; x < axis; x++) for (let z = 0; z < axis; z++) {
+          const at = ((origin[0]+x)*512 + origin[2]+z)*8;
+          for (let y = axis-1; y >= 0; y--) {
+            const top = (origin[1]+y+1)*8;
+            if (top <= view.getUint16(at, true)) break;
+            const value = data[x+y*16+z*256];
+            if (value) {
+              view.setUint16(at,top,true);
+              records.set([value >>> 16 & 255, value >>> 8 & 255, value & 255], at+4);
+              break;
+            }
+          }
+        }
+        if (axis > 1) data = reduceVoxelBrick(data,axis);
+        axis >>= 1;
+      }
+    }
+  };
   for (let bx = 0; bx < 8; bx++) for (let bz = 0; bz < 8; bz++) {
     if (column) {
       column.reset();
       for (let cx = 0; cx < 4; cx++) for (let cz = 0; cz < 4; cz++) {
         chunk.reuseAt(zoneX * 32 + bx * 4 + cx, zoneZ * 32 + bz * 4 + cz, null);
-        generator.generateChunk(chunk);
+        generate(chunk);
         column.addChunk(chunk, cx, cz);
       }
       const localRecords = column.surfaceRecords();
@@ -128,6 +173,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
       for (let by = 0; by < 4; by++) {
         const levels = column.meshBrick(by, bx * 64, bz * 64);
         if (levels) for (let level = 0; level < levels.length; level++) writers[level].append(levels[level]);
+        if (landmarks?.size) appendLandmarks(bx,by,bz);
       }
       onProgress?.(bx * 8 + bz + 1);
       continue;
@@ -136,7 +182,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
     const occupied = new Uint8Array(4);
     for (let cx = 0; cx < 4; cx++) for (let cz = 0; cz < 4; cz++) {
       chunk.reuseAt(zoneX * 32 + bx * 4 + cx, zoneZ * 32 + bz * 4 + cz, null);
-      generator.generateChunk(chunk);
+      generate(chunk);
       const top = chunk.getOccupiedYRange()?.max ?? -1;
       for (let y = 0; y <= top; y++) for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
         const index = Chunk.getIndex(x, y, z);
@@ -170,7 +216,10 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
       records.set([color >>> 16 & 255, color >>> 8 & 255, color & 255, 0], at + 4);
     }
     for (let by = 0; by < 4; by++) {
-      if (!occupied[by]) continue;
+      if (!occupied[by]) {
+        if (landmarks?.size) appendLandmarks(bx,by,bz);
+        continue;
+      }
       let data: Uint32Array = bricks[by];
       let axis = 64;
       for (let level = 0; level < VOXEL_LOD_SIZES.length; level++) {
@@ -178,6 +227,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
         if (axis > 1) data = reduceVoxelBrick(data, axis);
         axis /= 2;
       }
+      if (landmarks?.size) appendLandmarks(bx,by,bz);
     }
     onProgress?.(bx * 8 + bz + 1);
   }

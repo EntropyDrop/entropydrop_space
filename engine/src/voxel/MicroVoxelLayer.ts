@@ -340,7 +340,10 @@ export class MicroVoxelLayer {
     this.recentlyRebuiltMeshes.push(...this.renderBatches.flush());
   }
 
-  constructor() {
+  private readonly shadeFaces?: (mx: number, mz: number, pos: Uint16Array, normals: Int8Array, colors: Uint8Array) => void;
+
+  constructor(shadeFaces?: MicroVoxelLayer['shadeFaces']) {
+    this.shadeFaces = shadeFaces;
     this.parts = new Map();
     this.dirty = false;
     this.group = new THREE.Group();
@@ -361,7 +364,7 @@ export class MicroVoxelLayer {
     this.recentlyRebuiltMeshes = [];
     this.meshTempColor = new THREE.Color();
     this.renderMaterials = [
-      createVoxelSolidMaterial(),
+      createVoxelSolidMaterial({ flatShading: !shadeFaces }),
       createVoxelEmissiveMaterial(),
       createVoxelTranslucentMaterial(),
     ];
@@ -1993,6 +1996,7 @@ export class MicroVoxelLayer {
       this.replaceMeshChunk(job, null);
       return;
     }
+    this.shadeFaces?.(job.originMx, job.originMz, job.positions, job.normals, job.colors);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', alignedVertexAttribute(job.positions, 3));
     geometry.setAttribute('normal', alignedVertexAttribute(job.normals, 3, true));

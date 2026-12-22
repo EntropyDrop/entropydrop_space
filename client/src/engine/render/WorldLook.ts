@@ -1,3 +1,4 @@
+import { TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
 import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
 
 /** Per-world atmosphere: sky, clouds, distance haze, sun and a light colour grade. */
@@ -35,6 +36,10 @@ export interface WorldLook {
   hemisphereSkyColor?: number;
   hemisphereGroundColor?: number;
   exposureScale?: number;
+  distantShadows?: boolean;
+  metalSkyScale?: number;
+  astraMetal?: boolean;
+  cloudBanks?: boolean;
 }
 
 export const DEFAULT_WORLD_LOOK: Readonly<WorldLook> = Object.freeze<WorldLook>({
@@ -83,6 +88,20 @@ export const ATOMIC_WORLD_LOOK: Readonly<WorldLook> = Object.freeze<WorldLook>({
   exposureScale: 1.02,
 });
 
+/** The sun crosses the valley, grazing the façade and the birches from the right. */
+export const ASTRA_WORLD_LOOK = Object.freeze<WorldLook>({
+  ...ATOMIC_WORLD_LOOK,
+  distantShadows: true, metalSkyScale: .74, cloudBanks: true, astraMetal: true,
+  zenith: [.043, .155, .39], horizon: [.47, .72, 1.12],
+  cloudCover: .517, cloudScale: .72,
+  sunHour: 10.02, ultraSunHour: 10.02, sunSide: -1.24,
+  sunColor: 0xffeace, sunIntensityScale: 2.01,
+  hemisphereSkyColor: 0xabc6ef, hemisphereGroundColor: 0x89754a,
+  exposureScale: .987, saturation: 1.052,
+  hazeColor: [.337,.488,.733], hazeDensity: .000365, hazeStrength: .435,
+});
+
 export function worldLookFor(terrainGeneratorVersion: number | undefined): Readonly<WorldLook> {
+  if (terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA) return ASTRA_WORLD_LOOK;
   return terrainGeneratorVersion === TERRAIN_GENERATOR_ATOMIC ? ATOMIC_WORLD_LOOK : DEFAULT_WORLD_LOOK;
 }

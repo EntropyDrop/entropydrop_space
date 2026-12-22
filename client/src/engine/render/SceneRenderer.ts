@@ -40,6 +40,8 @@ import {
   wrappedAxisDelta,
 } from './RemotePlayerMotion.ts';
 import { AdaptiveResolutionController, MIN_RESOLUTION_SCALE, MAX_RESOLUTION_SCALE } from './AdaptiveResolution.ts';
+import { TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
+import { LakeSurface } from './LakeSurface.ts';
 import { CinematicEffects } from './CinematicEffects.ts';
 import { EmissiveBloom } from './EmissiveBloom.ts';
 import { ShadowMapCache, snapShadowToTexels } from './ShadowMapCache.ts';
@@ -289,6 +291,7 @@ export class SceneRenderer {
   declare skyDomeUniforms: Record<string, { value: any }>;
   declare unloadedChunkPlaceholders: UnloadedChunkPlaceholderLayer;
   declare playerAppearance: PlayerAppearance;
+  private lake: LakeSurface | null = null;
   worldLook: Readonly<WorldLook> = DEFAULT_WORLD_LOOK;
 
   constructor(canvasContainer: HTMLElement, playerAppearance: PlayerAppearance) {
@@ -1096,7 +1099,7 @@ export class SceneRenderer {
         if (shadow) shadow.autoUpdate = autoUpdate!;
       }
     } finally {
-      setTorusViewCorrection(this.camera.position);
+      setTorusViewCorrection(this.camera.position, this.world?.terrainGen?.version === TERRAIN_GENERATOR_ASTRA);
       if (skyPosition) this.skyDome.position.copy(skyPosition);
       if (holeDirection) this.skyDomeUniforms.uHoleDir.value.copy(holeDirection);
       if (sunDirection) this.skyDomeUniforms.uSunDir.value.copy(sunDirection);
@@ -1877,7 +1880,9 @@ export class SceneRenderer {
     this.skyDomeUniforms.uCinematic.value = cinematic ? 1 : 0;
     // Targets are allocated lazily on the next Ultra frame and released when
     // leaving the preset.
-    if (this.cinematicEffects && (!cinematic || !!this.cinematicEffects.rayTracing !== (this.lightingQuality === 'ultra-rt'))) {
+    if (this.cinematicEffects && (!cinematic || !!this.cinematicEffects.distantSun !== !!look.distantShadows
+      || !!this.cinematicEffects.casting !== !!look.astraMetal
+      || !!this.cinematicEffects.rayTracing !== (this.lightingQuality === 'ultra-rt'))) {
       this.cinematicEffects.dispose();
       this.cinematicEffects = null;
     }
@@ -2362,7 +2367,7 @@ export class SceneRenderer {
     setVoxelMetalLighting(
       this.bentSurfaceUp,
       this.bentLightDirection,
-      metalEnvIntensity,
+      metalEnvIntensity * (look.metalSkyScale ?? 1),
       east,
       north,
       this.skyDomeUniforms.uTime.value,
@@ -2396,6 +2401,15 @@ export class SceneRenderer {
       this.terrainOcclusion.invalidate();
       this.world?.distantSurface?.voxels.setOcclusion(null);
     }
+    if (this.world !== world) {
+      this.lake?.dispose();
+      this.lake = null;
+      if (world?.terrainGen?.version === TERRAIN_GENERATOR_ASTRA) {
+        this.lake = new LakeSurface(world.terrainGen.seed);
+        this.scene.add(this.lake.mesh);
+        hookSceneMaterials(this.lake.mesh);
+      }
+    }
     this.world = world;
     this.applyWorldLook(worldLookFor(world?.terrainGen?.version));
     if (!world) this.unloadedChunkPlaceholders?.sync(null, this.camera, 0);
@@ -2416,7 +2430,7 @@ export class SceneRenderer {
     sky.uSkyColor.value.copy(this.skyColorDay);
     sky.uHoleColor.value.setHex(look.holeColor);
     sky.uLimbColor.value.setHex(look.limbColor);
-    sky.uStyled.value = look.styledSky ? 1 : 0;
+    sky.uStyled.value = look.cloudBanks ? 2 : look.styledSky ? 1 : 0;
     sky.uZenith.value.set(...look.zenith);
     sky.uHorizon.value.set(...look.horizon);
     sky.uCloudCover.value = look.cloudCover;
@@ -2429,9 +2443,13 @@ export class SceneRenderer {
   private renderWorld() {
     const look = this.worldLook ?? DEFAULT_WORLD_LOOK;
     const cinematic = isCinematicQuality(this.lightingQuality);
+    this.lake?.update(this.renderer, this.scene, this.camera, this.skyDome, this.lightingQuality,
+      this.bentLightDirection, this.bentSurfaceUp, this.skyDomeUniforms.uTime.value);
     if (cinematic) {
-      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt');
+      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt', this.worldLook);
       this.cinematicEffects.setAtmosphere?.(look);
+      this.cinematicEffects.distantSun?.update(this.renderer, this.scene, this.camera, this.bentLightDirection,
+        this.bentSurfaceUp, this.skyDome, this.lake?.mesh, this.shadowsEnabled);
       this.cinematicEffects.rayTracing?.update(this.world, this.flatCameraPosition, this.flatCameraQuaternion,
         this.camera, this.bentLightDirection, this.shadowsEnabled);
       // The HDR atmosphere pass owns distance haze.
@@ -2574,7 +2592,7 @@ export class SceneRenderer {
     }
     // Match the color/depth attachments used for gameplay, including HDR effects.
     if (isCinematicQuality(this.lightingQuality)) {
-      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt');
+      this.cinematicEffects ??= new CinematicEffects(this.lightingQuality === 'ultra-rt', this.worldLook);
     } else {
       this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
     }
@@ -2651,7 +2669,8 @@ export class SceneRenderer {
 
   /** Decide once per presented frame whether the sun shadow map is redrawn. */
   private decideShadowUpdate(camera: THREE.Camera) {
-    if (!this.shadowDecisionPending || !this.sunLight || camera === this.sunLight.shadow.camera) return;
+    if (!this.shadowDecisionPending || !this.sunLight || camera === this.sunLight.shadow.camera
+      || camera === this.lake?.mirror || camera === this.cinematicEffects?.distantSun?.camera) return;
     this.shadowDecisionPending = false;
     const shadow = this.sunLight.shadow;
     if (!this.renderer.shadowMap.enabled || !this.shadowCache.enabled || shadow.autoUpdate) return;
@@ -2727,7 +2746,7 @@ export class SceneRenderer {
       this.lastShadowCameraTime = frameNow;
     }
     try {
-      setTorusViewCorrection(this.flatCameraPosition);
+      setTorusViewCorrection(this.flatCameraPosition, this.world?.terrainGen?.version === TERRAIN_GENERATOR_ASTRA);
       applyCameraBend(this.camera);
       cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false);
       if (this.terrainOcclusion) {

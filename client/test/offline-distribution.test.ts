@@ -2,14 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createOfflineSession, enterOfflineSpace } from '../src/bootstrap/OfflineSpace.ts';
 import {
+  astraEntryZones,
   createLocalDistantTerrainRemote,
   type LocalDistantWorkerLike,
 } from '../src/bootstrap/LocalDistantTerrain.ts';
 import type { SurfaceByteCache } from '../src/bootstrap/SurfaceDiskCache.ts';
 import {
   isSiteHostedOfflineLocation,
+  OFFLINE_WORLD_CHOICES,
   offlineWorldHref,
   onlineSpaceUrl,
+  replaceUnavailableWorldLink,
+  resolveOfflineWorldSlug,
 } from '../src/bootstrap/SpaceSiteLinks.ts';
 import { OFFLINE_STORAGE_KEY_PREFIX } from '../src/bootstrap/SpaceStorageNamespace.ts';
 import { WorldEditPersistence } from '@entropydrop/space-engine/voxel/WorldEditPersistence.ts';
@@ -42,6 +46,48 @@ test('offline distribution includes three deterministic worlds without credentia
   for (const world of [undefined, 'default', 'unknown', '__proto__']) {
     assert.equal(createOfflineSession(null, world).world.slug, 'aether-archipelago');
   }
+});
+
+test('retired map links resolve to an available offline world without touching the old save', async () => {
+  assert.deepEqual(OFFLINE_WORLD_CHOICES.map(item => item.slug), ['aether-archipelago', 'nature', 'copper-metropolis']);
+  const storage = storageFixture();
+  const key = 'space.offline.position.offline-astra-63-v17';
+  const previous = JSON.stringify({ x_cm: 285, y_cm: 6000, z_cm: 1828, yaw_q15: 711, pitch_q15: 3598 });
+  storage.setItem(key, previous);
+  for (const slug of ['astra-63', 'astra63', 'ASTRA-63']) {
+    assert.equal(resolveOfflineWorldSlug(slug), 'aether-archipelago');
+    const session = createOfflineSession(storage, slug);
+    assert.equal(session.world.id, 'offline-aether-archipelago-v3');
+    assert.notEqual(session.player.start_x_cm, 285);
+    await session.player_position_remote.save({ x_cm: 810000, y_cm: 18000, z_cm: 100000, yaw_q15: 0 });
+    assert.equal(storage.getItem(key), previous);
+  }
+  assert.equal(offlineWorldHref('nature', 'http://localhost/?world=astra-63&site=cedar&ring=1'),
+    'http://localhost/?world=nature');
+});
+
+test('unavailable local map bookmarks drop obsolete destinations and keep unrelated controls', t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const href = 'http://localhost/space/app/?dev_offline=1&world=astra-63&site=meridian&ring=1#local';
+  const changes: string[] = [];
+  const history = { state: { tab: 2 }, replaceState(state: unknown, _: string, url: URL) {
+    assert.equal(state, history.state);
+    changes.push(url.href);
+  }};
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { href }, history } });
+  replaceUnavailableWorldLink('default', 'nature');
+  replaceUnavailableWorldLink('atomic', 'atomic');
+  replaceUnavailableWorldLink('astra-63', 'copper-metropolis');
+  assert.deepEqual(changes, ['http://localhost/space/app/?dev_offline=1&world=copper-metropolis#local']);
+});
+
+test('surface warmup handles all four corners of the same terrain', () => {
+  assert.deepEqual(astraEntryZones(2.5, 27.5), [[0, 0], [31, 0], [0, 3], [31, 3]]);
+  assert.deepEqual(astraEntryZones(16380, 2040), [[31, 3], [0, 3], [31, 0], [0, 0]]);
 });
 
 test('offline player saves survive restart and stay isolated per world', async () => {
@@ -171,6 +217,33 @@ test('site-hosted offline links preserve world selection and detect site hosting
   );
 });
 
+function makeEdsz(zoneX: number, zoneZ: number, seed: number, version: number, sampleSize: number) {
+  const axis = 512 / sampleSize;
+  const recordCount = axis * axis;
+  const recordsLen = recordCount * 8;
+  const sizes = [1, 2, 4, 8, 16, 32, 64].filter(size => size >= sampleSize);
+  const vxlLen = 8 + sizes.length * 8;
+  const bytes = new Uint8Array(32 + recordsLen + 4 + vxlLen);
+  const view = new DataView(bytes.buffer);
+  bytes.set([69, 68, 83, 90, 7, sampleSize, 32, 8]);
+  view.setUint16(8, zoneX, true);
+  view.setUint16(10, zoneZ, true);
+  view.setInt32(12, seed, true);
+  view.setUint32(16, version, true);
+  view.setBigUint64(20, 0n, true);
+  view.setUint32(28, recordCount, true);
+  let offset = 32 + recordsLen + 4;
+  bytes.set([0x56, 0x58, 0x4c, 0x37, sizes.length, 0, 0, 0], offset);
+  offset += 8;
+  for (const cellSize of sizes) {
+    bytes[offset] = cellSize;
+    view.setUint32(offset + 4, 0, true);
+    offset += 8;
+  }
+  const digest = `${zoneX.toString(16).padStart(2, '0')}${zoneZ.toString(16).padStart(2, '0')}${sampleSize.toString(16).padStart(2, '0')}`.padEnd(64, 'a');
+  return { sampleSize, digest, byteLength: bytes.byteLength, bytes };
+}
+
 test('local distant terrain bakes closest zones first without network calls, restores from disk cache, and clears cleanly', async () => {
   const blobs = new Map<string, Uint8Array>();
   const manifests = new Map<string, string>();
@@ -185,33 +258,6 @@ test('local distant terrain bakes closest zones first without network calls, res
       for (const digest of digests) blobs.delete(digest);
     },
   };
-
-  function makeEdsz(zoneX: number, zoneZ: number, seed: number, version: number, sampleSize: number) {
-    const axis = 512 / sampleSize;
-    const recordCount = axis * axis;
-    const recordsLen = recordCount * 8;
-    const sizes = [2, 4, 8, 16, 32, 64].filter(size => size >= sampleSize);
-    const vxlLen = 8 + sizes.length * 8;
-    const bytes = new Uint8Array(32 + recordsLen + 4 + vxlLen);
-    const view = new DataView(bytes.buffer);
-    bytes.set([69, 68, 83, 90, 7, sampleSize, 32, 8]);
-    view.setUint16(8, zoneX, true);
-    view.setUint16(10, zoneZ, true);
-    view.setInt32(12, seed, true);
-    view.setUint32(16, version, true);
-    view.setBigUint64(20, 0n, true);
-    view.setUint32(28, recordCount, true);
-    let offset = 32 + recordsLen + 4;
-    bytes.set([0x56, 0x58, 0x4c, 0x37, sizes.length, 0, 0, 0], offset);
-    offset += 8;
-    for (const cellSize of sizes) {
-      bytes[offset] = cellSize;
-      view.setUint32(offset + 4, 0, true);
-      offset += 8;
-    }
-    const digest = `${zoneX.toString(16).padStart(2, '0')}${zoneZ.toString(16).padStart(2, '0')}${sampleSize.toString(16).padStart(2, '0')}`.padEnd(64, 'a');
-    return { sampleSize, digest, byteLength: bytes.byteLength, bytes };
-  }
 
   const bakedOrder: Array<[number, number]> = [];
   let pendingRespond: (() => void) | null = null;
@@ -287,6 +333,93 @@ test('local distant terrain bakes closest zones first without network calls, res
   await restoredRemote.clearCache?.();
   assert.equal(manifests.size, 0);
   assert.equal(blobs.size, 0);
+});
+
+test('Astra warms four districts at the requested detail even without browser storage', async () => {
+  const cache: SurfaceByteCache = {
+    async get() { return undefined; },
+    async put() {}, async remove() {},
+  };
+  const requested: string[] = [];
+  const remote = createLocalDistantTerrainRemote(42,17,{
+    byteCache: cache, yieldMs: 0,
+    createWorker() {
+      const worker: LocalDistantWorkerLike = {
+        onmessage: null, onerror: null, terminate() {},
+        postMessage(req) {
+          const { requestId, zoneX, zoneZ, seed, version } = req;
+          requested.push(zoneX + ',' + zoneZ);
+          if (requested.length > 4) return;
+          const sizes = zoneX === 15 ? [1,2,4,8,16,32,64] : [2,4,8,16,32,64];
+          const levels = sizes.map(n => makeEdsz(zoneX,zoneZ,seed,version,n));
+          queueMicrotask(() => worker.onmessage?.({ data: { requestId, zoneX, zoneZ, levels } } as MessageEvent));
+        },
+      };
+      return worker;
+    },
+  });
+  const installed: number[][] = [];
+  try {
+    await remote.loadAll(zone => installed.push([zone.zoneX,zone.zoneZ,zone.sampleSize ?? 0]), undefined, {
+      overviewOnly: true,
+      getDataBudgetBytes: () => 6*1024*1024,
+      getZoneDemand: (x,z) => ({ sampleSize: x === 15 ? 1 : 2, priority: Math.hypot(x-16,z-2) }),
+    });
+    assert.deepEqual(requested.slice(0,4), ['15,1','15,2','14,1','14,2']);
+    assert.deepEqual(installed, [[15,1,1],[15,2,1],[14,1,2],[14,2,2]]);
+  } finally {
+    await remote.clearCache?.();
+  }
+});
+
+test('Astra restores a graded skyline outside the four arrival zones without a full-detail cache read', async () => {
+  // The first load represents a return to the orchard from the high pass.
+  // The four immediate zones are surrounded by previously baked terrain.
+  const zones = [
+    [15,1,0], [15,2,0], [14,1,421], [14,2,421],
+    [15,0,440], [14,0,860], [13,0,1160], [10,2,2550], [0,0,7000],
+  ];
+  const distances = new Map(zones.map(([x,z,d]) => [x + ',' + z, d]));
+  const blobs = new Map<string, Uint8Array>();
+  const manifest = JSON.stringify({ version: 1, seed: 42, generator_version: 17,
+    zones: zones.map(([x,z]) => {
+      const [source,...lods] = [2,4,8,16,32,64].map(sample_size => {
+        const { digest, bytes } = makeEdsz(x,z,42,17,sample_size);
+        blobs.set(digest,bytes);
+        return { sample_size, digest, byte_length: bytes.byteLength };
+      });
+      return { zone_x: x, zone_z: z, ...source, lods };
+    }),
+  });
+  const reads: string[] = [];
+  const cache: SurfaceByteCache = {
+    async getManifest() { return manifest; },
+    async get(digest) { reads.push(digest); return blobs.get(digest)?.slice(); },
+    async put() {}, async remove() {},
+  };
+  const run = async (budget: number) => {
+    const remote = createLocalDistantTerrainRemote(42,17,{
+      byteCache: cache, entry: {x: 8192.5, z: 1024.5},
+      createWorker: () => ({ onmessage: null, onerror: null, postMessage() {}, terminate() {} }),
+    });
+    const installed = new Map<string,number>();
+    const demand = (x: number, z: number) =>
+      ({ sampleSize: 2, priority: distances.get(x + ',' + z) ?? 8000 });
+    try {
+      await remote.loadAll(zone => installed.set(zone.zoneX + ',' + zone.zoneZ, zone.sampleSize ?? 0), undefined, {
+        overviewOnly: true, getDataBudgetBytes: () => budget, getZoneDemand: demand,
+      });
+      return zones.map(([x,z]) => installed.get(x + ',' + z));
+    } finally {
+      await remote.clearCache?.();
+    }
+  };
+  assert.deepEqual(await run(6*1024*1024), [2,2,2,2,4,8,16,32,64]);
+  assert.equal(reads.length,zones.length);
+  assert.deepEqual(await run(0), zones.map(() => 64));
+  // Eviction of the desired 8 m level falls back to the next coarser level.
+  blobs.delete(makeEdsz(14,0,42,17,8).digest);
+  assert.deepEqual(await run(6*1024*1024), [2,2,2,2,4,16,16,32,64]);
 });
 
 test('review: a failing distant zone does not starve the other zones', async () => {

@@ -269,6 +269,7 @@ export class RapierPlayerPhysics extends PlayerPhysics {
 
   private translate(displacement: Vector3, entities: Contraption[], report: boolean) {
     let moved = false;
+    let stepLimit = 0;
     for (const axis of axes) {
       if (Math.abs(displacement[axis]) < 1e-10) continue;
       const delta = new Vector3();
@@ -279,13 +280,23 @@ export class RapierPlayerPhysics extends PlayerPhysics {
         this.surfaces(swept(this.getAABB(), this.getAABB(next), axis), entities, true),
         axis,
       );
+      if (report && axis !== 'y' && hit && !hit.surface.entity && stepLimit > this.position.y
+        && this.tryTerrainStep(this.getAABB(), this.getAABB(next), stepLimit, entities, { skin, inset: castInset })) {
+        this.position.add(delta);
+        moved = true;
+        continue;
+      }
       this.position.addScaledVector(delta, hit?.time ?? 1);
       moved = true;
       if (!report || !hit) continue;
       this.record(hit);
       this.velocity[axis] = 0;
-      if (axis === 'y' && delta.y < 0 && hit.normal.y > 0.55) this.land(hit.surface);
+      if (axis === 'y' && delta.y < 0 && hit.normal.y > 0.55) {
+        this.land(hit.surface);
+        stepLimit = this.position.y + (this.terrain.terrainStepHeight ?? 0);
+      }
     }
+    if (report && this.terrain.terrainStepHeight) this.settleTerrainStep(entities, skin, castInset);
     if (this.position.y < 0) {
       this.position.y = 0;
       this.velocity.y = 0;

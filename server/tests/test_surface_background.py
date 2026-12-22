@@ -61,6 +61,15 @@ def test_migration_prioritizes_authored_zones_before_untouched_terrain(db, monke
     assert visited == [(29,1)]
 
 
+def test_backfill_skips_stored_worlds_with_retired_terrain(db, monkeypatch):
+    from space import models
+    db.add(models.SpaceWorld(seed=42, terrain_generator_version=17))
+    db.commit()
+    monkeypatch.setattr(space_surface, 'SessionLocal', lambda: db)
+    monkeypatch.setattr(space_surface, 'generate_surface_zone', lambda *args: pytest.fail('retired zone generated'))
+    assert space_surface.generate_next_surface_zone() is False
+
+
 @pytest.mark.parametrize("version", [2, 3, 4, 5, 6, 7, 8, 14, 15, 16])
 def test_development_world_backfill_starts_at_spawn(db, monkeypatch, version):
     from space import models

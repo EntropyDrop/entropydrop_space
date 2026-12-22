@@ -80,6 +80,15 @@ class WorldListResponse(BaseModel):
     worlds: list[WorldDescriptor]
 
 
+def _active_memberships(db: Session, user_id: str):
+    # A withdrawn built-in world must not reappear as a custom world.
+    return db.query(models.SpaceWorldPlayerProfile).join(
+        models.SpaceWorld, models.SpaceWorld.id == models.SpaceWorldPlayerProfile.world_id,
+    ).filter(
+        models.SpaceWorldPlayerProfile.user_id == user_id, models.SpaceWorld.has_active_terrain(),
+    )
+
+
 def _selected_world_id(db: Session, selector: str | None, creator: entities.EntityCreator) -> str:
     spec = find_world_spec(selector)
     if spec:
@@ -91,7 +100,9 @@ def _selected_world_id(db: Session, selector: str | None, creator: entities.Enti
         world_id = str(uuid.UUID(selector or ""))
     except ValueError:
         raise HTTPException(404, detail={"code": "WORLD_NOT_FOUND"}) from None
-    membership = db.get(models.SpaceWorldPlayerProfile, (world_id, creator.user.id))
+    membership = _active_memberships(db, creator.user.id).filter(
+        models.SpaceWorldPlayerProfile.world_id == world_id,
+    ).first()
     if membership is None:
         raise HTTPException(404, detail={"code": "WORLD_NOT_FOUND"})
     return world_id
@@ -128,7 +139,7 @@ def list_my_worlds(request: Request, response: Response, db: Session = Depends(g
     response.headers["Cache-Control"] = "no-store"
     available = [world.id for world in configured_worlds()]
     configured = {world.id for world in configured_worlds(include_unavailable=True)}
-    memberships = db.query(models.SpaceWorldPlayerProfile).filter_by(user_id=creator.user.id).all()
+    memberships = _active_memberships(db, creator.user.id).all()
     available.extend(str(row.world_id) for row in memberships if str(row.world_id) not in configured)
     result = {"default_world_id": default_world_spec().id,
               "worlds": [_world_descriptor(db, world_id, creator) for world_id in available]}

@@ -3,6 +3,7 @@ import { DEFAULT_PLAYER_SKIN_URL } from '../bootstrap/SpaceBootstrap.ts';
 import type { SpaceStorage } from '../engine/storage/BrowserStorage.ts';
 import { readResponseBytes } from '../bootstrap/NetworkSafety.ts';
 import { networkTraffic } from '../bootstrap/NetworkTraffic.ts';
+import { replaceUnavailableWorldLink } from '../bootstrap/SpaceSiteLinks.ts';
 import { installFrameDiagnostics } from './FrameDiagnostics.ts';
 import { MATCHED_SEED, TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/MatchedTerrainSpec.ts';
 import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
@@ -97,6 +98,7 @@ export async function startOfflineSpace(create: (session: ReadySpaceSession, sto
     ? await import('./RigidBodyLoadTrial.ts') : null;
   const physicsTrial = trialRequested && !loadTrial ? await import('./PhysicsVehicleTrial.ts') : null;
   const session = offlineSession(trialRequested ? 'nature' : parameters.get('world') ?? undefined);
+  if (!trialRequested) replaceUnavailableWorldLink(parameters.get('world'), session.world.slug);
   // Reproduce a world seed and an existing-ground camera start for local captures.
   // These overrides are confined to the loopback-only development entry above.
   const captureSeed = parameters.get('dev_seed');

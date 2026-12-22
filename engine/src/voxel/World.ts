@@ -1,3 +1,4 @@
+import { astraPavingNormals } from '../render/AstraPaving.ts';
 import { nextLoadingTurn } from './LoadingYield.ts';
 import { NearTerrainBatches } from '../render/NearTerrainBatches.ts';
 import type { PackedStandardEdit, GenerateRequest, TerrainWorkerRequest, TerrainWorkerResult, TerrainWorkerSuccess } from './TerrainStreamProtocol.ts';
@@ -9,7 +10,7 @@ import * as THREE from 'three';
 import { Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z } from './Chunk.ts';
 import { BlockTypes, DEFAULT_BLOCK_COLOR, normalizeColor } from './BlockTypes.ts';
 import { normalizeVoxelMaterialId, VoxelMaterialIds } from './VoxelMaterials.ts';
-import { TerrainGenerator } from '../worldgen/TerrainGenerator.ts';
+import { TERRAIN_GENERATOR_ASTRA, TerrainGenerator } from '../worldgen/TerrainGenerator.ts';
 import { LowPolyMesher, type ChunkMeshData } from '../mesher/LowPolyMesher.ts';
 import {
   MicroVoxelLayer,
@@ -209,6 +210,7 @@ export class World {
   scene: WorldScene;
   chunks: Map<string, Chunk>;
   terrainGen: TerrainGenerator;
+  readonly terrainStepHeight: number;
   private terrainSeed: number;
   private terrainGeneratorVersion: number;
   private terrainDetailsEnabled: boolean;
@@ -312,6 +314,10 @@ export class World {
       ? Number(terrainGeneratorVersion)
       : 1;
     this.terrainDetailsEnabled = terrainDetailsEnabled;
+    // The graded roads in Astra are built from eighth-metre risers. No
+    // other terrain opts into automatic steps.
+    this.terrainStepHeight = terrainDetailsEnabled && this.terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA
+      ? 2 / MICRO_DIVISIONS : 0;
     this.terrainGen = new TerrainGenerator(this.terrainSeed, this.terrainGeneratorVersion);
     this.mesher = new LowPolyMesher();
 
@@ -322,7 +328,8 @@ export class World {
     this.worldGroup = new THREE.Group();
     this.worldGroup.name = 'VoxelWorld';
     this.scene.add(this.worldGroup);
-    this.microVoxels = new MicroVoxelLayer();
+    this.microVoxels = new MicroVoxelLayer(this.terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA
+      ? astraPavingNormals(this.terrainSeed) : undefined);
     // Opaque draw order (and so depth-tie resolution): micro detail, near
     // terrain, then far terrain. Each is a cached command bundle, executed in
     // scene order, so keep the micro layer first and near terrain right after.

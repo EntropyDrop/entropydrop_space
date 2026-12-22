@@ -50,3 +50,11 @@ test('nature and default offline fixtures select green terrain instead of silent
   assert.equal(atomic.world.seed, 42);
   assert.equal(atomic.token, '');
 });
+
+test('development links to retired worlds use the standard fallback', () => {
+  for (const slug of ['astra-63', 'astra63', 'ASTRA-63']) {
+    const session = offlineSession(slug);
+    assert.deepEqual(session.world, offlineSession().world);
+    assert.deepEqual(session.player, offlineSession().player);
+  }
+});

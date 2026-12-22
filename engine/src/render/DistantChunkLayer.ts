@@ -1,11 +1,12 @@
 import { terrainCoverage, terrainDither, discardWhen } from './NodeMaterials.ts';
-import { uniform, screenCoordinate, vec2 } from 'three/tsl';
+import { uniform, screenCoordinate, vec2, vec3 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import { Chunk } from '../voxel/Chunk.ts';
 import type { MicroVoxelLayer } from '../voxel/MicroVoxelLayer.ts';
 import type { DistantChunkSnapshot } from '../voxel/SurfaceZoneSnapshot.ts';
 import { MICRO_SIZE } from '../voxel/MicroGrid.ts';
-import { computeBentBoundsSphere, getWorldProjectionRevision, hookSceneMaterials, projectBentSphereForView } from '../torus/TorusWorld.ts';
+import { computeBentBoundsSphere, flatViewDistance, getWorldProjectionRevision, hookSceneMaterials,
+  projectBentSphereForView, setFlatViewOwner } from '../torus/TorusWorld.ts';
 import { AUTHORED_CELL_SIZES, buildAuthoredSurface, type AuthoredSurfaceGeometry } from './AuthoredSurfaceMesher.ts';
 import { surfaceSubdivisionWorldArea } from './SurfaceSubdivision.ts';
 import { TERRAIN_FADE_MS } from './TerrainHandoff.ts';
@@ -112,6 +113,9 @@ export class DistantChunkLayer {
     const dither = terrainDither(screenCoordinate.xy.add(vec2(37, 19)));
     discardWhen(this.material, dither.lessThan(coverage.x).or(dither.greaterThanEqual(coverage.y)));
     this.surfaceMaterial = this.material.clone(); this.surfaceMaterial.vertexColors = true;
+    const owner = vec3(chunk.x, 0, chunk.y);
+    setFlatViewOwner(this.material, owner);
+    setFlatViewOwner(this.surfaceMaterial, owner);
     this.group.userData.authoredSurfaceStats = { sourceBoxes: 0, surfaceFaces: 0, pending: 0, error: '' };
     mask.addEventListener('dispose', () => this.dispose());
   }
@@ -237,7 +241,7 @@ export class DistantChunkLayer {
           minZ: entry.chunkZ * 16, maxZ: entry.chunkZ * 16 + 16, minY: 0, maxY: Math.ceil(entry.top / 4) * 4 }, entry.bounds);
         entry.projectionRevision = getWorldProjectionRevision();
       }
-      entry.distance = Math.max(1, camera.distanceTo(entry.bounds.center) - entry.bounds.radius);
+      entry.distance = Math.max(1, flatViewDistance(camera, entry.bounds.center) - entry.bounds.radius);
       projectBentSphereForView(entry.bounds, this.projectedBounds);
       const index = (((entry.chunkZ % 128 + 128) % 128) * 1024 + (entry.chunkX % 1024 + 1024) % 1024) * 2;
       entry.mesh.visible = frustum.intersectsSphere(this.projectedBounds) && entry.distance <= maxDistance

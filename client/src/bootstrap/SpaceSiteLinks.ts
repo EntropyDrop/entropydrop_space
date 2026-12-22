@@ -15,20 +15,33 @@ export function resolveOfflineWorldSlug(requested?: string | null): OfflineWorld
     : 'aether-archipelago';
 }
 
+/** Keep a stale local bookmark consistent with the world that actually loaded. */
+export function replaceUnavailableWorldLink(requested: string | null, actual?: string | null): void {
+  if (!requested || requested === 'default' || !actual || requested === actual || !window.history?.replaceState) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set('world', actual);
+  url.searchParams.delete('site');
+  url.searchParams.delete('ring');
+  window.history.replaceState(window.history.state, '', url);
+}
+
 export function offlineWorldHref(slug: OfflineWorldSlug, currentHref?: string): string {
+  const target = resolveOfflineWorldSlug(slug);
   const base = currentHref
     ?? (typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://entropydrop.com/space/offline/');
   try {
     const url = new URL(base);
-    url.searchParams.set('world', slug);
+    url.searchParams.set('world', target);
     url.searchParams.delete('tutorial');
+    url.searchParams.delete('site');
+    url.searchParams.delete('ring');
     url.searchParams.delete('token');
     url.searchParams.delete('panel');
     url.searchParams.delete('sso_attempted');
     url.hash = '';
     return url.href;
   } catch {
-    return `?world=${encodeURIComponent(slug)}`;
+    return `?world=${encodeURIComponent(target)}`;
   }
 }
 

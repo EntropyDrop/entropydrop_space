@@ -342,6 +342,7 @@ export class PlayerPhysics {
     // -----------------------------------------------------------------------
     // 2. Move & Resolve Horizontal (X)
     // -----------------------------------------------------------------------
+    const stepLimit = this.position.y + (this.world.terrainStepHeight ?? 0);
     const dx = this.velocity.x * dt;
     const previousXAABB = this.getAABB();
     this.position.x += dx;
@@ -349,7 +350,9 @@ export class PlayerPhysics {
 
     // 2a. World Voxel Collision X
     const blocksX = this.getIntersectingSolidBlocks(this.sweptBounds(previousXAABB, aabb));
-    this.resolveWorldHorizontalCollision(blocksX, 'x', dx);
+    if (blocksX.length && !this.tryTerrainStep(previousXAABB, aabb, stepLimit, nearbyContraptions, { contacts: blocksX })) {
+      this.resolveWorldHorizontalCollision(blocksX, 'x', dx);
+    }
 
     // 2b. Swept cell collision catches a face even when one frame crosses the
     // entire cell, preventing tunnelling at high relative speed.
@@ -366,11 +369,15 @@ export class PlayerPhysics {
 
     // 3a. World Voxel Collision Z
     const blocksZ = this.getIntersectingSolidBlocks(this.sweptBounds(previousZAABB, aabb));
-    this.resolveWorldHorizontalCollision(blocksZ, 'z', dz);
+    if (blocksZ.length && !this.tryTerrainStep(previousZAABB, aabb, stepLimit, nearbyContraptions, { contacts: blocksZ })) {
+      this.resolveWorldHorizontalCollision(blocksZ, 'z', dz);
+    }
 
     // 3b. Contraption Collision Z
     this.resolveContraptionHorizontalSweep(this.getContraptionCollisionBoxes(nearbyContraptions,
       this.sweptBounds(previousZAABB, this.getAABB())), 'z', dz, previousZAABB);
+
+    if (this.world.terrainStepHeight) this.settleTerrainStep(nearbyContraptions);
 
     // Recover moving-entity contacts. Side penetration still resolves only in
     // X/Z; riding and a real upward face crossing are separate from auto-step.
@@ -686,6 +693,74 @@ export class PlayerPhysics {
     }
     this.velocity.y = 0;
     return true;
+  }
+
+  /** Called only for a blocked horizontal walk after resolving gravity.
+   * Both solvers share a single height allowance across the X and Z sweeps.
+   * Require a supporting tread at the destination and clear headroom over
+   * the entire move. Moving objects are never used as steps. */
+  protected tryTerrainStep(
+    from: CollisionBounds, to: CollisionBounds, limit: number,
+    entities: Contraption[],
+    { skin = 0, inset = 0, contacts }: { skin?: number; inset?: number; contacts?: SolidBlock[] },
+  ): boolean {
+    if (limit <= from.minY || !this.isOnGround || this.isFlying || this.ridingContraption || this.velocity.y > 0) {
+      return false;
+    }
+    const path = this.sweptBounds(from, to);
+    // A Rapier sweep permits a sub-millimetre graze in its perpendicular
+    // axes. Use its same footprint to detect existing penetration. Keep
+    // the full swept width for checking clearance and the final tread.
+    const initial = inset ? {
+      ...from, minX: from.minX + inset, maxX: from.maxX - inset,
+      minZ: from.minZ + inset, maxZ: from.maxZ - inset,
+    } : from;
+    let top = from.minY;
+    let support = false;
+    for (const cell of contacts ?? this.getIntersectingSolidBlocks(path)) {
+      const box = this.getBlockAABB(cell);
+      if (box.maxY <= from.minY + COLLISION_EPSILON) continue;
+      if (box.maxY > limit + COLLISION_EPSILON || 'sizeY' in cell || this.aabbIntersects(initial, box)) return false;
+      if (box.maxY > top) {
+        top = box.maxY;
+        support = false;
+      }
+      if (box.maxY === top && this.aabbIntersects(to, box)) support = true;
+    }
+    if (!support) return false;
+    const maxY = path.maxY + (top + skin - from.minY);
+    if (this.getIntersectingSolidBlocks({ ...path, minY: path.maxY, maxY }).length) return false;
+    if (entities.length) {
+      const volume = { ...path, maxY };
+      if (this.getContraptionCollisionBoxes(entities, volume).some(box => this.aabbIntersects(volume, box))) return false;
+    }
+    this.position.y = top + skin;
+    return true;
+  }
+
+  /** Keep a descending walk grounded across narrow treads. Otherwise the
+   * next diagonal riser can block a player during the short free fall.
+   * A real drop, a jump or a moving surface must keep ordinary gravity. */
+  protected settleTerrainStep(entities: Contraption[], skin = 0, inset = 0) {
+    const limit = this.world.terrainStepHeight ?? 0;
+    if (!limit || !this.isOnGround || this.isFlying || this.ridingContraption || this.velocity.y > 0
+      || (!this.velocity.x && !this.velocity.z)) return;
+    const from = this.getAABB();
+    const band = {
+      minX: from.minX + inset, maxX: from.maxX - inset,
+      minZ: from.minZ + inset, maxZ: from.maxZ - inset,
+      minY: from.minY - limit - skin - 2 * COLLISION_EPSILON, maxY: from.minY + 2 * COLLISION_EPSILON,
+    };
+    let top = -Infinity;
+    for (const cell of this.getIntersectingSolidBlocks(band)) {
+      if ('sizeY' in cell) return;
+      top = Math.max(top, this.getBlockAABB(cell).maxY);
+    }
+    const drop = from.minY - (top + skin);
+    if (drop <= COLLISION_EPSILON || drop > limit + COLLISION_EPSILON) return;
+    if (entities.length && this.getContraptionCollisionBoxes(entities, band)
+      .some(box => this.aabbIntersects(band, box))) return;
+    this.position.y = top + skin;
   }
 
   resolveWorldHorizontalCollision(blocks: SolidBlock[], axis: 'x' | 'z', delta: number) {

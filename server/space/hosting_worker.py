@@ -843,7 +843,8 @@ async def main():
         initialize_core_pool(db)
         db.commit()
         worlds = db.query(models.SpaceWorld.id).filter(
-            models.SpaceWorld.status == 1, models.SpaceWorld.id.in_([str(uuid.UUID(s.strip())) for s in requested])
+            models.SpaceWorld.status == 1, models.SpaceWorld.has_active_terrain(),
+            models.SpaceWorld.id.in_([str(uuid.UUID(s.strip())) for s in requested]),
         )
         # The local profile has one worker for the whole catalog. Preserve the
         # existing per-worker world bound for the other deployments.

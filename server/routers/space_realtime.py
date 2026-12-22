@@ -419,7 +419,9 @@ def _authenticate_realtime_ticket(ticket: str) -> RealtimeIdentity:
     db = SessionLocal()
     try:
         user = db.query(models.User).filter(models.User.id == payload["sub"]).first()
-        world = db.query(models.SpaceWorld).filter(models.SpaceWorld.id == payload["world_id"]).first()
+        world = db.query(models.SpaceWorld).filter(
+            models.SpaceWorld.id == payload["world_id"], models.SpaceWorld.has_active_terrain(),
+        ).first()
         profile = db.query(models.SpaceWorldPlayerProfile).filter(
             models.SpaceWorldPlayerProfile.world_id == payload["world_id"],
             models.SpaceWorldPlayerProfile.user_id == payload["sub"],

@@ -269,7 +269,9 @@ def _require_world_membership(
 ) -> models.SpaceWorld:
     # Only mutations serialize with hosted simulation commits. Reads must not
     # queue behind unrelated writes to the world's control-plane row.
-    query = db.query(models.SpaceWorld).filter(models.SpaceWorld.id == world_id)
+    query = db.query(models.SpaceWorld).filter(
+        models.SpaceWorld.id == world_id, models.SpaceWorld.has_active_terrain(),
+    )
     if for_update:
         query = query.with_for_update()
     world = query.first()

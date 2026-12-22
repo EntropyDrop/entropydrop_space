@@ -593,7 +593,7 @@ def _generate_next_surface_zone() -> bool:
     db = SessionLocal()
     try:
         worlds = [SurfaceWorld.capture(world) for world in db.query(models.SpaceWorld).filter(
-            models.SpaceWorld.status == 1
+            models.SpaceWorld.status == 1, models.SpaceWorld.has_active_terrain(),
         ).all()]
         for world in worlds:
             leased = set(db.query(models.SpaceSurfaceGenerationLease.zone_x, models.SpaceSurfaceGenerationLease.zone_z).filter(

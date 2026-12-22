@@ -4,6 +4,7 @@ import { MICRO_DIVISIONS } from '@entropydrop/space-engine/voxel/MicroGrid.ts';
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
 import { ATOMS_WATER, sampleAtomsTerrain } from '@entropydrop/space-engine/worldgen/atoms/AtomsWorld.ts';
+import { TERRAIN_GENERATOR_ASTRA, astraHeight, astraCover } from '@entropydrop/space-engine/worldgen/astra63/AstraTerrain.ts';
 import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
 import { ATOMIC_SNOW, ATOMIC_WATER, getAtomicWorld } from '@entropydrop/space-engine/worldgen/atomic/AtomicPlan.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveGenerator.ts';
@@ -42,7 +43,12 @@ export function installSkyweaveOverview(seed: number, resident: ReadonlySet<stri
         const wx = zoneX * ZONE_WIDTH + (x + 0.5) * SAMPLE_SIZE - TORUS_SPAWN_X;
         const wz = zoneZ * ZONE_WIDTH + (z + 0.5) * SAMPLE_SIZE - TORUS_SPAWN_Z;
         const index = x * SAMPLES + z;
-        if (atomic) {
+        if (version === TERRAIN_GENERATOR_ASTRA) {
+          const h = Math.round(astraHeight(wx,wz,seed));
+          heightsMicro[index] = h * MICRO_DIVISIONS;
+          const rgb = astraCover(wx,wz,h,0,seed);
+          colors.set([rgb >>> 16, rgb >>> 8 & 255, rgb & 255],index*3);
+        } else if (atomic) {
           const ground = atomic.sampleGround(wx, wz);
           const height = Math.round(ground.h);
           heightsMicro[index] = (Math.max(ATOMIC_WATER, height) + 1) * MICRO_DIVISIONS;
