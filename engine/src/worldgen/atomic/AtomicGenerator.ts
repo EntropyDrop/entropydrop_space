@@ -7,6 +7,13 @@ import { rasterizeAtomic, type AtomicConfig } from './AtomicRaster.ts';
 
 /** Atomic: sunlit Soviet retro-futurist alpine naukograds linked by a planned road network. */
 export const TERRAIN_GENERATOR_ATOMIC = 16;
+export const TERRAIN_GENERATOR_ATOMIC_TRANSIT = 19;
+
+export function atomicLayoutForVersion(version: number | undefined) {
+  if (version === TERRAIN_GENERATOR_ATOMIC) return 'classic';
+  if (version === TERRAIN_GENERATOR_ATOMIC_TRANSIT) return 'transit';
+  return undefined;
+}
 
 const TILE_CHUNKS = 2;
 const TILE_WIDTH = TILE_CHUNKS * CHUNK_SIZE_X;

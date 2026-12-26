@@ -1,6 +1,6 @@
 import {
   mainSiteUrl,
-  OFFLINE_WORLD_CHOICES,
+  offlineWorldChoices,
   offlineWorldHref,
   onlinePanelSettingsTab,
   resolveOfflineWorldSlug,
@@ -383,7 +383,7 @@ export function GlobalSettingsModal() {
                       <span className="settings-desc">No login required. Terrain edits, entities, and backpack data stay local to this browser and completely isolated from Space Online.</span>
                     </div>
                     <div className="settings-segmented-control" id="setting-offline-world-group">
-                      {OFFLINE_WORLD_CHOICES.map(choice => (
+                      {offlineWorldChoices().map(choice => (
                         <button
                           key={choice.slug}
                           type="button"

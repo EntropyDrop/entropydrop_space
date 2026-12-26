@@ -1,17 +1,21 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Chunk } from '../src/voxel/Chunk.ts';
 import {
   isEmissiveVoxelMaterial, isMetalVoxelMaterial, isTranslucentVoxelMaterial, VoxelMaterialIds,
 } from '../src/voxel/VoxelMaterials.ts';
 import { TORUS_CHUNKS_X, TORUS_CHUNKS_Z } from '../src/torus/TorusWorld.ts';
-import { TerrainGenerator, TERRAIN_GENERATOR_ATOMIC } from '../src/worldgen/TerrainGenerator.ts';
+import { TerrainGenerator, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT } from '../src/worldgen/TerrainGenerator.ts';
 import { buildAtomicConfig } from '../src/worldgen/atomic/AtomicGenerator.ts';
 import { rasterizeAtomic } from '../src/worldgen/atomic/AtomicRaster.ts';
 import {
-  ATOMIC_D, ATOMIC_W, ATOMIC_WATER, BUILD, LANDMARK, MODE_TUNNEL, getAtomicWorld, wrapAtomicX, wrapAtomicZ,
+  ATOMIC_D, ATOMIC_W, ATOMIC_WATER, BUILD, LANDMARK, MODE_TUNNEL, PROP, getAtomicWorld, wrapAtomicX, wrapAtomicZ,
 } from '../src/worldgen/atomic/AtomicPlan.ts';
 import { planDeckTraffic, planSpanTrains } from '../src/worldgen/atomic/AtomicVehicles.ts';
+import { createCanvas } from '../src/worldgen/atomic/AtomicCanvas.ts';
+import { drawBuilding } from '../src/worldgen/atomic/AtomicArchitecture.ts';
+import { planDeckLife } from '../src/worldgen/atomic/AtomicStreetLife.ts';
 
 const SEED = 42;
 type Raster = ReturnType<typeof rasterizeAtomic>;
@@ -94,6 +98,11 @@ test('Atomic tiles agree voxel-for-voxel across interior and wrapped seams', () 
     [8176, 112, -8176, 112],
     [-208, 1008, -208, -1008],
     [8176, 1008, -8176, -1008],
+    // Wrapped plazas, gardens and greenhouses contain sub-cell decoration.
+    [-3536, 1008, -3536, -1008],
+    [208, 1008, 208, -1008],
+    [8176, 496, -8176, 496],
+    [4432, 1008, 4432, -1008], // Five-block quay masonry pattern.
     [sx, sz, sx + 32, sz],
   ];
   for (const [ax, az, bx, bz] of pairs) {
@@ -101,6 +110,48 @@ test('Atomic tiles agree voxel-for-voxel across interior and wrapped seams', () 
     assert.ok(compared > 20000, `expected an overlap for ${ax},${az} / ${bx},${bz}`);
     assert.equal(differ, 0, `tiles ${ax},${az} and ${bx},${bz} disagree in ${differ} of ${compared} cells`);
   }
+});
+
+test('v16 station and town voxels survive loading a transit world with the same seed', () => {
+  const original = new TerrainGenerator(SEED, TERRAIN_GENERATOR_ATOMIC);
+  const transit = new TerrainGenerator(SEED, TERRAIN_GENERATOR_ATOMIC_TRANSIT);
+  assert.equal(original.version, 16);
+  assert.equal(transit.version, 19);
+  // Solid interiors, materials and packed detail bricks from 53fdafb.
+  const digest = (generator: TerrainGenerator, z: number) => {
+    const chunk = new Chunk(489, z, null);
+    generator.generateChunk(chunk);
+    assert.ok(chunk.terrainDetailBricks);
+    return createHash('sha256').update(chunk.blocks).update(chunk.colors).update(chunk.materials)
+      .update(chunk.terrainDetails).update(chunk.terrainDetailBricks).digest('hex');
+  };
+  for (const [z, expected] of [
+    [58, '48eb6bea7c90a7db6720c1f847f3444d122a1ca2d49016aef4e92dbdb8a29ff7'],
+    [63, '22fc43207ea668b4eec2b636cf344c195fc19988398c28a23ab58019acfb8252'],
+  ] as const) {
+    assert.notEqual(digest(transit, z), expected);
+    assert.equal(digest(original, z), expected);
+  }
+});
+
+test('arcades keep their street frontage when a rail cut adds a fragment suffix', () => {
+  const arc = getAtomicWorld(SEED).nodePlan(0, 0).buildings.find(b => b.id === 'arc:0:0:2:3:0:0');
+  assert.ok(arc);
+  assert.equal(arc.streetOnOutside, true);
+  const render = (b: typeof arc) => {
+    const x = Math.floor(b.minX) - 4, z = Math.floor(b.minZ) - 4;
+    const c = createCanvas(SEED, x, z, Math.ceil(b.maxX) - x + 4, Math.ceil(b.maxZ) - z + 4, 256, true, () => b.base);
+    c.tmap.fill(b.base);
+    drawBuilding(c, b);
+    return c;
+  };
+  const split = render(arc);
+  const parent = render({ ...arc, id: 'arc:0:0:2:3:0' });
+  assert.deepEqual(split.palette, parent.palette);
+  assert.deepEqual(split.cells, parent.cells);
+  assert.deepEqual(split.mBricks, parent.mBricks);
+  const reversed = render({ ...arc, streetOnOutside: false });
+  assert.ok(split.cells.some((id, index) => id !== reversed.cells[index]), 'the test block has street-facing shops');
 });
 
 test('Atomic trunk roads connect settlements at grade with bounded grades and separated crossings', () => {
@@ -284,4 +335,73 @@ test('Atomic generates road traffic, monorail trains, lakeside parks, kolkhoz fa
   assert.ok(barns >= 1 && silos >= 2, `expected kolkhoz farmsteads, got ${barns} barns, ${silos} silos, ${greenhouses} greenhouses`);
   assert.ok(telescopes >= 2, `expected rural radio telescopes, got ${telescopes}`);
   assert.ok(highrises >= 2, `expected Stalinist high-rises, got ${highrises}`);
+});
+
+test('Atomic monorail forms continuous lines with through-stations, interchanges and smooth bounded geometry', () => {
+  const world = getAtomicWorld(SEED);
+  let towns = 0, served = 0, interchanges = 0, links = 0;
+  for (let i = 0; i < 32; i++) for (let j = 0; j < 4; j++) {
+    if (!world.monorailAt(i, j)) continue;
+    towns++;
+    const ew = world.hasEWSpan(i, j), ns = world.hasNSSpan(i, j);
+    if (ew || ns) served++;
+    if (ew && ns) {
+      interchanges++;
+      // North-south platforms are stacked a full level above the east-west line.
+      assert.ok(world.station(1, i, j).y >= world.station(0, i, j).y + 10, `interchange ${i},${j} is not two-level`);
+    }
+    for (const sp of [world.span(i, j), world.spanNS(i, j)]) {
+      if (!sp) continue;
+      links++;
+      const p = sp.pts, n = p.length;
+      // Through-running: the next span of the line starts at this span's end station, same direction.
+      const out = world.spanNeighbours(sp).outbound;
+      if (out) {
+        const a = sp.stations[1], b = out.stations[0];
+        assert.ok(Math.hypot(a.x - b.x, a.z - b.z) < 1e-6 && Math.abs(a.tx - b.tx) < 1e-9 && Math.abs(a.tz - b.tz) < 1e-9, `${sp.id} -> ${out.id} breaks the line`);
+      }
+      // Level, straight platforms at both ends.
+      for (const [k, st] of [[0, sp.stations[0]], [n - 1, sp.stations[1]]] as const) {
+        assert.ok(Math.hypot(p[k].x - st.x, p[k].z - st.z) < 0.6, `${sp.id} misses its station`);
+        assert.equal(p[k].h, st.y);
+      }
+      for (let k = 1; k < n; k++) {
+        const g = Math.abs(p[k].h - p[k - 1].h) / (p[k].s - p[k - 1].s);
+        assert.ok(g < 0.06, `${sp.id} too steep at ${k}: ${g}`);
+      }
+      // No kinks: the heading turns by less than 4 m / 50 m over every 4 m.
+      for (let k = 2; k + 2 < n; k++) {
+        const a1 = Math.atan2(p[k].z - p[k - 2].z, p[k].x - p[k - 2].x), a2 = Math.atan2(p[k + 2].z - p[k].z, p[k + 2].x - p[k].x);
+        let d = Math.abs(a2 - a1);
+        if (d > Math.PI) d = Math.PI * 2 - d;
+        assert.ok(d < 4 / 50, `${sp.id} kinks at ${k}/${n}: ${d}`);
+      }
+    }
+  }
+  assert.ok(served >= towns * 0.85, `monorail serves only ${served}/${towns} towns`);
+  assert.ok(interchanges >= 4, `expected interchange stations, got ${interchanges}`);
+  assert.ok(links >= 35, `expected a monorail network, got ${links} links`);
+});
+
+test('Atomic towns are dressed with street life, courtyard yards and entry steles', () => {
+  const world = getAtomicWorld(SEED);
+  let people = 0, stops = 0, signals = 0;
+  for (const d of world.nodePlan(0, 0).decks) {
+    const life = planDeckLife(d, SEED);
+    people += life.people.length; stops += life.stops.length; signals += life.signals.length;
+    // Deterministic per deck.
+    assert.equal(planDeckLife({ ...d }, SEED).people.length, life.people.length);
+  }
+  assert.ok(people >= 200 && stops >= 6 && signals >= 20, `spawn town street life: ${people} people, ${stops} stops, ${signals} signals`);
+  const kinds = [0, 0, 0, 0];
+  for (let i = 0; i < 32; i++) for (let j = 0; j < 4; j++) {
+    if (world.node(i, j).kind !== 'town') continue;
+    for (const o of world.nodePlan(i, j).props) kinds[o.kind]++;
+  }
+  assert.ok(kinds[PROP.PLAYGROUND] >= 60 && kinds[PROP.COURT] >= 15 && kinds[PROP.LAUNDRY] >= 60, `yards ${kinds.join('/')}`);
+  assert.ok(kinds[PROP.STELE] >= 80, `entry steles ${kinds[PROP.STELE]}`);
+  // Wrapped copies of a town plan carry translated props.
+  const a = world.nodePlan(5, 0), b = world.nodePlan(5 - 32, 0 - 4);
+  assert.equal(a.props.length, b.props.length);
+  if (a.props.length) assert.ok(Math.abs(a.props[0].x - ATOMIC_W - b.props[0].x) < 1e-6 && Math.abs(a.props[0].z - ATOMIC_D - b.props[0].z) < 1e-6);
 });

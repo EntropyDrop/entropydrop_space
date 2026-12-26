@@ -14,10 +14,12 @@ import { generateMixedChunk, TERRAIN_GENERATOR_MIXED } from './terrain-lab/Mixed
 import { AtomsGenerator, TERRAIN_GENERATOR_ATOMS } from './atoms/AtomsGenerator.ts';
 import { TERRAIN_GENERATOR_ASTRA, astraHeight } from './astra63/AstraTerrain.ts';
 import { rasterizeAstra } from './astra63/AstraRaster.ts';
-import { AtomicGenerator, TERRAIN_GENERATOR_ATOMIC } from './atomic/AtomicGenerator.ts';
+import { rasterizeAtomic, rasterizeAtomicV16 } from './atomic/AtomicRaster.ts';
+import { AtomicGenerator, atomicLayoutForVersion, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT } from './atomic/AtomicGenerator.ts';
 import { SkyweaveGenerator, TERRAIN_GENERATOR_SKYWEAVE } from './skyweave/SkyweaveGenerator.ts';
 import { generateTutorialChunk, TERRAIN_GENERATOR_TUTORIAL, TUTORIAL_GROUND_HEIGHT } from './TutorialGenerator.ts';
-export { TERRAIN_GENERATOR_ASTRA, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
+export { atomicLayoutForVersion, TERRAIN_GENERATOR_ASTRA, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT,
+  TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_SKYWEAVE };
 import { generateTerrainLabChunk, TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON,
   TERRAIN_GENERATOR_ASTRAL_FOUNDRY, TERRAIN_GENERATOR_BRUTALIST_DUSK } from './terrain-lab/TerrainLabGenerator.ts';
 export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
@@ -26,6 +28,7 @@ export { TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERR
 export const TERRAIN_GENERATOR_NATURE = 1;
 export const TERRAIN_GENERATOR_COPPER_METROPOLIS = 2;
 export const TERRAIN_GENERATOR_AETHER_ARCHIPELAGO = 3;
+export const TERRAIN_GENERATOR_AETHER_CITADELS = 18;
 
 const TERRAIN_COLORS = {
   deep: 0x66707d,
@@ -65,17 +68,18 @@ export class TerrainGenerator {
 
   constructor(seed = 42, version = TERRAIN_GENERATOR_NATURE) {
     this.seed = Number.isFinite(Number(seed)) ? Math.floor(Number(seed)) : 42;
-    this.version = [TERRAIN_GENERATOR_COPPER_METROPOLIS, TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
+    this.version = [TERRAIN_GENERATOR_COPPER_METROPOLIS, TERRAIN_GENERATOR_AETHER_ARCHIPELAGO, TERRAIN_GENERATOR_AETHER_CITADELS,
       TERRAIN_GENERATOR_COLOSSUS_HARBOR, TERRAIN_GENERATOR_TITAN_CANYON, TERRAIN_GENERATOR_ASTRAL_FOUNDRY,
       TERRAIN_GENERATOR_BRUTALIST_DUSK, TERRAIN_GENERATOR_MIXED, TERRAIN_GENERATOR_TUTORIAL, TERRAIN_GENERATOR_MATCHED,
-      TERRAIN_GENERATOR_SKYWEAVE, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ASTRA, 11, 12, 13].includes(version)
+      TERRAIN_GENERATOR_SKYWEAVE, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT, TERRAIN_GENERATOR_ASTRA, 11, 12, 13].includes(version)
       ? version
       : TERRAIN_GENERATOR_NATURE;
     // Versions 11–13 are bounded standard-cell fixtures for the native torus comparison.
     if (this.version >= 11 && this.version <= 13) this.comparisonGenerator = new TerrainGenerator(this.seed, this.version - 10);
     if (this.version === TERRAIN_GENERATOR_SKYWEAVE) this.skyweaveGenerator = new SkyweaveGenerator(this.seed);
     if (this.version === TERRAIN_GENERATOR_ATOMS) this.atomsGenerator = new AtomsGenerator(this.seed);
-    if (this.version === TERRAIN_GENERATOR_ATOMIC) this.atomicGenerator = new AtomicGenerator(this.seed);
+    const atomicLayout = atomicLayoutForVersion(this.version);
+    if (atomicLayout) this.atomicGenerator = new AtomicGenerator(this.seed, atomicLayout === 'classic' ? rasterizeAtomicV16 : rasterizeAtomic);
     if (this.version === TERRAIN_GENERATOR_ASTRA) this.atomicGenerator = new AtomicGenerator(this.seed, rasterizeAstra);
     let state = this.seed;
     const random = () => {
@@ -157,12 +161,13 @@ export class TerrainGenerator {
       chunk.terrainDetails = generateMixedChunk(chunk, this.seed, includeDetails);
       return chunk.terrainDetails;
     }
-    if (this.version >= TERRAIN_GENERATOR_COLOSSUS_HARBOR) {
-      chunk.terrainDetails = generateTerrainLabChunk(chunk, this.seed, this.version, includeDetails);
+    if (this.version === TERRAIN_GENERATOR_AETHER_ARCHIPELAGO || this.version === TERRAIN_GENERATOR_AETHER_CITADELS) {
+      const layout = this.version === TERRAIN_GENERATOR_AETHER_CITADELS ? 'citadels' : 'classic';
+      chunk.terrainDetails = generateAetherArchipelagoChunk(chunk, this.seed, includeDetails, { layout });
       return chunk.terrainDetails;
     }
-    if (this.version === TERRAIN_GENERATOR_AETHER_ARCHIPELAGO) {
-      chunk.terrainDetails = generateAetherArchipelagoChunk(chunk, this.seed, includeDetails);
+    if (this.version >= TERRAIN_GENERATOR_COLOSSUS_HARBOR) {
+      chunk.terrainDetails = generateTerrainLabChunk(chunk, this.seed, this.version, includeDetails);
       return chunk.terrainDetails;
     }
     if (this.version === TERRAIN_GENERATOR_COPPER_METROPOLIS) {

@@ -10,6 +10,9 @@ import {
   type SpaceStorage,
 } from '../engine/storage/BrowserStorage.ts';
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+import {
+  TERRAIN_GENERATOR_AETHER_CITADELS, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT,
+} from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import { createLocalDistantTerrainRemote } from './LocalDistantTerrain.ts';
 import { onlineSpaceUrl, replaceUnavailableWorldLink, resolveOfflineWorldSlug, type OfflineWorldSlug } from './SpaceSiteLinks.ts';
 
@@ -17,6 +20,9 @@ const WORLDS = {
   'aether-archipelago': { name: 'Aether Archipelago', seed: 42, version: 3, x: 819250, y: 18000, z: 102450 },
   nature: { name: 'Nature', seed: 42, version: 1, x: 537760, y: 1800, z: 82130 },
   'copper-metropolis': { name: 'Copper Metropolis', seed: 20260922, version: 2, x: 820000, y: 12800, z: 103200 },
+  atomic: { name: 'Atomic', seed: 42, version: TERRAIN_GENERATOR_ATOMIC, x: 819250, y: 4200, z: 102450 },
+  'aether-citadels': { name: 'Aether Citadels', seed: 42, version: TERRAIN_GENERATOR_AETHER_CITADELS, x: 819250, y: 18000, z: 102450 },
+  'atomic-transit': { name: 'Atomic Transit', seed: 42, version: TERRAIN_GENERATOR_ATOMIC_TRANSIT, x: 819250, y: 4200, z: 102450 },
 } as const satisfies Record<OfflineWorldSlug, { name: string; seed: number; version: number; x: number; y: number; z: number }>;
 
 function validPosition(value: any): value is PlayerPositionPayload {
@@ -28,8 +34,12 @@ function validPosition(value: any): value is PlayerPositionPayload {
 }
 
 /** Local world IDs and saves are separate from every server-authoritative world. */
-export function createOfflineSession(storage: SpaceStorage | null, requestedWorld?: string | null): ReadySpaceSession {
-  const slug = resolveOfflineWorldSlug(requestedWorld);
+export function createOfflineSession(
+  storage: SpaceStorage | null,
+  requestedWorld?: string | null,
+  options?: { includeDevWorlds?: boolean },
+): ReadySpaceSession {
+  const slug = resolveOfflineWorldSlug(requestedWorld, options);
   const world = WORLDS[slug];
   const id = `offline-${slug}-v${world.version}`;
   const positionKey = `space.offline.position.${id}`;

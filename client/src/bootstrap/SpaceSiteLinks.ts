@@ -7,10 +7,34 @@ export const OFFLINE_WORLD_CHOICES = [
   { slug: 'copper-metropolis', name: 'Copper Metropolis' },
 ] as const;
 
-export type OfflineWorldSlug = typeof OFFLINE_WORLD_CHOICES[number]['slug'];
+export const DEV_OFFLINE_WORLD_CHOICES = [
+  { slug: 'atomic', name: 'Atomic' },
+  { slug: 'aether-citadels', name: 'Aether Citadels' },
+  { slug: 'atomic-transit', name: 'Atomic Transit' },
+] as const;
 
-export function resolveOfflineWorldSlug(requested?: string | null): OfflineWorldSlug {
-  return OFFLINE_WORLD_CHOICES.some(world => world.slug === requested)
+export type PublishedOfflineWorldSlug = typeof OFFLINE_WORLD_CHOICES[number]['slug'];
+export type DevOfflineWorldSlug = typeof DEV_OFFLINE_WORLD_CHOICES[number]['slug'];
+export type OfflineWorldSlug = PublishedOfflineWorldSlug | DevOfflineWorldSlug;
+
+export function allowDevOfflineWorlds(loc?: Pick<Location, 'hostname'>): boolean {
+  if (!import.meta.env?.DEV) return false;
+  const hostname = loc?.hostname ?? (typeof window !== 'undefined' ? window.location?.hostname : '');
+  return ['localhost', '127.0.0.1', '[::1]'].includes(hostname || '');
+}
+
+export function offlineWorldChoices(
+  includeDev = allowDevOfflineWorlds(),
+): ReadonlyArray<{ readonly slug: OfflineWorldSlug; readonly name: string }> {
+  return includeDev ? [...OFFLINE_WORLD_CHOICES, ...DEV_OFFLINE_WORLD_CHOICES] : OFFLINE_WORLD_CHOICES;
+}
+
+export function resolveOfflineWorldSlug(
+  requested?: string | null,
+  options?: { includeDevWorlds?: boolean },
+): OfflineWorldSlug {
+  const choices = offlineWorldChoices(options?.includeDevWorlds ?? allowDevOfflineWorlds());
+  return choices.some(world => world.slug === requested)
     ? requested as OfflineWorldSlug
     : 'aether-archipelago';
 }
@@ -25,8 +49,12 @@ export function replaceUnavailableWorldLink(requested: string | null, actual?: s
   window.history.replaceState(window.history.state, '', url);
 }
 
-export function offlineWorldHref(slug: OfflineWorldSlug, currentHref?: string): string {
-  const target = resolveOfflineWorldSlug(slug);
+export function offlineWorldHref(
+  slug: OfflineWorldSlug,
+  currentHref?: string,
+  options?: { includeDevWorlds?: boolean },
+): string {
+  const target = resolveOfflineWorldSlug(slug, options);
   const base = currentHref
     ?? (typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://entropydrop.com/space/offline/');
   try {

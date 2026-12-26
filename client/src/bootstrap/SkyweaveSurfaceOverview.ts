@@ -5,7 +5,7 @@ import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/Surfac
 import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
 import { ATOMS_WATER, sampleAtomsTerrain } from '@entropydrop/space-engine/worldgen/atoms/AtomsWorld.ts';
 import { TERRAIN_GENERATOR_ASTRA, astraHeight, astraCover } from '@entropydrop/space-engine/worldgen/astra63/AstraTerrain.ts';
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
+import { atomicLayoutForVersion } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
 import { ATOMIC_SNOW, ATOMIC_WATER, getAtomicWorld } from '@entropydrop/space-engine/worldgen/atomic/AtomicPlan.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveGenerator.ts';
 import { skyweaveTerrainHeight, WEAVE_CONSTANTS, WEAVE_DEFAULTS } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveInterchange.ts';
@@ -31,7 +31,8 @@ export function installSkyweaveOverview(seed: number, resident: ReadonlySet<stri
   installZone: (snapshot: SurfaceZoneSnapshot) => void,
   version = TERRAIN_GENERATOR_SKYWEAVE) {
   const isAtoms = version === TERRAIN_GENERATOR_ATOMS;
-  const atomic = version === TERRAIN_GENERATOR_ATOMIC ? getAtomicWorld(seed) : null;
+  const layout = atomicLayoutForVersion(version);
+  const atomic = layout ? getAtomicWorld(seed, layout) : null;
   const terrain = { ...WEAVE_DEFAULTS, seed, offsetX: 0, offsetZ: 0,
     sizeX: ZONE_WIDTH, sizeZ: ZONE_WIDTH, sizeY: CHUNK_SIZE_Y, yCutoff: CHUNK_SIZE_Y };
   for (let zoneX = 0; zoneX < TORUS_SIZE_X / ZONE_WIDTH; zoneX++) {

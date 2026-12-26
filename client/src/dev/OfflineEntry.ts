@@ -7,7 +7,9 @@ import { replaceUnavailableWorldLink } from '../bootstrap/SpaceSiteLinks.ts';
 import { installFrameDiagnostics } from './FrameDiagnostics.ts';
 import { MATCHED_SEED, TERRAIN_GENERATOR_MATCHED } from '@entropydrop/space-engine/worldgen/MatchedTerrainSpec.ts';
 import { TERRAIN_GENERATOR_ATOMS } from '@entropydrop/space-engine/worldgen/atoms/AtomsGenerator.ts';
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
+import {
+  TERRAIN_GENERATOR_AETHER_CITADELS, TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMIC_TRANSIT,
+} from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import { TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/skyweave/SkyweaveGenerator.ts';
 import type { PhysicsTrialGame } from './PhysicsVehicleTrial.ts';
 
@@ -44,21 +46,23 @@ export function offlineSession(world = 'copper-metropolis'): ReadySpaceSession {
       seed: 42, terrain_generator_version: 3 };
     Object.assign(session.player, { start_x_cm: 819250, start_y_cm: 18000, start_z_cm: 102450 });
   }
-  const labWorlds: Record<string, { name: string; version: number }> = {
+  const labWorlds: Record<string, { name: string; version: number; startY?: number }> = {
     'colossus-harbor': { name: 'Colossus Harbor', version: 4 },
     'titan-canyon': { name: 'Titan Canyon', version: 5 },
     'astral-foundry': { name: 'Astral Foundry', version: 6 },
     'brutalist-dusk': { name: 'Brutalist Dusk', version: 7 },
     'mixed': { name: 'Mixed', version: 8 },
-    'skyweave': { name: 'Skyweave', version: TERRAIN_GENERATOR_SKYWEAVE },
-    'atoms': { name: 'Atoms', version: TERRAIN_GENERATOR_ATOMS },
-    'atomic': { name: 'Atomic', version: TERRAIN_GENERATOR_ATOMIC },
+    'skyweave': { name: 'Skyweave', version: TERRAIN_GENERATOR_SKYWEAVE, startY: 4800 },
+    'atoms': { name: 'Atoms', version: TERRAIN_GENERATOR_ATOMS, startY: 3000 },
+    'atomic': { name: 'Atomic', version: TERRAIN_GENERATOR_ATOMIC, startY: 4200 },
+    'aether-citadels': { name: 'Aether Citadels', version: TERRAIN_GENERATOR_AETHER_CITADELS, startY: 18000 },
+    'atomic-transit': { name: 'Atomic Transit', version: TERRAIN_GENERATOR_ATOMIC_TRANSIT, startY: 4200 },
   };
   const lab = labWorlds[world];
   if (lab) {
     session.world = { ...session.world, id: `dev-offline-${world}`, slug: world, name: `Offline ${lab.name} (development only)`,
       seed: 42, terrain_generator_version: lab.version };
-    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: world === 'atomic' ? 4200 : world === 'atoms' ? 3000 : world === 'skyweave' ? 4800 : 22000, start_z_cm: 102450 });
+    Object.assign(session.player, { start_x_cm: 819250, start_y_cm: lab.startY ?? 22000, start_z_cm: 102450 });
   }
   if (world === 'matched-blocks') {
     session.world = { ...session.world, id: 'dev-matched-blocks', slug: world, name: 'Matched unit blocks (development only)',

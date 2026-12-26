@@ -7,9 +7,11 @@ import {
   type LocalDistantWorkerLike,
 } from '../src/bootstrap/LocalDistantTerrain.ts';
 import type { SurfaceByteCache } from '../src/bootstrap/SurfaceDiskCache.ts';
+import { isLocalOfflineRoute } from '../src/bootstrap/SpaceFeatures.ts';
 import {
   isSiteHostedOfflineLocation,
   OFFLINE_WORLD_CHOICES,
+  offlineWorldChoices,
   offlineWorldHref,
   onlineSpaceUrl,
   replaceUnavailableWorldLink,
@@ -43,8 +45,102 @@ test('offline distribution includes three deterministic worlds without credentia
     assert.equal(session.player.is_admin, false);
     assert.equal(session.skin_object_url, session.player.skin_url);
   }
-  for (const world of [undefined, 'default', 'unknown', '__proto__']) {
+  for (const world of [undefined, 'default', 'unknown', 'atomic', '__proto__']) {
     assert.equal(createOfflineSession(null, world).world.slug, 'aether-archipelago');
+  }
+});
+
+test('development offline route enables atomic without exposing it in production', async () => {
+  assert.equal(isLocalOfflineRoute({ hostname: 'localhost', pathname: '/space/offline/' }), true);
+  assert.equal(isLocalOfflineRoute({ hostname: '127.0.0.1', pathname: '/space/offline' }), true);
+  assert.equal(isLocalOfflineRoute({ hostname: 'localhost', pathname: '/space/app/' }), false);
+  assert.equal(isLocalOfflineRoute({ hostname: 'entropydrop.com', pathname: '/space/offline/' }), false);
+
+  assert.equal(resolveOfflineWorldSlug('atomic'), 'aether-archipelago');
+  assert.equal(resolveOfflineWorldSlug('atomic', { includeDevWorlds: true }), 'atomic');
+  assert.deepEqual(
+    offlineWorldChoices(true).map(item => item.slug),
+    ['aether-archipelago', 'nature', 'copper-metropolis', 'atomic', 'aether-citadels', 'atomic-transit'],
+  );
+  assert.equal(
+    offlineWorldHref('atomic', 'http://localhost:5173/space/offline/?world=nature', { includeDevWorlds: true }),
+    'http://localhost:5173/space/offline/?world=atomic',
+  );
+  assert.equal(
+    offlineWorldHref('atomic', 'https://entropydrop.com/space/offline/?world=nature'),
+    'https://entropydrop.com/space/offline/?world=aether-archipelago',
+  );
+
+  const storage = storageFixture();
+  const session = createOfflineSession(storage, 'atomic', { includeDevWorlds: true });
+  assert.equal(session.world.id, 'offline-atomic-v16');
+  assert.equal(session.world.slug, 'atomic');
+  assert.equal(session.world.seed, 42);
+  assert.equal(session.world.terrain_generator_version, 16);
+  assert.equal(session.player.start_x_cm, 819250);
+  assert.equal(session.player.start_y_cm, 4200);
+  assert.equal(session.player.start_z_cm, 102450);
+  assert.equal(session.player.start_yaw_q15, 16384);
+  assert.equal(session.token, '');
+  await session.player_position_remote.save({ x_cm: 810000, y_cm: 4500, z_cm: 101000, yaw_q15: 0 });
+  assert.equal(createOfflineSession(storage, 'atomic', { includeDevWorlds: true }).player.start_x_cm, 810000);
+});
+
+test('new layouts cannot overwrite old positions, voxel edits or distant manifests', async () => {
+  const dev = { includeDevWorlds: true };
+  const storage = storageFixture();
+  const manifests: string[] = [];
+  const cache: SurfaceByteCache = {
+    async get() { return undefined; }, async put() {}, async remove() {},
+    async getManifest(key) { manifests.push(key); return undefined; },
+  };
+  for (const [slug, version, nextSlug, nextVersion] of [
+    ['aether-archipelago', 3, 'aether-citadels', 18],
+    ['atomic', 16, 'atomic-transit', 19],
+  ] as const) {
+    const worldId = `offline-${slug}-v${version}`;
+    const positionKey = `space.offline.position.${worldId}`, editsKey = `space.world-edits.v3.${worldId}`;
+    const position = JSON.stringify({ x_cm: 820700, y_cm: 7800, z_cm: 102400, yaw_q15: -123 });
+    const edits = JSON.stringify({ version: 3, worldId, standard: [[8207, 77, 1024, 1, 0xabc123]],
+      micro: [[65656, 624, 8192, 0x456789]], pendingBatches: [] });
+    storage.setItem(positionKey, position);
+    storage.setItem(editsKey, edits);
+
+    const next = createOfflineSession(storage, nextSlug, dev);
+    assert.equal(next.world.id, `offline-${nextSlug}-v${nextVersion}`);
+    assert.equal(next.world.terrain_generator_version, nextVersion);
+    assert.equal(next.player.start_x_cm, 819250);
+    assert.equal(resolveOfflineWorldSlug(nextSlug), 'aether-archipelago');
+    const fresh = new WorldEditPersistence({ worldId: next.world.id, storage });
+    assert.equal([...fresh.getStandardEditsForChunk(512, 64)].length, 0);
+    assert.equal([...fresh.getMicroEditsForChunk(512, 64)].length, 0);
+    fresh.recordStandard(8207, 77, 1024, 1, 0x123456);
+    assert.ok(fresh.flush());
+    await next.player_position_remote.save({ x_cm: 12345, y_cm: 9000, z_cm: 65432, yaw_q15: 45 });
+    assert.equal(createOfflineSession(storage, nextSlug, dev).player.start_x_cm, 12345);
+
+    const old = createOfflineSession(storage, slug, dev);
+    assert.equal(old.world.id, worldId);
+    assert.equal(old.world.terrain_generator_version, version);
+    assert.equal(old.player.start_x_cm, 820700);
+    assert.equal(old.player.start_yaw_q15, -123);
+    const restored = new WorldEditPersistence({ worldId: old.world.id, storage });
+    assert.equal([...restored.getStandardEditsForChunk(512, 64)][0].color, 0xabc123);
+    assert.equal([...restored.getMicroEditsForChunk(512, 64)][0].color, 0x456789);
+    assert.equal(storage.getItem(positionKey), position);
+    assert.equal(storage.getItem(editsKey), edits);
+
+    for (const { world } of [old, next]) {
+      const remote = createLocalDistantTerrainRemote(world.seed, world.terrain_generator_version, {
+        byteCache: cache,
+        createWorker: () => ({ onmessage: null, onerror: null, postMessage() {}, terminate() {} }),
+      });
+      await remote.loadAll(() => {}, undefined, {
+        overviewOnly: true, getZoneDemand: () => ({ sampleSize: 64, priority: 0 }),
+      });
+      await remote.clearCache?.();
+    }
+    assert.deepEqual(manifests.slice(-2), [version, nextVersion].map(v => JSON.stringify(['local-distant-v7', 42, v])));
   }
 });
 

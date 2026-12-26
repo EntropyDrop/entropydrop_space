@@ -8,7 +8,7 @@
  */
 
 import {
-  BUILD, LANDMARK, ATOMIC_WATER, mod, clamp, lerp, parkSdf,
+  BUILD, LANDMARK, ATOMIC_WATER, mod, clamp, lerp, parkSdf, hashU, wrapAtomicX, wrapAtomicZ,
   type AtomicBuilding, type AtomicLandmark, type AtomicPark, type AtomicWorld,
 } from './AtomicPlan.ts';
 import {
@@ -95,7 +95,7 @@ export function drawPlaza(c: AtomicCanvas, p: { x: number; z: number; r: number;
 
 /** Formal lakeside park: lawns, symmetric parterres, gravel walks, a stone quay with a white
  * balustrade, a lamp-lit promenade with red flags, benches and clipped tree rows. */
-export function drawPark(c: AtomicCanvas, p: AtomicPark) {
+export function drawPark(c: AtomicCanvas, p: AtomicPark, transit = true) {
   const reach = p.L + p.d + 2;
   if (!c.near(p.x, p.z, reach)) return;
   const P = c.pack;
@@ -149,7 +149,10 @@ export function drawPark(c: AtomicCanvas, p: AtomicPark) {
       const lakeSide = u > p.d - 3;
       if (sd > -1.2 && lakeSide) {
         // Quay wall down below the waterline with a projecting coping stone.
-        for (let yy = Math.max(1, ATOMIC_WATER - 4); yy < y; yy++) c.put(x, yy, z, (yy + x + z) % 5 === 0 ? quayShade : quay);
+        // The five-block pattern does not divide either torus period. Preserve
+        // the original phase only in v16 so old saves retain their colours.
+        const phase = transit ? wrapAtomicX(x) + wrapAtomicZ(z) : x + z;
+        for (let yy = Math.max(1, ATOMIC_WATER - 4); yy < y; yy++) c.put(x, yy, z, (yy + phase) % 5 === 0 ? quayShade : quay);
         c.put(x, y, z, coping);
         continue;
       }
@@ -299,23 +302,137 @@ function footprint(b: AtomicBuilding, inset = 0): Footprint {
 
 const FACES = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 
-export function drawBuilding(c: AtomicCanvas, b: AtomicBuilding) {
+// ---------------------------------------------------------------------------
+// Street life helpers: facade frames, shop fronts, sign lettering
+// ---------------------------------------------------------------------------
+
+const ROLE_STREET = 0, ROLE_YARD = 1, ROLE_SIDE = 2;
+
+/** One wall of a block in its own frame: `a` runs along the wall, `out` points away from it. */
+interface Facade {
+  idx: number;
+  role: number;
+  len: number;
+  wx(a: number, out: number): number;
+  wz(a: number, out: number): number;
+}
+
+interface FacadeLayout { shopML: number; shopN: number; shopS: number; porchPM: number; porchN: number; porchS: number }
+
+/** Shop types: sign board, awning stripe, awning ground, lettering. */
+const SHOPS = [
+  { sign: 0xe9b93a, aw: 0xd9902e, alt: 0xf6efe0, text: 0x8f1b1b }, // bakery
+  { sign: 0x2f8f5a, aw: 0x3f9a5a, alt: 0xf4f1e6, text: 0xffffff }, // pharmacy
+  { sign: 0xb8262a, aw: 0xc0282a, alt: 0xf4f1e6, text: 0xf3d98a }, // gastronom
+  { sign: 0x2f5d9a, aw: 0x3a6fb0, alt: 0xeef2f6, text: 0xffffff }, // books
+  { sign: 0xf1ede2, aw: 0x5a8fc8, alt: 0xffffff, text: 0x2f5d9a }, // milk
+  { sign: 0xd46f2a, aw: 0xe08a3a, alt: 0xfff3e0, text: 0xffffff }, // cafe
+  { sign: 0x6b3f7a, aw: 0x8a5aa0, alt: 0xf4eef6, text: 0xf3d98a }, // flowers & perfume
+  { sign: 0x3a8c8c, aw: 0x48a3a0, alt: 0xf2f7f6, text: 0xffffff }, // fish
+];
+const LAUNDRY = [0xffffff, 0xf2f2ea, 0x9cc3e6, 0xe8a0b4, 0xf0d070, 0xffffff, 0xc8e0b0];
+
+function shade(col: number, f: number) {
+  const r = Math.min(255, Math.round(((col >> 16) & 255) * f));
+  const g = Math.min(255, Math.round(((col >> 8) & 255) * f));
+  const bl = Math.min(255, Math.round((col & 255) * f));
+  return (r << 16) | (g << 8) | bl;
+}
+
+/** Block-letter glyph cells (3 columns + a gap): a convincing Cyrillic rhythm, not real text. */
+function glyphOn(seed: number, gi: number, col: number, row: number, rows: number) {
+  if (col >= 3) return false;
+  let bits = hashU(gi, seed, 5151, 0) & 63;
+  if ((bits & 3) === 0) bits |= 1;
+  if ((bits & 28) === 0) bits |= 4;
+  const topRow = row === rows - 1, mid = row === rows >> 1, bot = row === 0;
+  if (col === 0 && bits & 1) return true;
+  if (col === 2 && bits & 2) return true;
+  if (topRow && bits & 4) return true;
+  if (mid && bits & 8) return true;
+  if (bot && bits & 16) return true;
+  return col === 1 && (bits & 32) !== 0 && !(bits & 8);
+}
+
+/** Micro voxel on the outside of face `f` of cell (x, z): `t` along the face, `o` outwards (both in micro units). */
+function faceMicro(c: AtomicCanvas, x: number, z: number, f: number, t: number, y: number, o: number, v: number) {
+  const s = (t + 0.5) * M, q = (o + 0.5) * M;
+  if (f === 0) c.micro(x + 1 + q, y, z + s, v);
+  else if (f === 1) c.micro(x - q, y, z + s, v);
+  else if (f === 2) c.micro(x + s, y, z + 1 + q, v);
+  else c.micro(x + s, y, z - q, v);
+}
+
+function blockFacades(b: AtomicBuilding, fp: Footprint): Facade[] {
+  const civic = b.kind === BUILD.CIVIC;
+  if (b.shape === 'rect') {
+    const { x0, x1, z0, z1 } = fp;
+    const fdx = Math.cos(b.face), fdz = Math.sin(b.face);
+    const role = (nx: number, nz: number) => {
+      const d = nx * fdx + nz * fdz;
+      return d > 0.5 ? ROLE_STREET : d < -0.5 && !civic ? ROLE_YARD : ROLE_SIDE;
+    };
+    return [
+      { idx: 0, role: role(0, -1), len: x1 - x0, wx: (a) => x0 + a, wz: (_a, o) => z0 - o },
+      { idx: 1, role: role(0, 1), len: x1 - x0, wx: (a) => x0 + a, wz: (_a, o) => z1 + o },
+      { idx: 2, role: role(-1, 0), len: z1 - z0, wx: (_a, o) => x0 - o, wz: (a) => z0 + a },
+      { idx: 3, role: role(1, 0), len: z1 - z0, wx: (_a, o) => x1 + o, wz: (a) => z0 + a },
+    ];
+  }
+  // Rail cuts subdivide an arc without changing which side faces the street.
+  const outerStreet = b.streetOnOutside;
+  const Ro = b.r1 + 0.35, Ri = b.r0 - 0.35, span = b.a1 - b.a0, rm = (b.r0 + b.r1) / 2;
+  const e0 = b.a0 - 0.5 / rm, e1 = b.a1 + 0.5 / rm;
+  const c0 = Math.cos(e0), s0 = Math.sin(e0), c1 = Math.cos(e1), s1 = Math.sin(e1);
+  return [
+    { idx: 0, role: outerStreet ? ROLE_STREET : civic ? ROLE_SIDE : ROLE_YARD, len: span * Ro,
+      wx: (a, o) => b.x + Math.cos(b.a0 + a / Ro) * (Ro + o), wz: (a, o) => b.z + Math.sin(b.a0 + a / Ro) * (Ro + o) },
+    { idx: 1, role: outerStreet ? ROLE_YARD : ROLE_STREET, len: span * Ri,
+      wx: (a, o) => b.x + Math.cos(b.a0 + a / Ri) * (Ri - o), wz: (a, o) => b.z + Math.sin(b.a0 + a / Ri) * (Ri - o) },
+    { idx: 2, role: ROLE_SIDE, len: b.r1 - b.r0, wx: (a, o) => b.x + c0 * (b.r0 + a) + s0 * o, wz: (a, o) => b.z + s0 * (b.r0 + a) - c0 * o },
+    { idx: 3, role: ROLE_SIDE, len: b.r1 - b.r0, wx: (a, o) => b.x + c1 * (b.r0 + a) - s1 * o, wz: (a, o) => b.z + s1 * (b.r0 + a) + c1 * o },
+  ];
+}
+
+function layoutFacade(b: AtomicBuilding, F: Facade, slab: boolean, civic: boolean): FacadeLayout {
+  const L: FacadeLayout = { shopML: 0, shopN: 0, shopS: 0, porchPM: 0, porchN: 0, porchS: 0 };
+  if (F.role === ROLE_STREET) {
+    let ML = civic ? 10 : slab ? 8 : 9 + (b.salt % 3);
+    let n = Math.floor((F.len - 5) / ML);
+    if (n < 1) { if (F.len < 9) return L; n = 1; ML = Math.floor(F.len - 4); }
+    L.shopML = ML; L.shopN = n; L.shopS = (F.len - n * ML) / 2;
+    if (b.shape === 'rect') L.shopS = Math.round(L.shopS);
+  } else if (F.role === ROLE_YARD && F.len >= 10) {
+    const PM = 14 + ((b.salt >> 2) % 3) * 2;
+    L.porchPM = PM; L.porchN = Math.max(1, Math.floor((F.len - 6) / PM)); L.porchS = (F.len - L.porchN * PM) / 2;
+  }
+  return L;
+}
+
+const porchAt = (L: FacadeLayout, k: number, rect: boolean) => {
+  const p = L.porchS + (k + 0.5) * L.porchPM;
+  return rect ? Math.floor(p) + 0.5 : p;
+};
+
+export function drawBuilding(c: AtomicCanvas, b: AtomicBuilding, transit = true) {
   switch (b.kind) {
-    case BUILD.COTTAGE: return drawCottage(c, b);
+    case BUILD.COTTAGE: return drawCottage(c, b, transit);
     case BUILD.ROTUNDA: return drawRotunda(c, b);
     case BUILD.TOWER: return drawTower(c, b);
-    case BUILD.BARN: return drawBarn(c, b);
-    case BUILD.SILO: return drawSilo(c, b);
-    case BUILD.GREENHOUSE: return drawGreenhouse(c, b);
-    default: return drawBlock(c, b);
+    case BUILD.BARN: return drawBarn(c, b, transit);
+    case BUILD.SILO: return drawSilo(c, b, transit);
+    case BUILD.GREENHOUSE: return drawGreenhouse(c, b, transit);
+    default: return drawBlock(c, b, transit);
   }
 }
 
 /** Stalinist / civic / modernist blocks on rect or arc footprints. */
-function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
+function drawBlock(c: AtomicCanvas, b: AtomicBuilding, transit: boolean) {
   const pal = STYLE_PALETTES[b.palette % STYLE_PALETTES.length];
   const fp = footprint(b);
   const civic = b.kind === BUILD.CIVIC, slab = b.kind === BUILD.SLAB;
+  const rect = b.shape === 'rect';
+  const det = c.includeDetails;
   const fh = civic ? 5 : 3;
   const floors = Math.max(2, b.floors);
   const y0 = b.base + 1;
@@ -323,9 +440,20 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
   const wall = c.normalMat(slab ? 0xeeeeea : pal.wall), wallAlt = c.normalMat(slab ? 0xd8dad8 : pal.alt);
   const trim = c.normalMat(pal.trim), baseId = c.normalMat(pal.base), baseDark = c.normalMat(AC.limeShade);
   const win = c.normalMat(slab ? AC.windowBlue : AC.windowDark), winLit = c.glowMat(0xffd9a0, 18);
+  const winBlue = c.normalMat(slab ? 0x5a86a6 : 0x3f6680), winCurtain = c.normalMat(0x6b4b3d), winLace = c.normalMat(0x8a8578);
+  const winBlind = c.normalMat(0x9aa3a8), winOpen = c.normalMat(0x1d2a33);
   const roof = c.normalMat(pal.roof), roofDark = c.normalMat(AC.roofSlate);
+  const roofDk = c.normalMat(shade(pal.roof, 0.86)), roofLt = c.normalMat(shade(pal.roof, 1.08)), ridgeId = c.normalMat(shade(pal.roof, 0.7));
+  const brick = c.normalMat(0x8a5a44), liftId = c.normalMat(slab ? 0xd8dad8 : pal.alt), ventId = c.normalMat(0xc4c6c2);
+  const shopLit = c.glowMat(0xffe2ac, 14), shopDark = c.normalMat(0x36525f), shopDoor = c.normalMat(0x2e3e48);
+  const porchDoor = c.normalMat([0x6b4a32, 0x3f6b4a, 0x3a5f8a, 0x8a3a2e][b.salt % 4]);
+  const signIds = SHOPS.map(s => c.normalMat(s.sign));
   const P = c.pack;
   const vTrim = P(pal.trim), vShade = P(AC.limeShade), vWin = P(0x6d8ea3), vRail = P(0x3a3f44), vAccent = P(pal.accent), vGold = P(AC.gold, 'metal', 90);
+  const vSteel = P(AC.steel, 'metal', 40), vPipe = P(0x8a939b, 'metal', 30), vCap = P(0x9a958c), vPot = P(0xa8583a);
+  const vRoofC = P(shade(pal.roof, 0.8)), vWinDark = P(AC.windowDark), vHatch = P(0x6a6f74), vConc = P(AC.concrete), vStep = P(AC.concreteShade);
+  const vWood = P(AC.wood), vIron = P(AC.iron), vLamp = P(AC.lampGlow, 'emissive', 70), vPlaque = P(0x2f5d9a);
+  const vBox = P(0xa0522d), vRed = P(AC.poppy), vPink = P(0xe68aa8), vLeaf = P(0x4f8a33), vLine = P(0xd8d8d0);
   const exposedFace = (x: number, z: number, f: number) => !fp.inside(x + FACES[f][0], z + FACES[f][1]);
   const len = b.shape === 'arc' ? (b.a1 - b.a0) * (b.r0 + b.r1) / 2 : Math.max(b.hx, b.hz) * 2;
   const towerOn = !slab && len > 44 && (b.salt & 3) !== 0;
@@ -336,6 +464,158 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
   const inTower = (x: number, z: number) => towerOn && Math.abs(x + 0.5 - tcx) <= tHalf && Math.abs(z + 0.5 - tcz) <= tHalf;
   const towerTop = Math.min(c.ceiling - 12, top + (civic ? 6 : 9));
   const archBay = (u: number) => civic ? false : (b.salt >> 3) % 5 === 0 && Math.abs(mod(u, 23) - 11) < 2;
+  const archesPossible = !slab && !civic && (b.salt >> 3) % 5 === 0;
+
+  // --- facade frames, shop and porch layout -------------------------------------------------
+  const signY = y0 + (fh === 3 ? 2 : 3);
+  const facs = transit ? blockFacades(b, fp) : [];
+  const lays = facs.map(F => layoutFacade(b, F, slab, civic));
+  const shopInfo = (fi: number, m: number) => {
+    const h = hashU(b.salt, fi * 97 + m, 4401, 0);
+    return { on: (h & 15) > 1, type: (h >>> 4) % SHOPS.length, lit: ((h >>> 8) & 3) !== 0, awning: (h >>> 10) & 3, seed: h >>> 12 };
+  };
+  const cellAt = (F: Facade, a: number): [number, number] | null => {
+    let x = Math.floor(F.wx(a, -0.45)), z = Math.floor(F.wz(a, -0.45));
+    if (fp.inside(x, z)) return [x, z];
+    x = Math.floor(F.wx(a, -0.95)); z = Math.floor(F.wz(a, -0.95));
+    return fp.inside(x, z) ? [x, z] : null;
+  };
+  const blocked = new Map<number, boolean>();
+  const moduleBlocked = (fi: number, m: number) => {
+    if (!archesPossible) return false;
+    const key = fi * 4096 + m;
+    let v = blocked.get(key);
+    if (v === undefined) {
+      v = false;
+      const L = lays[fi];
+      for (let a = L.shopS + m * L.shopML + 0.5; a < L.shopS + (m + 1) * L.shopML && !v; a += 1) {
+        const cc = cellAt(facs[fi], a);
+        if (cc && archBay(fp.u(cc[0], cc[1]))) v = true;
+      }
+      blocked.set(key, v);
+    }
+    return v;
+  };
+  const porchBlocked = (F: Facade, p: number) => {
+    if (!archesPossible) return false;
+    const cc = cellAt(F, p);
+    return !cc || archBay(fp.u(cc[0], cc[1]));
+  };
+  /** Facade index and coordinate of an edge cell (-1 at rect corners). */
+  const cellFacade = (x: number, z: number): [number, number] => {
+    if (rect) {
+      const s0 = z === fp.z0, s1 = z === fp.z1 - 1, s2 = x === fp.x0, s3 = x === fp.x1 - 1;
+      if (+s0 + +s1 + +s2 + +s3 !== 1) return [-1, 0];
+      return s0 || s1 ? [s0 ? 0 : 1, x - fp.x0 + 0.5] : [s2 ? 2 : 3, z - fp.z0 + 0.5];
+    }
+    const dx = x + 0.5 - b.x, dz = z + 0.5 - b.z;
+    const r = Math.hypot(dx, dz), t = mod(Math.atan2(dz, dx) - b.a0 + Math.PI, TAU) - Math.PI;
+    const dO = b.r1 - r, dI = r - b.r0, dE0 = t * r, dE1 = (b.a1 - b.a0 - t) * r;
+    const m = Math.min(dO, dI, dE0, dE1);
+    if (m === dO) return [0, t * (b.r1 + 0.35)];
+    if (m === dI) return [1, t * (b.r0 - 0.35)];
+    return [m === dE0 ? 2 : 3, r - b.r0];
+  };
+  const GF_GLASS = 1, GF_DOOR = 2, GF_SEP = 3, GF_PORCH = 4;
+  const groundKind = (fi: number, a: number) => {
+    const L = lays[fi];
+    if (L.shopN) {
+      const rel = a - L.shopS, m = Math.floor(rel / L.shopML);
+      if (m < 0 || m >= L.shopN || !shopInfo(fi, m).on || moduleBlocked(fi, m)) return 0;
+      const k = rel - m * L.shopML;
+      return (k < 1 ? GF_SEP : Math.floor(k) === (L.shopML >> 1) ? GF_DOOR : GF_GLASS) | (m << 3);
+    }
+    if (L.porchN) {
+      const k = Math.round((a - L.porchS) / L.porchPM - 0.5);
+      if (k >= 0 && k < L.porchN) {
+        const p = porchAt(L, k, rect);
+        if (Math.abs(a - p) < 0.55 && !porchBlocked(facs[fi], p)) return GF_PORCH;
+      }
+    }
+    return 0;
+  };
+  /** Per-window glazing: curtains, blinds, reflections and the odd lit room. */
+  const winFor = (u: number, floor: number, fy: number) => {
+    const h = hashU(Math.floor(u / (slab ? 2 : 3)), floor, b.salt, 911) % 100;
+    if (h < 46) return win;
+    if (h < 58) return winBlue;
+    if (h < 67) return winCurtain;
+    if (h < 75) return winLace;
+    if (h < 84) return fy === (civic ? 3 : 2) ? winBlind : win;
+    if (h < 92) return winLit;
+    return winOpen;
+  };
+
+  // --- roof frame and furniture ---------------------------------------------------------
+  const alongX = fp.x1 - fp.x0 >= fp.z1 - fp.z0;
+  const Lr = rect ? Math.max(fp.x1 - fp.x0, fp.z1 - fp.z0) : (b.a1 - b.a0) * (b.r0 + b.r1) / 2;
+  const Wr = rect ? Math.min(fp.x1 - fp.x0, fp.z1 - fp.z0) : b.r1 - b.r0;
+  const loc = (x: number, z: number): [number, number] => {
+    if (rect) return alongX ? [x + 0.5 - fp.x0, z + 0.5 - fp.z0] : [z + 0.5 - fp.z0, x + 0.5 - fp.x0];
+    const dx = x + 0.5 - b.x, dz = z + 0.5 - b.z;
+    return [(mod(Math.atan2(dz, dx) - b.a0 + Math.PI, TAU) - Math.PI) * (b.r0 + b.r1) / 2, Math.hypot(dx, dz) - b.r0];
+  };
+  const antenna = (ax: number, ay: number, az: number) => {
+    const hgt = 2 + (hashU(Math.floor(wrapAtomicX(ax)), Math.floor(wrapAtomicZ(az)), 77, 0) & 3) * 0.25;
+    for (let h = 0; h < hgt; h += M) c.micro(ax, ay + h, az, vSteel);
+    for (let q = -3; q <= 3; q++) { c.micro(ax + q * M, ay + hgt - 0.25, az, vSteel); c.micro(ax, ay + hgt - 0.625, az + q * M, vSteel); }
+    for (let q = -2; q <= 2; q++) c.micro(ax + q * M, ay + hgt - 1, az, vSteel);
+  };
+  const dormer = (x: number, z: number, f: number, y: number) => {
+    for (let t = 1; t < 7; t++) for (let r = 1; r < 7; r++) {
+      const frame = t === 1 || t === 6 || r === 1 || r === 6;
+      faceMicro(c, x, z, f, t, y + (r + 0.5) * M, 0, frame ? vTrim : vWinDark);
+    }
+    // Little pitched hood over the dormer.
+    for (let t = 0; t < 8; t++) {
+      const rise = Math.floor((4 - Math.abs(t - 3.5)) * 0.6);
+      for (let o = -8; o <= 0; o++) faceMicro(c, x, z, f, t, y + 1 + (rise + 0.5) * M, o, vRoofC);
+    }
+  };
+  const CS = 7 + (b.salt % 3);
+  /** Hipped tile roof: banded courses, a ridge, chimney stacks with aerials and dormers. */
+  const hippedRoof = (x: number, z: number, d: number, df: number, la: number, lw: number) => {
+    const cap = Math.min(3, d) - 1;
+    if (d === 1) c.put(x, top, z, roofDk);
+    for (let y = top + 1; y <= top + cap; y++) c.put(x, y, z, y < top + cap || d === 2 ? roof : Math.floor(lw) & 1 ? roofLt : roof);
+    if (d >= 3) {
+      if (Math.abs(lw - Wr / 2) <= 0.5) { c.put(x, top + 3, z, ridgeId); return; }
+      const k = Math.floor((la - 2) / CS);
+      if (la - 2 - k * CS < 1 && la > 3 && la < Lr - 3) {
+        const side = (k + b.salt) & 1;
+        if (Math.floor(lw) === Math.floor(side ? Wr / 2 + 2.2 : Wr / 2 - 2.2)) {
+          c.put(x, top + 3, z, brick); c.put(x, top + 4, z, brick);
+          if (det) {
+            for (let q = 0; q < 10; q++) {
+              const t = (q - 1 + 0.5) * M;
+              c.micro(x + t, top + 5 + M * 0.5, z - M * 0.5, vCap); c.micro(x + t, top + 5 + M * 0.5, z + 1 + M * 0.5, vCap);
+              c.micro(x - M * 0.5, top + 5 + M * 0.5, z + t, vCap); c.micro(x + 1 + M * 0.5, top + 5 + M * 0.5, z + t, vCap);
+            }
+            c.microBox(x + 0.25, top + 5, z + 0.375, x + 0.5, top + 5 + 3 * M, z + 0.625, vPot);
+            c.microBox(x + 0.625, top + 5, z + 0.375, x + 0.875, top + 5 + 2 * M, z + 0.625, vPot);
+            if ((k & 1) === 0) antenna(x + 0.125, top + 5, z + 0.125);
+          }
+        }
+      }
+    } else if (d === 2 && (lw < 3 || lw > Wr - 3) && la > 4 && la < Lr - 4 && mod(la - 3, 6) < 1) {
+      c.put(x, top + 2, z, trim);
+      if (det) dormer(x, z, df, top + 2);
+    }
+  };
+  const SEC = 18;
+  /** Flat slab roof: lift machine rooms with aerials, vent boxes and hatches. */
+  const flatRoof = (x: number, z: number, d: number, la: number, lw: number) => {
+    if (d < 2) return;
+    const aSec = mod(la - Lr / 2, SEC) - SEC / 2;
+    if (Math.abs(aSec) < 1.6 && Math.abs(lw - Wr / 2) < 2.1) {
+      c.put(x, top + 1, z, liftId); c.put(x, top + 2, z, liftId);
+      if (det && Math.abs(aSec) < 0.5 && Math.floor(lw) === Math.floor(Wr / 2)) antenna(x + 0.5, top + 3, z + 0.5);
+      return;
+    }
+    const h = c.hashAt(x, z, b.salt + 333);
+    if (h < 0.035) { c.put(x, top + 1, z, ventId); if (det) c.microBox(x + 0.25, top + 2, z + 0.25, x + 0.75, top + 2 + M, z + 0.75, vHatch); }
+    else if (h < 0.05 && det) c.microBox(x + 0.125, top + 1, z + 0.25, x + 0.875, top + 1 + 2 * M, z + 0.75, vHatch);
+  };
 
   for (let z = Math.max(c.oz, fp.z0); z < Math.min(c.Z1, fp.z1 + 1); z++) {
     for (let x = Math.max(c.ox, fp.x0); x < Math.min(c.X1, fp.x1 + 1); x++) {
@@ -346,13 +626,18 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
       for (let y = Math.max(0, Math.min(ground, y0 - 1) - 1); y < y0; y++) c.put(x, y, z, baseDark);
       const tw = inTower(x, z);
       const yTop = tw ? towerTop : top;
+      let gk = 0, gfi = -1;
+      if (transit && edge) { const [fi, a] = cellFacade(x, z); if (fi >= 0) { gfi = fi; gk = groundKind(fi, a); } }
+      const gKind = gk & 7;
+      const gInfo = gKind === GF_GLASS || gKind === GF_DOOR ? shopInfo(gfi, gk >> 3) : null;
+      const arch = archBay(u);
       for (let y = y0; y <= yTop; y++) {
         const fy = (y - y0) % fh, floor = Math.floor((y - y0) / fh);
         let id: number;
         if (!edge && !(tw && y > top)) id = y === top ? (slab ? c.normalMat(0xb9bdbf) : roof) : wallAlt;
         else if (floor === 0 && !slab) {
           // Rusticated plinth with tall openings / archway passages.
-          if (archBay(u) && y < y0 + 4) id = 0;
+          if (arch && y < y0 + 4) id = 0;
           else id = fy === fh - 1 ? trim : (u + (y & 1)) % 2 === 0 ? baseId : baseDark;
           if (civic && fy >= 1 && fy <= 3 && mod(u, 4) === 2) id = win;
         } else if (y === top && !(tw && y < yTop)) id = trim;
@@ -360,17 +645,29 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
           const pier = slab ? false : mod(u, 3) === 0;
           const pilaster = !slab && mod(u, 12) === 6;
           const winRow = slab ? fy >= 1 : civic ? fy >= 1 && fy <= 3 : fy >= 1;
-          id = pilaster ? wallAlt : pier || !winRow ? wall : ((b.salt + u * 7 + y * 13) % 37 === 0 ? winLit : win);
+          id = pilaster ? wallAlt : pier || !winRow ? wall
+            : transit ? winFor(u, floor, fy) : (b.salt + u * 7 + y * 13) % 37 === 0 ? winLit : win;
           if (slab && (mod(u, 2) === 0 && fy === 0)) id = wall;
+        }
+        // Ground-floor shop fronts (street side) and stair-hall doors (courtyard side).
+        if (gKind && edge && y <= signY && !(arch && y < y0 + 4)) {
+          if (gInfo) id = y === signY ? signIds[gInfo.type] : gKind === GF_DOOR && y < y0 + 2 ? shopDoor : gInfo.lit ? shopLit : shopDark;
+          else if (gKind === GF_PORCH && y < y0 + 2) id = porchDoor;
         }
         if (id) c.put(x, y, z, id); else c.put(x, y, z, 0);
       }
-      // Hipped roof cap / tower crown.
-      if (!edge && !tw && !slab) {
-        let inner = 99;
-        for (let r = 1; r <= 3; r++) if (FACES.some(([dx, dz]) => !fp.inside(x + dx * r, z + dz * r))) { inner = r; break; }
-        const cap = Math.min(3, inner) - 1;
-        for (let y = top + 1; y <= top + cap; y++) c.put(x, y, z, roof);
+      // Roofscape.
+      if (!edge && !tw) {
+        let d = 4, df = 0;
+        for (let r = 1; r <= 3 && d === 4; r++) for (let f = 0; f < 4; f++) if (!fp.inside(x + FACES[f][0] * r, z + FACES[f][1] * r)) { d = r; df = f; break; }
+        if (transit) {
+          const [la, lw] = loc(x, z);
+          if (!slab) hippedRoof(x, z, d, df, la, lw);
+          else flatRoof(x, z, d, la, lw);
+        } else if (!slab) {
+          const cap = Math.min(3, d) - 1;
+          for (let y = top + 1; y <= top + cap; y++) c.put(x, y, z, roof);
+        }
       }
       if (tw) {
         const dx = Math.abs(x + 0.5 - tcx), dz = Math.abs(z + 0.5 - tcz);
@@ -378,7 +675,7 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
         if (ring <= tHalf - 1) for (let y = towerTop + 1; y <= towerTop + 3; y++) c.put(x, y, z, ring < tHalf - 2 ? wall : trim);
         if (ring <= 1.5) for (let y = towerTop + 4; y <= towerTop + 6; y++) c.put(x, y, z, y === towerTop + 6 ? roof : wallAlt);
       }
-      if (!c.includeDetails || !edge) continue;
+      if (!det || !edge) continue;
       // 0.125 m dressing on exposed faces.
       for (let f = 0; f < 4; f++) {
         if (!exposedFace(x, z, f)) continue;
@@ -405,7 +702,7 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
             if (civic && fy === 3) { const a = along(0.5); for (let q = 0; q < 8; q++) c.micro(a.mx, y + q * M * 0.5, a.mz, vTrim); }
           } else if (isWin && slab) {
             // Ribbon windows with slim mullions and a continuous balcony every other floor.
-            if (fy === 1 && floor % 2 === 0) {
+            if (fy === 1 && floor % 2 === 0 && !(floor === 0 && gKind)) {
               for (let q = 0; q < 8; q++) {
                 const t = (q + 0.5) * M;
                 const a = along(t);
@@ -460,7 +757,7 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
     }
   }
   // Tower spire with a red star (stalinist high-rise silhouette).
-  if (towerOn && c.includeDetails && c.near(tcx, tcz, 3)) {
+  if (towerOn && det && c.near(tcx, tcz, 3)) {
     const sy = towerTop + 7;
     const sh = civic ? 5 : 9;
     for (let h = 0; h < sh; h += M) {
@@ -470,7 +767,7 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
     star(c, tcx, sy + sh + 0.8, tcz, 0.7, P(AC.crimson), vGold, 0);
   }
   // Vertical red banner on long stalinist facades (street side).
-  if (!slab && !civic && len > 30 && c.includeDetails && (b.salt & 4)) {
+  if (!slab && !civic && len > 30 && det && (b.salt & 4)) {
     const fx = Math.cos(b.face), fz = Math.sin(b.face);
     const bx = (b.shape === 'arc' ? tcx : b.x) + fx * ((b.shape === 'arc' ? (b.r1 - b.r0) / 2 : (Math.abs(fx) > Math.abs(fz) ? b.hx : b.hz)) + 0.2);
     const bz = (b.shape === 'arc' ? tcz : b.z) + fz * ((b.shape === 'arc' ? (b.r1 - b.r0) / 2 : (Math.abs(fx) > Math.abs(fz) ? b.hx : b.hz)) + 0.2);
@@ -480,6 +777,199 @@ function drawBlock(c: AtomicCanvas, b: AtomicBuilding) {
     }
   }
   void roofDark;
+  if (!transit || !det) return;
+
+  // --- 0.125 m street life along the facades ----------------------------------------------
+  const oS = rect ? M * 0.5 : -0.375;
+  const o1 = M * 0.5;
+  const fm = (F: Facade, a: number, o: number, y: number, v: number) => c.micro(F.wx(a, o), y, F.wz(a, o), v);
+  const shopFront = (F: Facade, L: FacadeLayout, m: number) => {
+    const info = shopInfo(F.idx, m);
+    if (!info.on || moduleBlocked(F.idx, m)) return;
+    const s = L.shopS + m * L.shopML, e = s + L.shopML;
+    if (!c.near(F.wx((s + e) / 2, 0.5), F.wz((s + e) / 2, 0.5), L.shopML / 2 + 2)) return;
+    const sh = SHOPS[info.type];
+    const vFrame = P(0x4f3f30), vRiser = P(shade(sh.sign, 0.55));
+    const vText = info.type === 2 ? vGold : info.lit ? P(sh.text, 'emissive', 22) : P(sh.text);
+    const dA = s + (L.shopML >> 1);
+    const glassRows = (signY - y0) * 8;
+    for (let a = s + 1 + M / 2; a < e; a += M) {
+      const inDoor = a >= dA && a < dA + 1;
+      const jamb = a < s + 1 + M || a > e - M || Math.abs(a - dA) < M || Math.abs(a - dA - 1) < M;
+      if (!inDoor) {
+        // Stall riser, transom and mullions.
+        fm(F, a, o1, y0 + M * 0.5, vRiser); fm(F, a, o1, y0 + M * 1.5, vRiser);
+        fm(F, a, o1, y0 + 1.5 + M * 0.5, vFrame);
+        if (glassRows > 16) fm(F, a, o1, y0 + 2.5 + M * 0.5, vFrame);
+        if (jamb || mod(a - s - 1, 1.5) < M) for (let r = 2; r < glassRows; r++) fm(F, a, o1, y0 + (r + 0.5) * M, vFrame);
+      } else {
+        if (jamb) for (let r = 0; r < 16; r++) fm(F, a, o1, y0 + (r + 0.5) * M, vFrame);
+        fm(F, a, o1, y0 + 2 - M * 0.5, vFrame);
+        for (let o = o1; o < 0.75; o += M) fm(F, a, o, y0 + M * 0.5, vStep);
+      }
+      // Sign board rims.
+      fm(F, a, o1, signY + M * 0.5, vFrame); fm(F, a, o1, signY + 1 - M * 0.5, vFrame);
+    }
+    // Lettering centred on the sign band.
+    const nG = Math.min(10, Math.floor((L.shopML - 2.5) / 0.5));
+    const ta = (s + 1 + e) / 2 - (nG * 4 - 1) * M / 2;
+    for (let g = 0; g < nG; g++) for (let col = 0; col < 3; col++) for (let row = 0; row < 4; row++) {
+      if (glyphOn(info.seed, g, col, row, 4)) fm(F, ta + (g * 4 + col + 0.5) * M, o1, signY + 0.25 + (row + 0.5) * M, vText);
+    }
+    // Fabric awning over windows and door.
+    if (info.awning) {
+      const striped = info.awning !== 3;
+      const vA = P(sh.aw), vB = P(sh.alt);
+      const yE = signY - 0.06 - 0.94 * 0.4;
+      for (let a = s + 1 + M / 2; a < e - M / 2; a += M) {
+        const ia = Math.floor((a - s) / M);
+        const v = striped && (ia >> 1) & 1 ? vB : vA;
+        for (let o = oS; o < 1; o += M) fm(F, a, o, signY - 0.06 - Math.max(0, o) * 0.4, v);
+        const flap = ia & 1 ? 2 : 3;
+        for (let r = 1; r <= flap; r++) fm(F, a, 1 - M * 0.5, yE - r * M, striped ? v : vB);
+      }
+    }
+  };
+  const porch = (F: Facade, L: FacadeLayout, k: number) => {
+    const p = porchAt(L, k, rect);
+    if (!c.near(F.wx(p, 1), F.wz(p, 1), 4) || porchBlocked(F, p)) return;
+    const vDoorFrame = P(pal.trim);
+    // Door frame with a central meeting stile.
+    for (let r = 0; r < 17; r++) { fm(F, p - 0.5 + M * 0.5, o1, y0 + (r + 0.5) * M, vDoorFrame); fm(F, p + 0.5 - M * 0.5, o1, y0 + (r + 0.5) * M, vDoorFrame); }
+    for (let r = 0; r < 15; r++) fm(F, p, o1, y0 + (r + 0.5) * M, vIron);
+    for (let a = p - 0.5 + M / 2; a < p + 0.5; a += M) fm(F, a, o1, y0 + 2 - M * 0.5, vDoorFrame);
+    // Cantilevered concrete canopy with a lamp, and a step.
+    for (let a = p - 1.25 + M / 2; a < p + 1.25; a += M) {
+      for (let o = oS; o < 1.25; o += M) { fm(F, a, o, y0 + 2.25 + M * 0.5, vConc); fm(F, a, o, y0 + 2.25 + M * 1.5, vConc); }
+      fm(F, a, 1.25 - M * 0.5, y0 + 2.25 - M * 0.5, vTrim);
+      if (Math.abs(a - p) < 0.875) for (let o = o1; o < 0.875; o += M) fm(F, a, o, y0 + M * 0.5, vStep);
+    }
+    for (const da of [-M * 0.5, M * 0.5]) for (const o of [M * 1.5, M * 2.5]) { fm(F, p + da, o, y0 + 2.25 - M * 0.5, vLamp); fm(F, p + da, o, y0 + 2.25 - M * 1.5, vLamp); }
+    fm(F, p + 0.75, o1, y0 + 1.6, vPlaque); fm(F, p + 0.75 + M, o1, y0 + 1.6, vPlaque);
+    // Bench beside the porch.
+    if (hashU(F.idx, k, b.salt, 8181) & 1) {
+      const ba = p + 1.9;
+      for (let a = ba + M / 2; a < ba + 1.5; a += M) {
+        for (let o = 1.0; o < 1.4; o += M) fm(F, a, o, y0 + 3.5 * M, vWood);
+        fm(F, a, 1.4, y0 + 4.5 * M, vWood); fm(F, a, 1.4, y0 + 5.5 * M, vWood);
+      }
+      for (const a of [ba + 0.15, ba + 1.35]) for (let r = 0; r < 3; r++) { fm(F, a, 1.05, y0 + (r + 0.5) * M, vIron); fm(F, a, 1.35, y0 + (r + 0.5) * M, vIron); }
+    }
+  };
+  const balcony = (F: Facade, a0b: number, a1b: number, yf: number, h: number) => {
+    const D = 0.875;
+    const flowers = (h & 7) < 3, laundry = F.role === ROLE_YARD && (h & 7) === 3;
+    let i = 0;
+    for (let a = a0b + M / 2; a < a1b; a += M, i++) {
+      const endA = a < a0b + M || a + M >= a1b;
+      let j = 0;
+      for (let o = oS; o < D; o += M, j++) {
+        fm(F, a, o, yf - M * 0.5, vShade); fm(F, a, o, yf + M * 0.5, vTrim);
+        if (endA && o > M) for (let r = 1; r <= 7; r++) if (r === 1 || r >= 6 || (j & 1)) fm(F, a, o, yf + (r + 0.5) * M, vTrim);
+      }
+      for (let r = 1; r <= 7; r++) if (r === 1 || r >= 6 || (i & 1) === 0) fm(F, a, D - M * 0.5, yf + (r + 0.5) * M, vTrim);
+      if (flowers && !endA) {
+        fm(F, a, D + M * 0.5, yf + 5.5 * M, vBox); fm(F, a, D + M * 0.5, yf + 6.5 * M, vBox);
+        const fh2 = hashU(i, h, 31, 0);
+        fm(F, a, D + M * 0.5, yf + 7.5 * M, (fh2 & 3) === 0 ? vRed : (fh2 & 3) === 1 ? vPink : vLeaf);
+        if ((fh2 & 12) === 0) fm(F, a, D + M * 0.5, yf + 8.5 * M, fh2 & 16 ? vRed : vPink);
+      }
+      if (laundry && !endA) {
+        fm(F, a, D * 0.5, yf + 13.5 * M, vLine);
+        const slot = Math.floor((a - a0b) / 0.5);
+        if (a - a0b - slot * 0.5 < 0.3) {
+          const lc = P(LAUNDRY[(slot + h) % LAUNDRY.length]);
+          for (let r = 9 + (slot & 1); r <= 12; r++) fm(F, a, D * 0.5, yf + (r + 0.5) * M, lc);
+        }
+      }
+    }
+  };
+  const balconies = (F: Facade) => {
+    const runs: [number, number][] = [];
+    let rs = -1, last = -1;
+    for (let a = 0.25; a < F.len; a += 0.5) {
+      const cc = a > 1 && a < F.len - 1 ? cellAt(F, a) : null;
+      const on = !!cc && mod(fp.u(cc[0], cc[1]), 3) !== 0 && !inTower(cc[0], cc[1]);
+      if (on) { if (rs < 0) rs = a - 0.25; last = a + 0.25; } else if (rs >= 0) { runs.push([rs, last]); rs = -1; }
+    }
+    if (rs >= 0) runs.push([rs, last]);
+    for (const [ra, rb] of runs) {
+      if (rb - ra < 1.4 || rb - ra > 3.6) continue;
+      const hc = hashU(Math.floor(ra * 2), F.idx, b.salt, 6161);
+      if ((hc & 1023) > 330) continue;
+      const am = (ra + rb) / 2;
+      if (!c.near(F.wx(am, 0.5), F.wz(am, 0.5), 2.5)) continue;
+      const fromF = (hc >>> 10) & 1 ? 1 : 2, toF = floors - ((hc >>> 11) & 1 ? 1 : 2);
+      for (let fl = fromF; fl <= toF; fl++) {
+        const yf = y0 + fl * fh;
+        if (yf + 1 >= top) break;
+        balcony(F, ra - 0.25, rb + 0.25, yf, hashU(fl, Math.floor(ra * 2), b.salt + F.idx, 6262));
+      }
+    }
+  };
+  const drainpipe = (F: Facade, a: number) => {
+    const x = F.wx(a, M * 0.5), z = F.wz(a, M * 0.5);
+    if (!c.near(x, z, 1)) return;
+    for (let y = y0 + M * 0.5; y < top + 1 - 2 * M; y += M) c.micro(x, y, z, vPipe);
+    for (let q = -1; q <= 1; q++) for (let o = 0; o < 3; o++) for (let r = 1; r <= 2; r++) fm(F, a + q * M, (o + 0.5) * M, top + 1 - (r + 0.5) * M - M, vPipe);
+    fm(F, a, M * 1.5, y0 + M * 0.5, vPipe);
+  };
+  for (const F of facs) {
+    if (!c.near(F.wx(F.len / 2, 0), F.wz(F.len / 2, 0), F.len / 2 + 4)) continue;
+    const L = lays[F.idx];
+    for (let m = 0; m < L.shopN; m++) shopFront(F, L, m);
+    for (let k = 0; k < L.porchN; k++) porch(F, L, k);
+    if (!slab && !civic && F.role !== ROLE_SIDE) balconies(F);
+    if (rect && F.role !== ROLE_SIDE) { drainpipe(F, 1.5 * M); drainpipe(F, F.len - 1.5 * M); }
+  }
+
+  // --- rooftop slogan board / water tank ------------------------------------------------------
+  if (rect && !towerOn && (slab ? (b.salt & 1) === 1 : !civic && b.salt % 5 === 1)) {
+    let F: Facade | null = null;
+    for (const f of facs) if (f.role === ROLE_STREET && (!F || f.len > F.len)) F = f;
+    if (F && F.len >= 16) {
+      const BL = Math.min(16, F.len - 8), ac = F.len / 2;
+      const wIn = slab ? 1.5 : 3.5, yb = slab ? top + 1 : top + 3;
+      if (c.near(F.wx(ac, -wIn), F.wz(ac, -wIn), BL / 2 + 2)) {
+        const vBoard = P(AC.crimson), vLet = P(0xf6e7b0);
+        const seed = hashU(b.salt, 3, 777, 0);
+        const nI = Math.round(BL / M);
+        for (let i = 0; i < nI; i++) {
+          const a = ac - BL / 2 + (i + 0.5) * M;
+          const x = F.wx(a, -wIn), z = F.wz(a, -wIn);
+          const edgeA = i === 0 || i === nI - 1;
+          const gi = Math.floor((i - 4) / 8), gc = Math.floor(((i - 4) % 8 + 8) % 8 / 2);
+          const lettered = i >= 4 && i < nI - 4 && hashU(gi, seed, 99, 0) % 6 !== 0;
+          for (let r = 0; r < 14; r++) {
+            let v = r === 0 || r === 13 || edgeA ? vGold : vBoard;
+            if (lettered && r >= 3 && r <= 10 && glyphOn(seed, gi, gc, (r - 3) >> 1, 4)) v = vLet;
+            c.micro(x, yb + 1 + (r + 0.5) * M, z, v);
+          }
+          const xb = F.wx(a, -wIn - M), zb = F.wz(a, -wIn - M);
+          c.micro(xb, yb + 1 + 6.5 * M, zb, vSteel);
+          if (i % 16 === 4) {
+            for (let r = 0; r < 22; r++) c.micro(xb, yb + (r + 0.5) * M, zb, vSteel);
+            for (let q = 0; q < 8; q++) fm(F, a, -wIn - M - q * M, yb + 1 - (q + 0.5) * M, vSteel);
+          }
+        }
+      }
+    }
+  }
+  if (slab && rect && (b.salt & 1) === 0) {
+    const tx = alongX ? fp.x0 + Lr / 2 : fp.x0 + Wr / 2, tz = alongX ? fp.z0 + Wr / 2 : fp.z0 + Lr / 2;
+    if (c.near(tx, tz, 2)) {
+      const yb = top + 1, vTank = P(0xb9c3cc, 'metal', 40), vBand = P(AC.crimson);
+      for (const [lx, lz] of [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]]) for (let r = 0; r < 6; r++) c.micro(tx + lx, yb + (r + 0.5) * M, tz + lz, vSteel);
+      for (let qx = -7; qx <= 7; qx++) for (let qz = -7; qz <= 7; qz++) {
+        const rr = Math.hypot(qx, qz) * M;
+        if (rr > 0.85) continue;
+        const mx = tx + qx * M, mz = tz + qz * M;
+        if (rr > 0.68) for (let r = 6; r < 16; r++) c.micro(mx, yb + (r + 0.5) * M, mz, r === 12 ? vBand : vTank);
+        c.micro(mx, yb + 16.5 * M, mz, vTank);
+        if (rr < 0.4) c.micro(mx, yb + 17.5 * M, mz, vTank);
+      }
+    }
+  }
 }
 
 function star(c: AtomicCanvas, x: number, y: number, z: number, r: number, val: number, rim: number, rot: number) {
@@ -494,15 +984,45 @@ function star(c: AtomicCanvas, x: number, y: number, z: number, r: number, val: 
   }
 }
 
-function drawCottage(c: AtomicCanvas, b: AtomicBuilding) {
+function drawCottage(c: AtomicCanvas, b: AtomicBuilding, transit: boolean) {
   const pals = [[0xe8d39b, 0x9e3d2e], [0xe4bcac, 0x5f6771], [0xc3dbc9, 0x9e3d2e], [0xf0ebdf, 0x4f7d5a], [0xc5d9e6, 0x8a4a33]];
   const [wallC, roofC] = pals[(b.salt + b.palette) % pals.length];
   const wall = c.normalMat(wallC), roof = c.normalMat(roofC), trimId = c.normalMat(0xf6f3ea), win = c.normalMat(AC.windowDark), base = c.normalMat(AC.limeShade);
+  const roofDk = c.normalMat(shade(roofC, 0.84)), ridgeId = c.normalMat(shade(roofC, 0.66));
+  const doorId = c.normalMat([0x6b4a32, 0x3f6b4a, 0x8a3a2e, 0x3a5f8a][(b.salt >> 3) & 3]);
   const fp = footprint(b);
   const y0 = b.base + 1, h = b.floors * 3;
   const alongX = fp.x1 - fp.x0 >= fp.z1 - fp.z0;
   const half = alongX ? (fp.z1 - fp.z0) / 2 : (fp.x1 - fp.x0) / 2;
+  const ridgeTop = Math.floor(half + 0.5 - (Math.round(half * 2) % 2 ? 0 : 0.5));
+  const roofAt = (q: number) => !transit ? roof : q >= ridgeTop ? ridgeId : q & 1 ? roofDk : roof;
+  const det = c.includeDetails;
   const P = c.pack;
+  // Front door on the side facing the town centre (SIDES order: -z, +z, -x, +x).
+  const SIDES = [[0, -1], [0, 1], [-1, 0], [1, 0]] as const;
+  const fdx = Math.cos(b.face), fdz = Math.sin(b.face);
+  let ds = 0;
+  for (let s = 1; s < 4; s++) if (SIDES[s][0] * fdx + SIDES[s][1] * fdz > SIDES[ds][0] * fdx + SIDES[ds][1] * fdz) ds = s;
+  const midX = Math.floor((fp.x0 + fp.x1) / 2), midZ = Math.floor((fp.z0 + fp.z1) / 2);
+  const doorX = ds === 2 ? fp.x0 : ds === 3 ? fp.x1 - 1 : midX, doorZ = ds === 0 ? fp.z0 : ds === 1 ? fp.z1 - 1 : midZ;
+  const fD = [3, 2, 1, 0][ds];
+  const shutC = [0x3f7a4a, 0x3a6fb0, 0x7a4a2e, 0x9e3d2e, 0x2f6f6f][b.salt % 5];
+  const vShut = P(shutC), vShutDk = P(shade(shutC, 0.75)), vFrame = P(0xf6f3ea);
+  const winDress = (x: number, z: number, y: number) => {
+    for (let f = 0; f < 4; f++) {
+      const [fx, fz] = FACES[f];
+      if (fp.inside(x + fx, z + fz)) continue;
+      const tx = fz !== 0 ? 1 : 0, tz = fx !== 0 ? 1 : 0;
+      const both = fp.inside(x - tx, z - tz) && fp.inside(x + tx, z + tz);
+      for (let r = 0; r < 8; r++) {
+        const yy = y + (r + 0.5) * M;
+        faceMicro(c, x, z, f, 0, yy, 0, vFrame); faceMicro(c, x, z, f, 7, yy, 0, vFrame);
+        if (r === 0 || r === 7) for (let t = 1; t < 7; t++) faceMicro(c, x, z, f, t, yy, 0, vFrame);
+        if (both) for (let t = 1; t <= 3; t++) { faceMicro(c, x, z, f, -t, yy, 0, r & 1 ? vShutDk : vShut); faceMicro(c, x, z, f, 7 + t, yy, 0, r & 1 ? vShutDk : vShut); }
+      }
+      for (let t = -1; t <= 8; t++) { faceMicro(c, x, z, f, t, y - M * 0.5, 0, vFrame); faceMicro(c, x, z, f, t, y - M * 0.5, 1, vFrame); }
+    }
+  };
   for (let z = Math.max(c.oz, fp.z0 - 1); z < Math.min(c.Z1, fp.z1 + 1); z++) {
     for (let x = Math.max(c.ox, fp.x0 - 1); x < Math.min(c.X1, fp.x1 + 1); x++) {
       const inside = fp.inside(x, z);
@@ -514,28 +1034,129 @@ function drawCottage(c: AtomicCanvas, b: AtomicBuilding) {
         for (let y = Math.min(ground, y0 - 1); y < y0; y++) c.put(x, y, z, base);
         const edge = FACES.some(([dx, dz]) => !fp.inside(x + dx, z + dz));
         const u = fp.u(x, z);
+        const isDoorCol = transit && x === doorX && z === doorZ;
         for (let y = y0; y < y0 + h; y++) {
           const fy = (y - y0) % 3;
-          c.put(x, y, z, edge && fy === 1 && mod(u, 3) === 1 ? win : edge && fy === 2 && y === y0 + h - 1 ? trimId : wall);
+          const isWin = edge && fy === 1 && mod(u, 3) === 1 && !(isDoorCol && y < y0 + 2);
+          c.put(x, y, z, isDoorCol && y < y0 + 2 ? doorId : isWin ? win : edge && fy === 2 && y === y0 + h - 1 ? trimId : wall);
+          if (transit && isWin && det) winDress(x, z, y);
         }
-        // Gable walls rise into the roof pitch at the short ends.
+        // Gable walls rise into the roof pitch at the short ends; tile courses alternate in tone.
         const gableEnd = alongX ? (x === fp.x0 || x === fp.x1 - 1) : (z === fp.z0 || z === fp.z1 - 1);
-        for (let q = 0; q < ridgeH; q++) c.put(x, y0 + h + q, z, gableEnd && q < ridgeH - 1 ? wall : roof);
-        if (ridgeH >= 0) c.put(x, y0 + h + Math.max(0, ridgeH), z, roof);
+        for (let q = 0; q < ridgeH; q++) c.put(x, y0 + h + q, z, gableEnd && q < ridgeH - 1 ? wall : roofAt(q));
+        if (ridgeH >= 0) c.put(x, y0 + h + Math.max(0, ridgeH), z, roofAt(Math.max(0, ridgeH)));
       } else if (eaves && Math.abs(cross) <= half + 1) {
-        c.put(x, y0 + h - 1, z, roof);
+        c.put(x, y0 + h - 1, z, roofAt(-1));
       }
     }
   }
-  if (!c.includeDetails) return;
-  // Chimney and a white-framed door.
-  const chx = alongX ? fp.x0 + 2 : Math.floor((fp.x0 + fp.x1) / 2), chz = alongX ? Math.floor((fp.z0 + fp.z1) / 2) : fp.z0 + 2;
-  if (c.near(chx, chz, 2)) for (let q = 0; q < 16; q++) c.microBox(chx + 0.25, y0 + h + half - 0.5 + q * M, chz + 0.25, chx + 0.75, y0 + h + half - 0.5 + (q + 1) * M, chz + 0.75, P(0x8a5a44));
-  void trimId;
+  const chimney = () => {
+    const chx = alongX ? fp.x0 + 2 : Math.floor((fp.x0 + fp.x1) / 2), chz = alongX ? Math.floor((fp.z0 + fp.z1) / 2) : fp.z0 + 2;
+    if (c.near(chx, chz, 2)) for (let q = 0; q < 16; q++) c.microBox(chx + 0.25, y0 + h + half - 0.5 + q * M, chz + 0.25, chx + 0.75, y0 + h + half - 0.5 + (q + 1) * M, chz + 0.75, P(0x8a5a44));
+  };
+  if (!transit) {
+    if (det) chimney();
+    return;
+  }
+  // Garden plot: a gravel path to the gate, flower beds along the front and vegetable rows behind.
+  const OFF = 2, CH = 1.5;
+  const X0 = fp.x0 - OFF, X1 = fp.x1 + OFF, Z0 = fp.z0 - OFF, Z1 = fp.z1 + OFF;
+  if (!c.near((X0 + X1) / 2, (Z0 + Z1) / 2, (X1 - X0) / 2 + 1, (Z1 - Z0) / 2 + 1)) return;
+  const pathId = c.normalMat(0xcbbd9e, true), soilId = c.normalMat(0x6a4f38, true);
+  const [ox, oz] = SIDES[ds];
+  const bs = ds ^ 1;
+  const [bx, bz] = SIDES[bs];
+  for (let k = 1; k <= OFF; k++) {
+    const px = doorX + ox * k, pz = doorZ + oz * k;
+    if (c.inCrop(px, pz)) c.put(px, c.terrainAt(px, pz), pz, pathId);
+  }
+  // Back row of cells (1..2 m off the back wall) becomes a vegetable patch.
+  const backCells: [number, number][] = [];
+  if (bs < 2) for (let x = fp.x0; x < fp.x1; x++) backCells.push([x, bs === 0 ? fp.z0 - 2 : fp.z1 + 1]);
+  else for (let z = fp.z0; z < fp.z1; z++) backCells.push([bs === 2 ? fp.x0 - 2 : fp.x1 + 1, z]);
+  const vCab = P(0x5f9a3a), vCabLt = P(0x8cc05a), vStake = P(AC.woodDark), vTom = P(0xd8352a);
+  for (const [x, z] of backCells) {
+    if (!c.inCrop(x, z)) continue;
+    const g = c.terrainAt(x, z);
+    c.put(x, g, z, soilId);
+    if (!det) continue;
+    for (let q = 0; q < 64; q++) {
+      const ix = q & 7, iz = q >> 3;
+      // Rows run parallel to the back wall; plants every 3 micro voxels.
+      const across = bs < 2 ? iz : ix, alongI = bs < 2 ? ix : iz;
+      if (across !== 2 && across !== 5) continue;
+      const kind = (hashU(wrapAtomicX(x), wrapAtomicZ(z), b.salt + across, 4242) & 3);
+      const mx = x + (ix + 0.5) * M, mz = z + (iz + 0.5) * M;
+      if (kind === 3) {
+        if (alongI % 4 === 1) { for (let r = 0; r < 5; r++) c.micro(mx, g + 1 + (r + 0.5) * M, mz, r < 4 ? vStake : vCab); c.micro(mx, g + 1 + 2.5 * M, mz, vTom); }
+        continue;
+      }
+      if (alongI % 3 === 2) continue;
+      c.micro(mx, g + 1 + M * 0.5, mz, kind === 0 ? vCabLt : vCab);
+      if (alongI % 3 === 0) c.micro(mx, g + 1 + M * 1.5, mz, vCabLt);
+    }
+  }
+  if (!det) return;
+  // Flower bed along the front wall (either side of the door).
+  const flowerCols = [P(AC.poppy), P(0xe68aa8), P(AC.buttercup), P(AC.daisy), P(AC.cornflower)];
+  const vStem = P(0x4f8a33);
+  for (let k = -8; k <= 8; k++) {
+    if (Math.abs(k) < 2) continue;
+    const x = ds < 2 ? doorX + k : doorX + ox, z = ds < 2 ? doorZ + oz : doorZ + k;
+    if (!c.inCrop(x, z) || (ds < 2 ? x < fp.x0 || x >= fp.x1 : z < fp.z0 || z >= fp.z1)) continue;
+    const g = c.terrainAt(x, z);
+    for (let q = 0; q < 64; q += 2) {
+      const ix = q & 7, iz = q >> 3;
+      const across = ds < 2 ? iz : ix;
+      const nearWall = ds === 0 || ds === 2 ? 7 - across : across;
+      if (nearWall > 4 || (iz & 1)) continue;
+      const mx = x + (ix + 0.5) * M, mz = z + (iz + 0.5) * M;
+      c.micro(mx, g + 1 + M * 0.5, mz, vStem);
+      c.micro(mx, g + 1 + M * 1.5, mz, flowerCols[hashU(wrapAtomicX(x) * 8 + ix, wrapAtomicZ(z) * 8 + iz, b.salt, 4343) % flowerCols.length]);
+    }
+  }
+  // Door canopy on two posts, a step, and a bench beside the door.
+  const y = y0;
+  for (let t = -3; t <= 10; t++) {
+    const rise = Math.floor((6.5 - Math.abs(t - 3.5)) * 0.5);
+    for (let o = 0; o < 8; o++) faceMicro(c, doorX, doorZ, fD, t, y + 2 + (rise + 0.5) * M, o, t === -3 || t === 10 ? P(shade(roofC, 0.8)) : P(roofC));
+    if (t >= -2 && t <= 9) for (let o = 0; o < 6; o++) faceMicro(c, doorX, doorZ, fD, t, y + M * 0.5, o, P(AC.concreteShade));
+  }
+  for (const t of [-3, 10]) for (let r = 0; r < 17; r++) faceMicro(c, doorX, doorZ, fD, t, y + (r + 0.5) * M, 7, vFrame);
+  for (let t = 14; t < 26; t++) {
+    for (let o = 6; o < 9; o++) faceMicro(c, doorX, doorZ, fD, t, y + 3.5 * M, o, P(AC.wood));
+    faceMicro(c, doorX, doorZ, fD, t, y + 4.5 * M, 9, P(AC.wood)); faceMicro(c, doorX, doorZ, fD, t, y + 5.5 * M, 9, P(AC.wood));
+    if (t === 15 || t === 24) for (let r = 0; r < 3; r++) { faceMicro(c, doorX, doorZ, fD, t, y + (r + 0.5) * M, 6, P(AC.iron)); faceMicro(c, doorX, doorZ, fD, t, y + (r + 0.5) * M, 8, P(AC.iron)); }
+  }
+  // Picket fence 2 m out with chamfered corners and a gate in front of the door.
+  const fenceC = [0xf2efe6, 0x8a6440, 0x7fa874, 0x6f93c4][(b.salt >> 5) & 3];
+  const vFence = P(fenceC), vPost = P(shade(fenceC, 0.82));
+  const gx = ds === 2 ? X0 : ds === 3 ? X1 : doorX + 0.5, gz = ds === 0 ? Z0 : ds === 1 ? Z1 : doorZ + 0.5;
+  const pts = [[X0 + CH, Z0], [X1 - CH, Z0], [X1, Z0 + CH], [X1, Z1 - CH], [X1 - CH, Z1], [X0 + CH, Z1], [X0, Z1 - CH], [X0, Z0 + CH]];
+  for (let s = 0; s < 8; s++) {
+    const [ax, az] = pts[s], [ex, ez] = pts[(s + 1) % 8];
+    const segL = Math.hypot(ex - ax, ez - az);
+    const n = Math.max(1, Math.round(segL / M));
+    if (!c.near((ax + ex) / 2, (az + ez) / 2, Math.abs(ex - ax) / 2 + 1, Math.abs(ez - az) / 2 + 1)) continue;
+    for (let j = 0; j < n; j++) {
+      const t = (j + 0.5) / n;
+      const px = ax + (ex - ax) * t, pz = az + (ez - az) * t;
+      if (!c.inCrop(px, pz)) continue;
+      const dg = Math.hypot(px - gx, pz - gz);
+      if (dg < 0.6) continue;
+      const g = c.terrainAt(px, pz) + 1;
+      const post = j % 12 === 0 || j === n - 1 || dg < 0.75;
+      if (post) { for (let r = 0; r < 7; r++) c.micro(px, g + (r + 0.5) * M, pz, vPost); continue; }
+      c.micro(px, g + 1.5 * M, pz, vFence); c.micro(px, g + 3.5 * M, pz, vFence);
+      if ((j & 1) === 0) { c.micro(px, g + 0.5 * M, pz, vFence); c.micro(px, g + 2.5 * M, pz, vFence); c.micro(px, g + 4.5 * M, pz, vFence); }
+    }
+  }
+  chimney();
+  void trimId; void bx; void bz;
 }
 
 /** Long gabled kolkhoz barn: whitewashed walls, red or green pitched roof, big doors at the ends. */
-function drawBarn(c: AtomicCanvas, b: AtomicBuilding) {
+function drawBarn(c: AtomicCanvas, b: AtomicBuilding, transit: boolean) {
   const fp = footprint(b);
   const alongX = fp.x1 - fp.x0 >= fp.z1 - fp.z0;
   const half = (alongX ? fp.z1 - fp.z0 : fp.x1 - fp.x0) / 2;
@@ -543,6 +1164,7 @@ function drawBarn(c: AtomicCanvas, b: AtomicBuilding) {
   const roofC = (b.salt & 3) === 0 ? AC.roofGreen : (b.salt & 3) === 1 ? AC.roofSlate : AC.roofRed;
   const wall = c.normalMat(0xeee8da), wallBase = c.normalMat(AC.limeShade), roof = c.normalMat(roofC), door = c.normalMat(0x7a4a2e);
   const trim = c.normalMat(0xffffff);
+  let ridgeMax = 0;
   for (let z = Math.max(c.oz, fp.z0 - 1); z < Math.min(c.Z1, fp.z1 + 1); z++) {
     for (let x = Math.max(c.ox, fp.x0 - 1); x < Math.min(c.X1, fp.x1 + 1); x++) {
       const inside = fp.inside(x, z);
@@ -560,16 +1182,52 @@ function drawBarn(c: AtomicCanvas, b: AtomicBuilding) {
           const isWin = side && !end && y === y0 + 2 && along % 4 === 2;
           c.put(x, y, z, isDoor ? door : isWin ? c.normalMat(AC.windowDark) : y === y0 + wallH - 1 && (side || end) ? trim : wall);
         }
-        for (let q = 0; q <= ridge; q++) c.put(x, y0 + wallH + q, z, end && q < ridge ? wall : roof);
+        // Hay-loft hatch in the gable above the main doors.
+        for (let q = 0; q <= ridge; q++) c.put(x, y0 + wallH + q, z, end && q < ridge ? (transit && q === 1 && Math.abs(cross) < 0.6 ? door : wall) : roof);
       } else if (Math.abs(cross) <= half + 1 && (alongX ? x >= fp.x0 && x < fp.x1 : z >= fp.z0 && z < fp.z1)) {
         c.put(x, y0 + wallH - 1, z, roof);
       }
     }
   }
+  if (!transit || !c.includeDetails) return;
+  {
+    const crossMin = Math.round(half * 2) % 2 ? 0 : 0.5;
+    ridgeMax = Math.floor((half + 1 - crossMin) * 0.75);
+  }
+  const P = c.pack;
+  const vWhite = P(0xf4f1e8), vLouvre = P(0x5a3520);
+  // Ledged-and-braced doors: white frame, meeting stile and X braces on both leaves.
+  const midC = alongX ? (fp.z0 + fp.z1) / 2 : (fp.x0 + fp.x1) / 2;
+  let lo = Infinity, hi = -Infinity;
+  for (let k = Math.floor(midC - 3); k <= Math.ceil(midC + 3); k++) if (Math.abs(k + 0.5 - midC) < 2) { lo = Math.min(lo, k); hi = Math.max(hi, k + 1); }
+  for (const endSide of [0, 1]) {
+    const plane = alongX ? (endSide ? fp.x1 + M * 0.5 : fp.x0 - M * 0.5) : (endSide ? fp.z1 + M * 0.5 : fp.z0 - M * 0.5);
+    const put = (s: number, y: number) => alongX ? c.micro(plane, y, s, vWhite) : c.micro(s, y, plane, vWhite);
+    const cx = alongX ? plane : midC, cz = alongX ? midC : plane;
+    if (!c.near(cx, cz, 3)) continue;
+    const H = 3, mid = (lo + hi) / 2;
+    for (let s = lo + M / 2; s < hi; s += M) put(s, y0 + H - M * 0.5);
+    for (let r = 0; r < H * 8; r++) { put(lo + M * 0.5, y0 + (r + 0.5) * M); put(hi - M * 0.5, y0 + (r + 0.5) * M); put(mid - M * 0.5, y0 + (r + 0.5) * M); }
+    for (const [s0, s1] of [[lo, mid], [mid, hi]]) {
+      const n = H * 8;
+      for (let i = 0; i < n; i++) {
+        const t = (i + 0.5) / n;
+        put(s0 + (s1 - s0) * t, y0 + t * H); put(s1 - (s1 - s0) * t, y0 + t * H);
+      }
+    }
+  }
+  // Louvred ventilator on the ridge.
+  const vx = Math.floor((fp.x0 + fp.x1) / 2), vz = Math.floor((fp.z0 + fp.z1) / 2);
+  if (c.near(vx, vz, 2)) {
+    const yv = y0 + wallH + ridgeMax + 1;
+    c.put(vx, yv, vz, c.normalMat(0xf4f1e8));
+    for (let f = 0; f < 4; f++) for (let t = 1; t < 7; t++) for (const r of [2, 4]) faceMicro(c, vx, vz, f, t, yv + (r + 0.5) * M, 0, vLouvre);
+    for (let r = 0; r < 4; r++) c.microBox(vx - M + r * M, yv + 1 + r * M, vz - M + r * M, vx + 1 + M - r * M, yv + 1 + (r + 1) * M, vz + 1 + M - r * M, P(roofC));
+  }
 }
 
-/** Tall white grain silo with a steel cap and a red band. */
-function drawSilo(c: AtomicCanvas, b: AtomicBuilding) {
+/** Tall white grain silo with a steel cap, a red band and a caged ladder. */
+function drawSilo(c: AtomicCanvas, b: AtomicBuilding, transit: boolean) {
   const y0 = b.base + 1, H = 15 + (b.salt % 5), R = b.r;
   const P = c.pack;
   c.solid(b.x - R - 1, y0 - 2, b.z - R - 1, b.x + R + 1, y0 + H + R + 1, b.z + R + 1, (x, y, z) => {
@@ -585,15 +1243,31 @@ function drawSilo(c: AtomicCanvas, b: AtomicBuilding) {
     const a = Math.atan2(z - b.z, x - b.x);
     return P(mod(a * 12 / TAU, 1) < 0.1 ? 0xdedbd2 : mod(yy, 2.5) < 0.15 ? 0xd6d2c8 : 0xf1eee6);
   }, 0.3);
+  if (!transit || !c.includeDetails || !c.near(b.x, b.z, R + 2)) return;
+  const vSteel = P(AC.steel, 'metal', 40);
+  const ux = Math.cos(b.face), uz = Math.sin(b.face), tx = -uz, tz = ux;
+  const rr = R + 0.2;
+  for (let y = y0 + 0.5; y < y0 + H; y += M) {
+    for (const sd of [-0.25, 0.25]) c.micro(b.x + ux * rr + tx * sd, y, b.z + uz * rr + tz * sd, vSteel);
+    if (Math.round((y - y0 - 0.5) / M) % 3 === 0) for (let q = -1; q <= 1; q++) c.micro(b.x + ux * rr + tx * q * M, y, b.z + uz * rr + tz * q * M, vSteel);
+  }
+  for (let y = y0 + 2.5; y < y0 + H; y += 0.75) {
+    for (let a = 0; a <= Math.PI + 0.01; a += 0.2) {
+      const o = rr + 0.05 + Math.sin(a) * 0.45, s = Math.cos(a) * 0.4;
+      c.micro(b.x + ux * o + tx * s, y, b.z + uz * o + tz * s, vSteel);
+    }
+  }
 }
 
-/** Glass growing house: white frame, translucent gable roof and walls. */
-function drawGreenhouse(c: AtomicCanvas, b: AtomicBuilding) {
+/** Glass growing house: white frame, translucent gable roof and walls, seedling rows inside. */
+function drawGreenhouse(c: AtomicCanvas, b: AtomicBuilding, transit: boolean) {
   const fp = footprint(b);
   const alongX = fp.x1 - fp.x0 >= fp.z1 - fp.z0;
   const half = (alongX ? fp.z1 - fp.z0 : fp.x1 - fp.x0) / 2;
   const y0 = b.base + 1;
   const glass = c.glassMat(0xcfeadf, 62), frame = c.normalMat(0xf4f5f2), base = c.normalMat(AC.limeShade), bed = c.normalMat(0x4f7d2e);
+  const P = c.pack;
+  const vLeaf = P(0x3f7a2e), vLeafLt = P(0x6fae44), vFruit = P(0xd8352a);
   for (let z = Math.max(c.oz, fp.z0); z < Math.min(c.Z1, fp.z1); z++) {
     for (let x = Math.max(c.ox, fp.x0); x < Math.min(c.X1, fp.x1); x++) {
       if (!fp.inside(x, z)) continue;
@@ -603,10 +1277,19 @@ function drawGreenhouse(c: AtomicCanvas, b: AtomicBuilding) {
       for (let y = Math.min(ground, y0 - 1); y < y0; y++) c.put(x, y, z, base);
       const edge = FACES.some(([dx, dz]) => !fp.inside(x + dx, z + dz));
       const top = y0 + 2 + Math.floor(half - Math.abs(cross));
-      if (!edge) c.put(x, y0, z, Math.abs(cross) < 0.8 ? base : bed);
+      const isBed = !edge && Math.abs(cross) >= 0.8;
+      if (!edge) c.put(x, y0, z, isBed ? bed : base);
       for (let y = y0 + (edge ? 0 : 1); y <= top; y++) {
         if (!edge && y < top) continue;
         c.put(x, y, z, along % 3 === 0 || y === top && Math.abs(cross) < 0.8 ? frame : glass);
+      }
+      if (transit && isBed && c.includeDetails) {
+        for (const [px, pz] of [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {
+          const hh = hashU(wrapAtomicX(x) * 2 + (px > 0.5 ? 1 : 0), wrapAtomicZ(z) * 2 + (pz > 0.5 ? 1 : 0), b.salt, 5353);
+          const tall = 2 + (hh & 1);
+          for (let r = 0; r < tall; r++) c.micro(x + px, y0 + 1 + (r + 0.5) * M, z + pz, r === tall - 1 ? vLeafLt : vLeaf);
+          if ((hh & 6) === 0) c.micro(x + px + M, y0 + 1 + 1.5 * M, z + pz, vFruit);
+        }
       }
     }
   }

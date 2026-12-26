@@ -9,7 +9,7 @@ import {
   TORUS_GREF,
 } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import {
-  TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
+  TERRAIN_GENERATOR_AETHER_ARCHIPELAGO, TERRAIN_GENERATOR_AETHER_CITADELS,
   TERRAIN_GENERATOR_ATOMS,
   TERRAIN_GENERATOR_COPPER_METROPOLIS,
   TERRAIN_GENERATOR_NATURE,
@@ -39,6 +39,7 @@ function createLookingCamera(
 
 test('placeholderElevationForWorld matches each world reference altitude', () => {
   assert.equal(placeholderElevationForWorld(TERRAIN_GENERATOR_AETHER_ARCHIPELAGO), 64.08);
+  assert.equal(placeholderElevationForWorld(TERRAIN_GENERATOR_AETHER_CITADELS), 64.08);
   assert.equal(placeholderElevationForWorld(TERRAIN_GENERATOR_COPPER_METROPOLIS), 2.08);
   assert.equal(placeholderElevationForWorld(TERRAIN_GENERATOR_ATOMS), 12.08);
   assert.equal(placeholderElevationForWorld(TERRAIN_GENERATOR_NATURE), TORUS_GREF + 0.08);

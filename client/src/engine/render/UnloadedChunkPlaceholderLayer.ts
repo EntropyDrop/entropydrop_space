@@ -34,7 +34,7 @@ import {
   projectBentSphereForView,
 } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import {
-  TERRAIN_GENERATOR_AETHER_ARCHIPELAGO,
+  TERRAIN_GENERATOR_AETHER_ARCHIPELAGO, TERRAIN_GENERATOR_AETHER_CITADELS,
   TERRAIN_GENERATOR_ATOMS,
   TERRAIN_GENERATOR_COPPER_METROPOLIS,
 } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
@@ -71,7 +71,7 @@ export interface UnloadedPlaceholderStats {
 
 /** Choose a continuous world-appropriate reference altitude for unloaded chunk pads. */
 export function placeholderElevationForWorld(terrainGeneratorVersion?: number | null): number {
-  if (terrainGeneratorVersion === TERRAIN_GENERATOR_AETHER_ARCHIPELAGO) return 64.08;
+  if (terrainGeneratorVersion === TERRAIN_GENERATOR_AETHER_ARCHIPELAGO || terrainGeneratorVersion === TERRAIN_GENERATOR_AETHER_CITADELS) return 64.08;
   if (terrainGeneratorVersion === TERRAIN_GENERATOR_COPPER_METROPOLIS) return 2.08;
   if (terrainGeneratorVersion === TERRAIN_GENERATOR_ATOMS) return 12.08;
   return TORUS_GREF + 0.08;

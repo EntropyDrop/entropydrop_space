@@ -1,14 +1,62 @@
+import { readFile } from 'node:fs/promises';
 import { defineConfig, loadEnv, searchForWorkspaceRoot } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { devTrafficFixture } from './tools/dev-traffic-fixture.mjs';
 import { compilerWorkerBoundary } from './tools/compiler-worker-boundary.mjs';
 import { devTutorialLevel } from './tools/dev-tutorial-level.mjs';
 
+const clientIndexPath = fileURLToPath(new URL('./index.html', import.meta.url));
+const clientManifestPath = fileURLToPath(new URL('./public/manifest.webmanifest', import.meta.url));
+
+/** Mount /space/offline/ against live sources during local Vite development. */
+function devOfflineRoute() {
+  return {
+    name: 'dev-offline-route',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use(async (request, response, next) => {
+        const requestUrl = request.url || '/';
+        const url = new URL(requestUrl, 'http://vite.local');
+        if (url.pathname === '/space/offline') {
+          response.statusCode = 307;
+          response.setHeader('Location', `/space/offline/${url.search}`);
+          response.end();
+          return;
+        }
+        if (url.pathname === '/space/offline/manifest.webmanifest') {
+          try {
+            response.statusCode = 200;
+            response.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            response.end(await readFile(clientManifestPath));
+          } catch (error) {
+            next(error);
+          }
+          return;
+        }
+        if (url.pathname !== '/space/offline/' && url.pathname !== '/space/offline/index.html') {
+          next();
+          return;
+        }
+        try {
+          const source = (await readFile(clientIndexPath, 'utf8'))
+            .replace('Preparing Space…', 'Preparing your offline world…');
+          const html = await server.transformIndexHtml(requestUrl, source);
+          response.statusCode = 200;
+          response.setHeader('Content-Type', 'text/html; charset=utf-8');
+          response.end(html);
+        } catch (error) {
+          next(error);
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, fileURLToPath(new URL('../', import.meta.url)), 'VITE_');
   const offline = mode === 'offline';
   return {
-  plugins: [devTrafficFixture(), devTutorialLevel(), compilerWorkerBoundary(), ...(offline ? [{
+  plugins: [devTrafficFixture(), devTutorialLevel(), devOfflineRoute(), compilerWorkerBoundary(), ...(offline ? [{
     name: 'offline-distribution',
     transformIndexHtml(html) {
       return html.replace(/(<meta http-equiv="Content-Security-Policy" content=")[^"]+/, `$1${[

@@ -26,7 +26,10 @@
  *     the node's level, radially, so every junction is an at-grade T on a flat plateau.
  *   - Towns use radial-ring (plaza roundabout, spokes, middle ring) or orthogonal grid
  *     layouts; all their streets lie on the town plateau and meet at grade.
- *   - Elevated monorails link neighbouring towns high above everything else.
+ *   - An elevated monorail network serves every town: east-west lines along each site row,
+ *     north-south lines in well-spaced columns meeting them at two-level interchanges, straight
+ *     through-stations, A*-routed curvature- and grade-limited viaducts (see the monorail section).
+ *   - Towns also plan courtyard yards (playgrounds, sports courts, laundry yards) and entry steles.
  */
 
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '../../torus/TorusWorld.ts';
@@ -427,6 +430,8 @@ export interface AtomicBuilding {
   salt: number;
   /** Outward facing direction of the main facade (towards the street). */
   face: number;
+  /** For an arc the street borders either the outer or the inner radius. */
+  streetOnOutside?: boolean;
   minX: number; maxX: number; minZ: number; maxZ: number;
 }
 
@@ -451,9 +456,33 @@ export interface AtomicLandmark {
 
 export interface AtomicSpan {
   id: string;
+  /** 0 = east-west line (along a site row), 1 = north-south line (along a column). */
+  axis: 0 | 1;
+  /** Site of the start town (this copy) and of the end town. */
+  i: number; j: number; i1: number; j1: number;
+  /** Line colour (station bands, train liveries, signs). */
+  color: number;
   pts: AtomicPoint[];
   stations: { s: number; x: number; z: number; y: number; tx: number; tz: number; nodeKey: string }[];
   minX: number; maxX: number; minZ: number; maxZ: number;
+}
+
+/** Monorail through-station of a town: platform centre, line direction, platform level and the
+ * distance along the line to where it leaves the town. */
+export interface RailStation { x: number; z: number; tx: number; tz: number; y: number; exitF: number; exitB: number; nodeKey: string }
+
+/** East-west lines link towns up to this many site cells apart. */
+const RAIL_REACH = 3;
+export const RAIL_COLORS_EW = [0xc8302c, 0x2f6fb8, 0x3c9a52, 0xe08a26];
+export const RAIL_COLORS_NS = [0x8a4fb0, 0x23a3a0, 0xd25a8c];
+
+function shiftSpan(c: AtomicSpan, di: number, dj: number, dx: number, dz: number): AtomicSpan {
+  return {
+    ...c, i: c.i + di, j: c.j + dj, i1: c.i1 + di, j1: c.j1 + dj,
+    pts: c.pts.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
+    stations: c.stations.map(st => ({ ...st, x: st.x + dx, z: st.z + dz })),
+    minX: c.minX + dx, maxX: c.maxX + dx, minZ: c.minZ + dz, maxZ: c.maxZ + dz,
+  };
 }
 
 export interface AtomicNodePlan {
@@ -465,7 +494,14 @@ export interface AtomicNodePlan {
   plazas: { x: number; z: number; r: number; square: number }[];
   /** Formal lakeside parks (drawn with their promenade, quay and flowerbeds). */
   parks: AtomicPark[];
+  /** Courtyard yards and roadside props (playgrounds, sports courts, laundry yards, entry steles). */
+  props: AtomicProp[];
 }
+
+export const PROP = { PLAYGROUND: 0, COURT: 1, LAUNDRY: 2, STELE: 3 } as const;
+
+/** A small planned feature on open ground: centre, footprint radius, facing angle, ground level. */
+export interface AtomicProp { id: string; kind: number; x: number; z: number; r: number; angle: number; base: number; salt: number }
 
 const key2 = (i: number, j: number) => (i + 30000) * 60000 + (j + 30000);
 
@@ -516,7 +552,10 @@ interface SiteShape {
   base: number;
 }
 
+export type AtomicLayout = 'classic' | 'transit';
+
 export class AtomicWorld {
+  readonly layout: AtomicLayout = 'transit';
   readonly seed: number;
   private siteMemo = new Map<number, SiteShape>();
   private nodeMemo = new Map<number, AtomicNode>();
@@ -652,7 +691,7 @@ export class AtomicWorld {
 
   // ---- sites & nodes -----------------------------------------------------------------
 
-  private canon(i: number, j: number) {
+  protected canon(i: number, j: number) {
     const a = mod(i, NI), b = mod(j, NJ);
     return { a, b, dx: ((i - a) / NI) * ATOMIC_W, dz: ((j - b) / NJ) * ATOMIC_D };
   }
@@ -1261,102 +1300,11 @@ export class AtomicWorld {
       }
     }
     const cell = (pt: P2) => clamp(Math.round((pt.x - minX) / G), 0, nx - 1) + clamp(Math.round((pt.z - minZ) / G), 0, nz - 1) * nx;
-    const start = cell(p0), goal = cell(p1);
-    const gx = goal % nx, gz = Math.floor(goal / nx);
-    // Heading-aware search: state = cell * 16 + heading. Each step may turn by at most one heading
-    // (22.5 deg on average) and turning costs extra, so routes leave and enter the radial pads
-    // straight and bend with a gentle radius by construction.
-    const HD = 16;
-    const DIRS: [number, number][] = [[1, 0], [2, 1], [1, 1], [1, 2], [0, 1], [-1, 2], [-1, 1], [-2, 1], [-1, 0], [-2, -1], [-1, -1], [-1, -2], [0, -1], [1, -2], [1, -1], [2, -1]];
-    const headingOf = (dx: number, dz: number) => {
-      let best = 0, bd = -Infinity;
-      for (let h = 0; h < HD; h++) {
-        const l = Math.hypot(DIRS[h][0], DIRS[h][1]);
-        const d = (DIRS[h][0] * dx + DIRS[h][1] * dz) / l;
-        if (d > bd) { bd = d; best = h; }
-      }
-      return best;
-    };
-    const S = N * HD;
-    const dist = new Float64Array(S).fill(Infinity);
-    const from = new Int32Array(S).fill(-1);
-    const closed = new Uint8Array(S);
-    // Binary heap of (f, state).
-    const heapF: number[] = [], heapI: number[] = [];
-    const push = (f: number, i: number) => {
-      let c = heapF.length;
-      heapF.push(f); heapI.push(i);
-      while (c > 0) {
-        const p = (c - 1) >> 1;
-        if (heapF[p] < f || (heapF[p] === f && heapI[p] <= i)) break;
-        heapF[c] = heapF[p]; heapI[c] = heapI[p];
-        c = p;
-      }
-      heapF[c] = f; heapI[c] = i;
-    };
-    const pop = () => {
-      const top = heapI[0];
-      const lf = heapF.pop()!, li = heapI.pop()!;
-      if (heapF.length) {
-        let c = 0;
-        const n = heapF.length;
-        for (;;) {
-          let m = c * 2 + 1;
-          if (m >= n) break;
-          if (m + 1 < n && (heapF[m + 1] < heapF[m] || (heapF[m + 1] === heapF[m] && heapI[m + 1] < heapI[m]))) m++;
-          if (heapF[m] > lf || (heapF[m] === lf && heapI[m] > li)) break;
-          heapF[c] = heapF[m]; heapI[c] = heapI[m];
-          c = m;
-        }
-        heapF[c] = lf; heapI[c] = li;
-      }
-      return top;
-    };
-    const hEst = (i: number) => Math.hypot((i % nx) - gx, Math.floor(i / nx) - gz) * G * 0.8;
-    const h0 = headingOf(dir0.x, dir0.z), h1 = headingOf(dir1.x, dir1.z);
-    const s0 = start * HD + h0;
-    dist[s0] = 0;
-    push(hEst(start), s0);
-    let goalState = -1;
-    while (heapF.length) {
-      const st = pop();
-      if (closed[st]) continue;
-      closed[st] = 1;
-      const u = (st / HD) | 0, h = st % HD;
-      if (u === goal) {
-        const dh = Math.min(Math.abs(h - h1), HD - Math.abs(h - h1));
-        if (dh <= 1) { goalState = st; break; }
-      }
-      const ux = u % nx, uz = (u / nx) | 0;
-      for (let t = -1; t <= 1; t++) {
-        const h2 = (h + t + HD) % HD;
-        const [ddx, ddz] = DIRS[h2];
-        const vx = ux + ddx, vz = uz + ddz;
-        if (vx < 0 || vz < 0 || vx >= nx || vz >= nz) continue;
-        const v = vx + vz * nx;
-        const s2 = v * HD + h2;
-        if (closed[s2]) continue;
-        const L = Math.hypot(ddx, ddz) * G;
-        const slope = Math.abs(hgt[v] - hgt[u]) / L;
-        const c = L * (1 + Math.min(5, (slope / 0.07) ** 2 * 0.55) + Math.max(0, extra[v] + extra[u]) * 0.5) + (t ? 22 : 0);
-        const nd = dist[st] + c;
-        if (nd < dist[s2]) {
-          dist[s2] = nd;
-          from[s2] = st;
-          push(nd + hEst(v), s2);
-        }
-      }
-    }
-    const path: P2[] = [];
-    if (goalState < 0) return [p0, p1];
-    let c = goalState;
-    while (c >= 0) {
-      const u = (c / HD) | 0;
-      path.push({ x: minX + (u % nx) * G, z: minZ + ((u / nx) | 0) * G });
-      if (c === s0) break;
-      c = from[c];
-    }
-    path.reverse();
+    const path = headingSearch(nx, nz, G, minX, minZ, cell(p0), cell(p1), dir0, dir1, (u, v, L, turned) => {
+      const slope = Math.abs(hgt[v] - hgt[u]) / L;
+      return L * (1 + Math.min(5, (slope / 0.07) ** 2 * 0.55) + Math.max(0, extra[v] + extra[u]) * 0.5) + (turned ? 22 : 0);
+    });
+    if (!path) return [p0, p1];
     path[0] = { ...p0 };
     path[path.length - 1] = { ...p1 };
     return path;
@@ -1412,67 +1360,7 @@ export class AtomicWorld {
       }
     }
     const path = this.route(e0.guide, e1.guide, { x: e0.ux, z: e0.uz }, { x: -e1.ux, z: -e1.uz }, n0.H, n1.H, avoid, salt, rays, obstacles);
-    // Simplify (Douglas-Peucker), then relax into gentle curves with fixed ends.
-    // Grid snapping near the guides causes lateral jogs: let the spline span the first metres.
-    const trimmed = path.filter((pt, q) => q === 0 || q === path.length - 1
-      || (Math.hypot(pt.x - path[0].x, pt.z - path[0].z) > 34 && Math.hypot(pt.x - path[path.length - 1].x, pt.z - path[path.length - 1].z) > 34));
-    const simplified = douglasPeucker(trimmed.length >= 2 ? trimmed : path, 7);
-    let ctrl: P2[] = [];
-    for (let q = 0; q + 1 < simplified.length; q++) {
-      const p = simplified[q], r = simplified[q + 1];
-      const L = Math.hypot(r.x - p.x, r.z - p.z);
-      const steps = Math.max(1, Math.round(L / 24));
-      for (let t = 0; t < steps; t++) ctrl.push({ x: lerp(p.x, r.x, t / steps), z: lerp(p.z, r.z, t / steps) });
-    }
-    ctrl.push(simplified[simplified.length - 1]);
-    // Taubin (lambda/mu) smoothing rounds corners without shrinking curves into lakes.
-    // The radial pads and guides are fixed so the road leaves each ring perpendicular.
-    ctrl = [e0.pad, ...ctrl, e1.pad];
-    const fixedN = 2;
-    for (let it = 0; it < 40; it++) {
-      const f = it % 2 === 0 ? 0.5 : -0.53;
-      const next = ctrl.map(p => ({ ...p }));
-      for (let q = fixedN; q + fixedN < ctrl.length; q++) {
-        next[q].x = ctrl[q].x + f * ((ctrl[q - 1].x + ctrl[q + 1].x) * 0.5 - ctrl[q].x);
-        next[q].z = ctrl[q].z + f * ((ctrl[q - 1].z + ctrl[q + 1].z) * 0.5 - ctrl[q].z);
-      }
-      ctrl = next;
-    }
-    // Curvature-bounded geometry: trace a vehicle with a minimum turning radius from each ring
-    // exit along the smoothed route (pure pursuit), then blend the two traces where they meet.
-    const poly = resample(ctrl, 2).map(p => ({ x: p.x, z: p.z }));
-    const fwd = pursue(e0.guide, Math.atan2(e0.uz, e0.ux), poly, 1 / 75);
-    // The return trace follows the forward trace back from the far ring; where it has merged
-    // onto it, the two are spliced (same position and heading, so the join is seamless).
-    const fpts = fwd.map(e => e.p);
-    const bwd = pursue(e1.guide, Math.atan2(e1.uz, e1.ux), [...fpts].reverse(), 1 / 75);
-    // Splice where the return trace best matches the forward one (position and heading).
-    let bestM = -1, bestI = -1, bestScore = Infinity;
-    // Splice in the middle half, away from both rings, so each end keeps its exact radial exit.
-    for (let m = Math.max(12, Math.floor(bwd.length * 0.3)); m < Math.min(bwd.length - 2, Math.ceil(bwd.length * 0.7)); m++) {
-      const q = bwd[m].p;
-      let bi = -1, bd = Infinity;
-      const lo = Math.max(10, fpts.length - m - 80), hi = Math.min(fpts.length - 2, fpts.length - m + 80);
-      for (let f = lo; f <= hi; f++) { const d = (fpts[f].x - q.x) ** 2 + (fpts[f].z - q.z) ** 2; if (d < bd) { bd = d; bi = f; } }
-      if (bi < 0) continue;
-      const qp = bwd[m + 2].p, fp = fpts[Math.max(0, bi - 2)];
-      const hb = Math.atan2(q.z - qp.z, q.x - qp.x), hf = Math.atan2(fpts[bi].z - fp.z, fpts[bi].x - fp.x);
-      const score = Math.sqrt(bd) + 12 * Math.abs(centered(hb - hf, Math.PI * 2));
-      if (score < bestScore) { bestScore = score; bestM = m; bestI = bi; }
-    }
-    let curve: P2[];
-    if (bestM < 0) curve = fpts;
-    else {
-      curve = fpts.slice(0, bestI).concat(bwd.slice(0, bestM + 1).map(e => e.p).reverse());
-      // Ease any residual offset around the splice (wider for larger mismatches).
-      const j = bestI;
-      const win = Math.round(clamp(24 + bestScore * 10, 24, 80));
-      for (let it = 0; it < 30 + win; it++) {
-        for (let q = Math.max(1, j - win); q < Math.min(curve.length - 1, j + win); q++) {
-          curve[q] = { x: (curve[q - 1].x + curve[q + 1].x) * 0.5 * 0.6 + curve[q].x * 0.4, z: (curve[q - 1].z + curve[q + 1].z) * 0.5 * 0.6 + curve[q].z * 0.4 };
-        }
-      }
-    }
+    const curve = smoothRoute(e0, e1, path, 7, 24, 1 / 75);
     const raw: P2[] = [e0.ring, e0.pad, ...curve, e1.pad, e1.ring];
     const pts = resample(raw, 1);
     const terr = this.sampleTerrain(pts);
@@ -1592,6 +1480,7 @@ export class AtomicWorld {
         landmarks: c.landmarks.map(o => shiftBox(o, dx, dz)),
         plazas: c.plazas.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
         parks: c.parks.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
+        props: c.props.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
       };
     } else {
       plan = this.buildPlan(a, b);
@@ -1634,7 +1523,7 @@ export class AtomicWorld {
     const buildings: AtomicBuilding[] = [];
     const landmarks: AtomicLandmark[] = [];
     const plazas: AtomicNodePlan['plazas'] = [];
-    const plan: AtomicNodePlan = { node: n, decks, buildings, landmarks, plazas, parks: [] };
+    const plan: AtomicNodePlan = { node: n, decks, buildings, landmarks, plazas, parks: [], props: [] };
     if (n.kind === 'pass') return plan;
     const key = n.key;
     const H = n.H;
@@ -1772,11 +1661,14 @@ export class AtomicWorld {
     // Suburban cottages and hamlet houses around the ring.
     if (n.kind === 'town' || n.kind === 'hamlet') this.suburbs(n, all, buildings, landmarks, avoidAngles, rnd);
 
-    // Keep the monorail corridor and its stations clear of buildings and secondary landmarks.
-    const lines = [
-      this.span(a, b), this.span(a - 1, b), this.span(a - 2, b),
-      this.spanNS(a, b), this.spanNS(a, b - 1),
-    ].filter((sp): sp is AtomicSpan => !!sp);
+    // Keep the monorail corridors (any line passing the town, not only its own) and the stations
+    // clear of buildings and secondary landmarks.
+    const reachN = n.R + n.ringHW + 110;
+    const lines = this.layout === 'classic'
+      ? [this.span(a, b), this.span(a - 1, b), this.span(a - 2, b), this.spanNS(a, b), this.spanNS(a, b - 1)]
+        .filter((sp): sp is AtomicSpan => !!sp)
+      : this.spansIn(cx - reachN, cx + reachN, cz - reachN, cz + reachN);
+    let railBlocked: (x: number, z: number, pad: number) => boolean = () => false;
     if (lines.length) {
       const G2 = 6;
       const near = new Map<number, P2[]>();
@@ -1817,7 +1709,15 @@ export class AtomicWorld {
         }
         return out;
       };
-      for (let q = buildings.length - 1; q >= 0; q--) if (samples(buildings[q]).some(p => blocked(p.x, p.z, 1))) buildings.splice(q, 1);
+      // Buildings under a line are split around its corridor (perimeter blocks get a gap the beam
+      // passes through); pieces too short to stand on their own, and small buildings, are dropped.
+      const kept: AtomicBuilding[] = [];
+      for (const o of buildings) {
+        if (!samples(o).some(p => blocked(p.x, p.z, 1))) kept.push(o);
+        else if (this.layout === 'transit') kept.push(...splitAroundRail(o, blocked));
+      }
+      buildings.length = 0;
+      buildings.push(...kept);
       for (let q = landmarks.length - 1; q >= 0; q--) {
         const l = landmarks[q];
         if (l.id.startsWith('lm:')) continue;
@@ -1825,8 +1725,117 @@ export class AtomicWorld {
         for (let t = 0; t < 8; t++) pts.push({ x: l.x + Math.cos(t * Math.PI / 4) * l.r, z: l.z + Math.sin(t * Math.PI / 4) * l.r });
         if (pts.some(p => blocked(p.x, p.z, 2))) landmarks.splice(q, 1);
       }
+      railBlocked = blocked;
     }
+    if (this.layout === 'transit' && n.kind === 'town') this.townProps(n, plan, all, railBlocked, rnd);
     return plan;
+  }
+
+  /** Courtyard yards (playgrounds, sports courts, laundry yards) on open lawns inside a town, and
+   * entry steles beside each trunk road just outside the ring boulevard. */
+  private townProps(n: AtomicNode, plan: AtomicNodePlan, roads: AtomicDeck[], railBlocked: (x: number, z: number, pad: number) => boolean,
+    rnd: (salt: number, x?: number, z?: number) => number) {
+    const { x: cx, z: cz, H, key } = n;
+    const G = 6;
+    const grid = new Map<number, { x: number; z: number; hw: number }[]>();
+    for (const d of roads) {
+      for (let k = 0; k < d.pts.length; k += 2) {
+        const p = d.pts[k];
+        const gk = key2(Math.floor(p.x / G), Math.floor(p.z / G));
+        let arr = grid.get(gk);
+        if (!arr) { arr = []; grid.set(gk, arr); }
+        arr.push({ x: p.x, z: p.z, hw: d.hw });
+      }
+    }
+    for (const [ax, di, dj] of [[0, 0, 0], [0, -1, 0], [1, 0, 0], [1, 0, -1]] as [0 | 1, number, number][]) {
+      const e = this.edge(ax, n.i + di, n.j + dj);
+      if (!e) continue;
+      for (let k = 0; k < e.pts.length; k += 2) {
+        const p = e.pts[k];
+        if ((p.x - cx) ** 2 + (p.z - cz) ** 2 > (n.R + 120) ** 2) continue;
+        const gk = key2(Math.floor(p.x / G), Math.floor(p.z / G));
+        let arr = grid.get(gk);
+        if (!arr) { arr = []; grid.set(gk, arr); }
+        arr.push({ x: p.x, z: p.z, hw: e.hw });
+      }
+    }
+    const roadClear = (x: number, z: number, r: number) => {
+      const gx = Math.floor(x / G), gz = Math.floor(z / G), span = Math.ceil((r + 12) / G);
+      for (let u = gx - span; u <= gx + span; u++) for (let v = gz - span; v <= gz + span; v++) {
+        for (const p of grid.get(key2(u, v)) ?? []) if ((p.x - x) ** 2 + (p.z - z) ** 2 < (p.hw + r + 0.6) ** 2) return false;
+      }
+      return true;
+    };
+    const buildingDist = (b: AtomicBuilding, x: number, z: number) => {
+      if (b.shape === 'rect') return Math.hypot(Math.max(0, Math.abs(x - b.x) - b.hx), Math.max(0, Math.abs(z - b.z) - b.hz));
+      if (b.shape === 'round') return Math.hypot(x - b.x, z - b.z) - b.r;
+      const r = Math.hypot(x - b.x, z - b.z);
+      const mid = (b.a0 + b.a1) / 2, half = (b.a1 - b.a0) / 2;
+      const da = Math.max(0, Math.abs(centered(Math.atan2(z - b.z, x - b.x) - mid, Math.PI * 2)) - half) * r;
+      return Math.hypot(Math.max(0, b.r0 - r, r - b.r1), da);
+    };
+    const clear = (x: number, z: number, r: number) => {
+      if (!roadClear(x, z, r)) return false;
+      for (const b of plan.buildings) {
+        if (x + r + 3 < b.minX || x - r - 3 > b.maxX || z + r + 3 < b.minZ || z - r - 3 > b.maxZ) continue;
+        if (buildingDist(b, x, z) < r + 1.2) return false;
+      }
+      for (const l of plan.landmarks) if (Math.hypot(x - l.x, z - l.z) < l.r + r + 3) return false;
+      for (const p of plan.plazas) if (Math.hypot(x - p.x, z - p.z) < p.r * (p.square === 1 ? 1.42 : 1) + r + 2) return false;
+      for (const pk of plan.parks) if (parkSdf(pk, x, z) < r + 4) return false;
+      for (const o of plan.props) if (Math.hypot(x - o.x, z - o.z) < o.r + r + 5) return false;
+      for (let t = 0; t < 9; t++) {
+        const rr = t === 0 ? 0 : r + 1;
+        const px = x + Math.cos(t * 0.785) * rr, pz = z + Math.sin(t * 0.785) * rr;
+        if (railBlocked(px, pz, 1)) return false;
+        if (Math.abs(this.terrain(px, pz) - H) > 0.6) return false;
+      }
+      return true;
+    };
+    // Yards: hashed candidates on a lattice over the town interior, most promising first.
+    const inner = n.R - n.ringHW - 6;
+    const cands: { x: number; z: number; h: number; u: number; v: number }[] = [];
+    const step = 8;
+    for (let u = -Math.ceil(inner / step); u <= Math.ceil(inner / step); u++) {
+      for (let v = -Math.ceil(inner / step); v <= Math.ceil(inner / step); v++) {
+        const x = Math.round(cx + (u + (rnd(761, u, v) - 0.5) * 0.6) * step), z = Math.round(cz + (v + (rnd(762, u, v) - 0.5) * 0.6) * step);
+        const d = Math.hypot(x - cx, z - cz);
+        if (d > inner - 3 || d < n.plazaR + 8) continue;
+        cands.push({ x, z, h: rnd(763, u, v), u, v });
+      }
+    }
+    cands.sort((p, q) => p.h - q.h);
+    const maxYards = Math.max(3, Math.round(n.R / 14));
+    let yards = 0;
+    for (const cd of cands) {
+      if (yards >= maxYards) break;
+      const pick = rnd(764, cd.u, cd.v);
+      const first = pick < 0.5 ? PROP.PLAYGROUND : pick < 0.78 ? PROP.COURT : PROP.LAUNDRY;
+      // Fall back to smaller yards where the preferred one does not fit.
+      const order = first === PROP.COURT ? [PROP.COURT, PROP.PLAYGROUND, PROP.LAUNDRY] : first === PROP.PLAYGROUND ? [PROP.PLAYGROUND, PROP.COURT, PROP.LAUNDRY] : [PROP.LAUNDRY, PROP.PLAYGROUND];
+      const kind = order.find(k => clear(cd.x, cd.z, k === PROP.COURT ? 6.8 : k === PROP.PLAYGROUND ? 5.7 : 4.8));
+      if (kind === undefined) continue;
+      const r = kind === PROP.COURT ? 6.8 : kind === PROP.PLAYGROUND ? 5.7 : 4.8;
+      // Courts and laundry lines line up with the nearest street grid / radial direction.
+      const radial = Math.atan2(cd.z - cz, cd.x - cx);
+      const angle = n.layout === 'grid' ? (rnd(765, cd.u, cd.v) < 0.5 ? 0 : Math.PI / 2) : radial;
+      plan.props.push({ id: `y:${key}:${cd.u}:${cd.v}`, kind, x: cd.x, z: cd.z, r, angle, base: H, salt: hashU(cd.u, cd.v, n.salt + 17, this.seed) & 0xffff });
+      yards++;
+    }
+    // Entry steles on the inbound side of every trunk road.
+    for (const [q, ang] of n.trunkAngles.entries()) {
+      const ux = Math.cos(ang), uz = Math.sin(ang);
+      const rx = uz, rz = -ux;
+      const along = n.R + n.ringHW + 30, side = DECK_SPECS.trunk.hw + 4;
+      const x = cx + ux * along + rx * side, z = cz + uz * along + rz * side;
+      const g = this.terrain(x, z);
+      if (g < ATOMIC_WATER + 1.5 || Math.abs(g - H) > 4) continue;
+      let ok = true;
+      for (const b of plan.buildings) if (buildingDist(b, x, z) < 4) { ok = false; break; }
+      for (const l of plan.landmarks) if (Math.hypot(x - l.x, z - l.z) < l.r + 4) ok = false;
+      if (!ok || railBlocked(x, z, 2)) continue;
+      plan.props.push({ id: `st:${key}:${q}`, kind: PROP.STELE, x, z, r: 2.5, angle: ang, base: Math.round(g), salt: n.salt + q });
+    }
   }
 
   private landmark(id: string, type: number, x: number, z: number, base: number, r: number, angle: number, scale: number, palette: number, salt: number): AtomicLandmark {
@@ -1878,18 +1887,18 @@ export class AtomicWorld {
       key === '0:0' ? Math.atan2(-n.hill.z, -n.hill.x) : Math.atan2(cz - n.hill.z, cx - n.hill.x) + Math.PI, key === '0:0' ? 1.75 : 1, n.style, n.salt + 7));
 
     // Curved perimeter blocks along the rings (stalinist arcs), split by spokes and passages.
-    const rows: { r0: number; r1: number; kind: number; floors: number }[] = [];
+    const rows: { r0: number; r1: number; kind: number; floors: number; streetOnOutside: boolean }[] = [];
     const depth = 13 + Math.round(rnd(651) * 3);
     const set = 3;
     const ringIn = R - DECK_SPECS.ring.hw - set;
-    const ringRow = { r0: ringIn - depth, r1: ringIn, kind: BUILD.STALIN, floors: 5 + Math.floor(rnd(652) * 3) };
+    const ringRow = { r0: ringIn - depth, r1: ringIn, streetOnOutside: true, kind: BUILD.STALIN, floors: 5 + Math.floor(rnd(652) * 3) };
     const plazaOut = Rp + DECK_SPECS.plaza.hw + 5;
-    const plazaRow = { r0: plazaOut, r1: plazaOut + depth - 2, kind: BUILD.CIVIC, floors: 3 + Math.floor(rnd(653) * 2) };
+    const plazaRow = { r0: plazaOut, r1: plazaOut + depth - 2, streetOnOutside: false, kind: BUILD.CIVIC, floors: 3 + Math.floor(rnd(653) * 2) };
     rows.push(ringRow, plazaRow);
     const mhw = DECK_SPECS.street.hw;
     const midRows = hasMid ? [
-      { r0: Rm - mhw - set - depth, r1: Rm - mhw - set, kind: BUILD.STALIN, floors: 6 + Math.floor(rnd(654) * 3) },
-      { r0: Rm + mhw + set, r1: Rm + mhw + set + depth, kind: BUILD.STALIN, floors: 6 + Math.floor(rnd(655) * 3) },
+      { r0: Rm - mhw - set - depth, r1: Rm - mhw - set, streetOnOutside: true, kind: BUILD.STALIN, floors: 6 + Math.floor(rnd(654) * 3) },
+      { r0: Rm + mhw + set, r1: Rm + mhw + set + depth, streetOnOutside: false, kind: BUILD.STALIN, floors: 6 + Math.floor(rnd(655) * 3) },
     ] : [];
     rows.push(...midRows);
     const valid = rows.filter((row, q) => rows.every((o, p) => p === q || o.r1 + 6 < row.r0 || row.r1 + 6 < o.r0 || p > q));
@@ -1967,7 +1976,7 @@ export class AtomicWorld {
             id: `arc:${key}:${ri}:${q}:${p}`, kind, shape: 'arc', x: cx, z: cz, hx: 0, hz: 0,
             r0: row.r0, r1: row.r1, a0: b0, a1: b1, r: row.r1, base: H, floors, height: Math.round(floors * fh),
             palette: n.style, accent: (n.salt + q + p) % 4, salt: hashU(ri, q * 31 + p, n.salt, this.seed) & 0xffff,
-            face: midA, minX: 0, maxX: 0, minZ: 0, maxZ: 0,
+            face: midA, streetOnOutside: row.streetOnOutside, minX: 0, maxX: 0, minZ: 0, maxZ: 0,
           };
           const corners: P2[] = [];
           for (let t = 0; t <= 8; t++) {
@@ -2270,8 +2279,20 @@ export class AtomicWorld {
   }
 
   // ---- monorail ----------------------------------------------------------------------
+  //
+  // The elevated monorail is planned as a network of lines rather than isolated town pairs:
+  //   - every planned town is served; an east-west line runs along each site row, linking each
+  //     town with the next town eastwards (up to RAIL_REACH cells away), so rows form long lines
+  //     (whole loops round the torus where every link is buildable);
+  //   - north-south lines link towns of neighbouring rows in selected, well-spaced columns and
+  //     meet the east-west lines at two-level interchange stations;
+  //   - each town has one straight through-station per line, aligned with the line's direction
+  //     through the town and set off the central plaza; outside the towns links are routed with a
+  //     heading-aware A* (valleys, lakes and passes; around massifs and other towns), smoothed to a
+  //     150 m minimum radius and given grade-limited profiles that clear roads and other lines;
+  //   - links that would have to climb over a massif are not built, so lines end at termini there.
 
-  /** Monorail viaduct linking town (i, j) with the next town eastwards in the same row. */
+  /** Monorail viaduct of the east-west line from town (i, j) to the next rail town eastwards. */
   span(i: number, j: number): AtomicSpan | null {
     const k = key2(i, j);
     if (this.spanMemo.has(k)) return this.spanMemo.get(k)!;
@@ -2279,11 +2300,7 @@ export class AtomicWorld {
     let sp: AtomicSpan | null;
     if (dx || dz) {
       const c = this.span(a, b);
-      sp = c ? {
-        ...c, id: c.id, pts: c.pts.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
-        stations: c.stations.map(st => ({ ...st, x: st.x + dx, z: st.z + dz })),
-        minX: c.minX + dx, maxX: c.maxX + dx, minZ: c.minZ + dz, maxZ: c.maxZ + dz,
-      } : null;
+      sp = c ? shiftSpan(c, i - a, j - b, dx, dz) : null;
     } else {
       this.spanMemo.set(k, null);
       sp = this.buildSpan(a, b);
@@ -2292,16 +2309,7 @@ export class AtomicWorld {
     return sp;
   }
 
-  /** Whether town (i, j) already has an east-west monorail station. */
-  private hasEWSpan(i: number, j: number): boolean {
-    const key = this.node(i, j).key;
-    for (const sp of [this.span(i, j), this.span(i - 1, j), this.span(i - 2, j)]) {
-      if (sp && sp.stations.some(st => st.nodeKey === key)) return true;
-    }
-    return false;
-  }
-
-  /** North-south monorail viaduct linking town (i, j) to (i, j + 1) when neither is on an E-W line. */
+  /** North-south monorail viaduct linking town (i, j) with town (i, j + 1) (selected columns only). */
   spanNS(i: number, j: number): AtomicSpan | null {
     const k = key2(i, j);
     if (this.spanNSMemo.has(k)) return this.spanNSMemo.get(k)!;
@@ -2309,17 +2317,738 @@ export class AtomicWorld {
     let sp: AtomicSpan | null;
     if (dx || dz) {
       const c = this.spanNS(a, b);
-      sp = c ? {
-        ...c, id: c.id, pts: c.pts.map(p => ({ ...p, x: p.x + dx, z: p.z + dz })),
-        stations: c.stations.map(st => ({ ...st, x: st.x + dx, z: st.z + dz })),
-        minX: c.minX + dx, maxX: c.maxX + dx, minZ: c.minZ + dz, maxZ: c.maxZ + dz,
-      } : null;
+      sp = c ? shiftSpan(c, i - a, j - b, dx, dz) : null;
     } else {
       this.spanNSMemo.set(k, null);
       sp = this.buildSpanNS(a, b);
     }
     this.spanNSMemo.set(k, sp);
     return sp;
+  }
+
+  /** Every planned town is served by the monorail. */
+  monorailAt(i: number, j: number): boolean {
+    return this.node(i, j).kind === 'town';
+  }
+
+  /** Cell offset of the nearest rail town along row j in direction `dir` (0 when none within reach). */
+  railStep(i: number, j: number, dir: 1 | -1): number {
+    for (let q = 1; q <= RAIL_REACH; q++) if (this.monorailAt(i + dir * q, j)) return q;
+    return 0;
+  }
+
+  /** Hash score of a north-south candidate link (i, j)-(i, j + 1), or -1 when not a candidate. */
+  private nsScore(i: number, j: number): number {
+    const { a, b } = this.canon(i, j);
+    if (!this.monorailAt(a, b) || !this.monorailAt(a, b + 1)) return -1;
+    const h = ahash(a, b, 803, this.seed);
+    return h < 0.66 ? h : -1;
+  }
+
+  /** Whether column link (i, j)-(i, j + 1) carries a north-south line: candidates that score
+   * lowest among their row neighbours, so north-south lines stay at least two columns apart. */
+  railNS(i: number, j: number): boolean {
+    const h = this.nsScore(i, j);
+    if (h < 0) return false;
+    for (const d of [-1, 1]) {
+      const o = this.nsScore(i + d, j);
+      if (o >= 0 && (o < h || (o === h && d < 0))) return false;
+    }
+    return true;
+  }
+
+  /** Whether town (i, j) has an east-west monorail station (a built link on either side). */
+  hasEWSpan(i: number, j: number): boolean {
+    if (this.span(i, j)) return true;
+    const q = this.railStep(i, j, -1);
+    return q > 0 && !!this.span(i - q, j);
+  }
+
+  /** Whether town (i, j) has a north-south monorail station. */
+  hasNSSpan(i: number, j: number): boolean {
+    return !!this.spanNS(i, j) || !!this.spanNS(i, j - 1);
+  }
+
+  private stationMemo = new Map<number, RailStation>();
+
+  /** Through-station of a town on its east-west (axis 0) or north-south (axis 1) line. Placed from
+   * the line topology only (neighbouring rail towns), never from routed geometry. */
+  station(axis: 0 | 1, i: number, j: number): RailStation {
+    const { a, b, dx, dz } = this.canon(i, j);
+    const k = key2(a, b) * 2 + axis;
+    let st = this.stationMemo.get(k);
+    if (!st) {
+      st = this.buildStation(axis, a, b);
+      this.stationMemo.set(k, st);
+    }
+    return dx || dz ? { ...st, x: st.x + dx, z: st.z + dz } : st;
+  }
+
+  private buildStation(axis: 0 | 1, a: number, b: number): RailStation {
+    const n = this.node(a, b);
+    let p: P2 = n, q: P2 = n;
+    if (axis === 0) {
+      const qp = this.railStep(a, b, -1), qn = this.railStep(a, b, 1);
+      if (qp) p = this.node(a - qp, b);
+      if (qn) q = this.node(a + qn, b);
+    } else {
+      if (this.railNS(a, b - 1)) p = this.node(a, b - 1);
+      if (this.railNS(a, b)) q = this.node(a, b + 1);
+      if (p === n && q === n) { p = this.node(a, b - 1); q = this.node(a, b + 1); }
+    }
+    // Line direction through the station: the bisector of the directions to the previous and next
+    // stops (each weighted equally, so a far neighbour cannot swamp a near one).
+    let tx = 0, tz = 0;
+    for (const [o, sg] of [[p, -1], [q, 1]] as const) {
+      if (o === n) continue;
+      const dx = (o.x - n.x) * sg, dz = (o.z - n.z) * sg, l = Math.hypot(dx, dz) || 1;
+      tx += dx / l; tz += dz / l;
+    }
+    const tl = Math.hypot(tx, tz);
+    if (tl < 1) { tx = axis === 0 ? n.tangent.x : 0; tz = axis === 0 ? n.tangent.z : 1; }
+    else { tx /= tl; tz /= tl; }
+    // East-west lines run eastwards, north-south lines southwards.
+    if (axis === 0 ? tx < 0 : tz < 0) { tx = -tx; tz = -tz; }
+    const nx = -tz, nz = tx;
+    const frac = axis === 0 ? 0.42 : 0.5;
+    const off = n.layout === 'grid' ? n.gridStep : n.plazaR + (n.R - n.plazaR) * frac;
+    const ew = axis === 1 && this.monorailAt(a, b) ? this.station(0, a, b) : null;
+    let best = 1, bestShift = 0, bestScore = -Infinity;
+    const inner = n.R - n.ringHW - 26;
+    for (const side of [1, -1]) for (const shift of [0, 36, -36]) {
+      const x = n.x + nx * off * side + tx * shift, z = n.z + nz * off * side + tz * shift;
+      // Stations keep the same side of every town along a line, so the line runs parallel to the
+      // chain of towns instead of zig-zagging across it; they slide along the line before flipping.
+      let score = (side > 0 ? 1.2 : 0) - Math.abs(shift) / 36 * 0.5;
+      if (Math.hypot(x - n.x, z - n.z) > inner) score -= 10;
+      if (n.hill && Math.hypot(x - n.hill.x, z - n.hill.z) < n.hill.r + 30) score -= 4;
+      if (n.lake) {
+        const lx = n.lake.x - n.x, lz = n.lake.z - n.z, ll = Math.hypot(lx, lz) || 1;
+        // Mildly prefer the inland side, away from the lakeside park promenade.
+        score -= Math.max(0, ((x - n.x) * lx + (z - n.z) * lz) / ll) / off * 0.5;
+      }
+      if (ew && Math.hypot(x - ew.x, z - ew.z) < 58) score -= 6;
+      if (score > bestScore) { bestScore = score; best = side; bestShift = shift; }
+    }
+    const x = n.x + nx * off * best + tx * bestShift, z = n.z + nz * off * best + tz * bestShift;
+    // Interchanges stack the north-south platforms a full level above the east-west line.
+    const y = n.H + 27 + (axis === 1 && this.monorailAt(a, b) && (this.railStep(a, b, 1) || this.railStep(a, b, -1)) ? 12 : 0);
+    // Distance along the line from the station to where it leaves the town (past the ring boulevard).
+    const rOut = n.R + n.ringHW + 24;
+    const exit = Math.sqrt(Math.max(0, rOut * rOut - off * off));
+    return { x, z, tx, tz, y, exitF: exit - bestShift, exitB: exit + bestShift, nodeKey: n.key };
+  }
+
+  /** Distance from a point to the town's monorail through-lines (Infinity without a line). */
+  monorailLineDist(n: AtomicNode, x: number, z: number): number {
+    if (!this.monorailAt(n.i, n.j)) return Infinity;
+    let d = Infinity;
+    const lineDist = (st: RailStation) => Math.abs(-(x - st.x) * st.tz + (z - st.z) * st.tx);
+    if (this.hasEWSpan(n.i, n.j)) d = Math.min(d, lineDist(this.station(0, n.i, n.j)));
+    if (this.hasNSSpan(n.i, n.j)) d = Math.min(d, lineDist(this.station(1, n.i, n.j)));
+    return d;
+  }
+
+  /** Neighbouring spans of the same line sharing this span's start (inbound) and end (outbound) station. */
+  spanNeighbours(sp: AtomicSpan): { inbound: AtomicSpan | null; outbound: AtomicSpan | null } {
+    if (sp.axis === 0) {
+      const q = this.railStep(sp.i, sp.j, -1);
+      return { inbound: q ? this.span(sp.i - q, sp.j) : null, outbound: this.span(sp.i1, sp.j1) };
+    }
+    return { inbound: this.spanNS(sp.i, sp.j - 1), outbound: this.spanNS(sp.i, sp.j + 1) };
+  }
+
+  /** Spans whose bounding boxes overlap a region (east-west and north-south lines). */
+  spansIn(x0: number, x1: number, z0: number, z1: number): AtomicSpan[] {
+    const out: AtomicSpan[] = [];
+    const i0 = Math.floor(x0 / CELL) - 1, i1 = Math.ceil(x1 / CELL) + 1;
+    const j0 = Math.floor(z0 / CELL) - 1, j1 = Math.ceil(z1 / CELL) + 1;
+    const ov = (d: AtomicSpan) => d.maxX >= x0 && d.minX <= x1 && d.maxZ >= z0 && d.minZ <= z1;
+    const reach = this.layout === 'classic' ? 2 : RAIL_REACH;
+    const lastRow = this.layout === 'classic' ? j1 + 1 : j1;
+    for (let i = i0 - reach; i <= i1; i++) {
+      for (let j = j0 - 1; j <= lastRow; j++) {
+        const sp = this.span(i, j);
+        if (sp && ov(sp)) out.push(sp);
+        const ns = this.spanNS(i, j);
+        if (ns && ov(ns)) out.push(ns);
+      }
+    }
+    return out;
+  }
+
+  protected buildSpan(a: number, b: number): AtomicSpan | null {
+    if (!this.monorailAt(a, b)) return null;
+    const q = this.railStep(a, b, 1);
+    if (!q) return null;
+    return this.buildSpanGeometry(`mono:${a}:${b}`, 0, a, b, a + q, b);
+  }
+
+  protected buildSpanNS(a: number, b: number): AtomicSpan | null {
+    if (!this.railNS(a, b)) return null;
+    return this.buildSpanGeometry(`monoNS:${a}:${b}`, 1, a, b, a, b + 1);
+  }
+
+  /** Grid route of a monorail link between two guide points (null when unreachable). */
+  private railRoute(p0: P2, p1: P2, dir0: P2, dir1: P2, level: number, ends: AtomicNode[], salt: number): P2[] | null {
+    const G = 12;
+    const len = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+    const margin = 150 + len * 0.25;
+    const minX = Math.min(p0.x, p1.x) - margin, minZ = Math.min(p0.z, p1.z) - margin;
+    const nx = Math.ceil((Math.max(p0.x, p1.x) + margin - minX) / G) + 1;
+    const nz = Math.ceil((Math.max(p0.z, p1.z) + margin - minZ) / G) + 1;
+    const extra = new Float32Array(nx * nz);
+    const others: AtomicNode[] = [];
+    for (let i = Math.floor(minX / CELL) - 1; i <= Math.ceil((minX + nx * G) / CELL) + 1; i++) {
+      for (let j = Math.floor(minZ / CELL) - 1; j <= Math.ceil((minZ + nz * G) / CELL) + 1; j++) {
+        const o = this.node(i, j);
+        if (o.kind === 'pass' || ends.some(e => e.i === o.i && e.j === o.j)) continue;
+        others.push(o);
+      }
+    }
+    for (let q = 0; q < nz; q++) {
+      for (let p = 0; p < nx; p++) {
+        const x = minX + p * G, z = minZ + q * G;
+        const g = this.sampleGround(x, z);
+        // The beam glides over meadows, valleys and lakes; climbing above the stations is costly.
+        const over = g.h - level - 4;
+        let e = over > 0 ? Math.min(40, (over / 7) ** 2 * 1.4) : 0;
+        e += (pnoise(x, z, 128, salt & 1023, this.seed) - 0.5) * 0.3;
+        e += spawnViewPenalty(x, z) * 0.6;
+        for (const o of others) {
+          const d2 = (x - o.x) ** 2 + (z - o.z) ** 2;
+          const r = o.kind === 'town' ? o.R + o.ringHW + 30 : o.R + 22;
+          if (d2 < r * r) e += o.kind === 'town' ? 40 : 5;
+          if (o.hill && (x - o.hill.x) ** 2 + (z - o.hill.z) ** 2 < (o.hill.r + 14) ** 2) e += 40;
+          if (o.park && parkSdf(o.park, x, z) < 12) e += 12;
+        }
+        for (const o of ends) if (o.hill && (x - o.hill.x) ** 2 + (z - o.hill.z) ** 2 < (o.hill.r + 14) ** 2) e += 40;
+        extra[p + q * nx] = e;
+      }
+    }
+    const cell = (pt: P2) => clamp(Math.round((pt.x - minX) / G), 0, nx - 1) + clamp(Math.round((pt.z - minZ) / G), 0, nz - 1) * nx;
+    const path = headingSearch(nx, nz, G, minX, minZ, cell(p0), cell(p1), dir0, dir1,
+      (u, v, L, turned) => L * (1 + Math.max(-0.5, extra[u] + extra[v]) * 0.5) + (turned ? 34 : 0));
+    if (!path) return null;
+    path[0] = { ...p0 };
+    path[path.length - 1] = { ...p1 };
+    return path;
+  }
+
+  private buildSpanGeometry(id: string, axis: 0 | 1, i0: number, j0: number, i1: number, j1: number): AtomicSpan | null {
+    const n0 = this.node(i0, j0), n1 = this.node(i1, j1);
+    const s0 = this.station(axis, i0, j0), s1 = this.station(axis, i1, j1);
+    const L0 = Math.hypot(s1.x - s0.x, s1.z - s0.z);
+    if (L0 < 150) return null;
+    // Straight through the towns: from each station along the line until past the ring boulevard.
+    // Where the stations are offset too far sideways for a 150 m curve between the town edges,
+    // the straights shrink to the platforms and the line curves inside the towns instead.
+    const fits = (e0: number, e1: number) => {
+      const dx = (s1.x - s1.tx * (e1 + 16)) - (s0.x + s0.tx * (e0 + 16)), dz = (s1.z - s1.tz * (e1 + 16)) - (s0.z + s0.tz * (e0 + 16));
+      const along = dx * s0.tx + dz * s0.tz, lat = Math.abs(dx * s0.tz - dz * s0.tx);
+      const turn = Math.abs(centered(Math.atan2(s1.tz, s1.tx) - Math.atan2(s0.tz, s0.tx), Math.PI * 2));
+      return along > 2 * Math.sqrt(Math.max(0, 150 * lat - lat * lat / 4)) + 150 * turn + 30;
+    };
+    let ex0 = Math.max(26, s0.exitF), ex1 = Math.max(26, s1.exitB);
+    if (!fits(ex0, ex1)) { ex0 = 26; ex1 = 26; }
+    const pad0 = { x: s0.x + s0.tx * ex0, z: s0.z + s0.tz * ex0 };
+    const pad1 = { x: s1.x - s1.tx * ex1, z: s1.z - s1.tz * ex1 };
+    const g0 = { x: s0.x + s0.tx * (ex0 + 16), z: s0.z + s0.tz * (ex0 + 16) };
+    const g1 = { x: s1.x - s1.tx * (ex1 + 16), z: s1.z - s1.tz * (ex1 + 16) };
+    const gap = Math.hypot(g1.x - g0.x, g1.z - g0.z);
+    const ahead0 = (g1.x - g0.x) * s0.tx + (g1.z - g0.z) * s0.tz, ahead1 = (g1.x - g0.x) * s1.tx + (g1.z - g0.z) * s1.tz;
+    let raw: P2[];
+    if (gap > 140 && ahead0 > gap * 0.3 && ahead1 > gap * 0.3) {
+      const level = Math.max(n0.H, n1.H);
+      const salt = hashU(i0, j0, 840 + axis, this.seed) & 0xffff;
+      const path = this.railRoute(g0, g1, { x: s0.tx, z: s0.tz }, { x: s1.tx, z: s1.tz }, level, [n0, n1], salt);
+      if (!path) return null;
+      const e0 = { pad: pad0, guide: g0, ux: s0.tx, uz: s0.tz }, e1 = { pad: pad1, guide: g1, ux: -s1.tx, uz: -s1.tz };
+      const curve = smoothRoute(e0, e1, path, 10, 30, 1 / 150);
+      raw = [{ x: s0.x, z: s0.z }, pad0, ...curve, pad1, { x: s1.x, z: s1.z }];
+    } else {
+      // Neighbouring towns close together: a cubic Bezier keeps both station tangents exact.
+      const lead = Math.min(ex0 + 40, L0 * 0.35);
+      const c1 = { x: s0.x + s0.tx * lead, z: s0.z + s0.tz * lead }, c2 = { x: s1.x - s1.tx * lead, z: s1.z - s1.tz * lead };
+      raw = [];
+      for (let q = 0; q <= 600; q++) {
+        const t = q / 600, m = 1 - t;
+        raw.push({
+          x: m * m * m * s0.x + 3 * m * m * t * c1.x + 3 * m * t * t * c2.x + t * t * t * s1.x,
+          z: m * m * m * s0.z + 3 * m * m * t * c1.z + 3 * m * t * t * c2.z + t * t * t * s1.z,
+        });
+      }
+    }
+    let pts = resample(raw, 1);
+    // Round off any residual kink (a splice or a tight approach) outside the station platforms.
+    pts = relaxKinks(pts, 24, 1 / 80);
+    const n = pts.length;
+    if (n < 40) return null;
+    const L = pts[n - 1].s;
+    // Reject detours and links that would have to climb over a massif (the line ends there).
+    if (L > L0 * 2.4) return null;
+    const H0 = s0.y, H1 = s1.y;
+    const req = new Float32Array(n);
+    let peak = -Infinity;
+    for (let q = 0; q < n; q += 3) {
+      const p = pts[q];
+      let mx = -Infinity;
+      for (const [ox, oz] of [[0, 0], [6, 0], [-6, 0], [0, 6], [0, -6]]) mx = Math.max(mx, this.terrain(p.x + ox, p.z + oz));
+      peak = Math.max(peak, mx);
+      req[q] = Math.max(mx, ATOMIC_WATER) + 17;
+    }
+    if (peak > Math.max(n0.H, n1.H) + 42) return null;
+    for (let q = 0; q < n; q++) if (q % 3) req[q] = req[q - (q % 3)];
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const p of pts) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z); }
+    const ci0 = Math.floor(minX / CELL) - 1, ci1 = Math.ceil(maxX / CELL) + 1, cj0 = Math.floor(minZ / CELL) - 1, cj1 = Math.ceil(maxZ / CELL) + 1;
+    // Clear every trunk road deck underneath by a full storey.
+    for (let i = ci0; i <= ci1; i++) for (let j = cj0; j <= cj1; j++) for (const ax of [0, 1] as const) {
+      const e = this.edge(ax, i, j);
+      if (!e || e.maxX < minX || e.minX > maxX || e.maxZ < minZ || e.minZ > maxZ) continue;
+      intersectPolylines(pts, e.pts, 2, (sa, _sb, _ka, kb) => {
+        const need = e.pts[Math.min(e.pts.length - 1, kb)].h + 14;
+        for (let q = Math.max(0, Math.floor(sa - 20)); q <= Math.min(n - 1, Math.ceil(sa + 20)); q++) req[q] = Math.max(req[q], need);
+      });
+    }
+    // North-south lines fly cleanly over the east-west lines they cross.
+    if (axis === 1) {
+      for (let i = ci0 - RAIL_REACH; i <= ci1; i++) for (let j = cj0; j <= cj1; j++) {
+        const ew = this.span(i, j);
+        if (!ew || ew.maxX < minX || ew.minX > maxX || ew.maxZ < minZ || ew.minZ > maxZ) continue;
+        intersectPolylines(pts, ew.pts, 2, (sa, _sb, _ka, kb) => {
+          const need = ew.pts[Math.min(ew.pts.length - 1, kb)].h + 10;
+          for (let q = Math.max(0, Math.floor(sa - 24)); q <= Math.min(n - 1, Math.ceil(sa + 24)); q++) req[q] = Math.max(req[q], need);
+        });
+      }
+    }
+    // Level through each station platform, then grade-limited (normally 3.5% down, 5.6% up) and
+    // smoothed. Links between towns at very different levels get a steeper ramp (at most 5.8%);
+    // links that would need more are not built.
+    const flat = 32;
+    const need = Math.abs(H1 - H0) / Math.max(1, L - 2 * flat) * 1.12;
+    if (need > 0.058) return null;
+    const Gd = Math.max(0.035, need), Gc = Math.min(0.058, Math.max(0.056, need * 1.05));
+    const h = new Float32Array(n);
+    for (let q = 0; q < n; q++) {
+      const s = pts[q].s;
+      if (s < flat) h[q] = H0;
+      else if (s > L - flat) h[q] = H1;
+      else {
+        let mx = req[q];
+        for (let r = Math.max(0, q - 40); r <= Math.min(n - 1, q + 40); r += 4) mx = Math.max(mx, req[r]);
+        h[q] = Math.max(mx, lerp(H0, H1, verticalCurve((s - flat) / (L - 2 * flat), 0.3)));
+      }
+    }
+    for (let pass = 0; pass < 3; pass++) {
+      for (let q = 1; q < n; q++) if (pts[q].s > flat && pts[q].s < L - flat) h[q] = Math.max(h[q], h[q - 1] - Gd);
+      for (let q = n - 2; q >= 0; q--) if (pts[q].s < L - flat && pts[q].s > flat) h[q] = Math.max(h[q], h[q + 1] - Gd);
+      const sm = Float32Array.from(h);
+      for (let q = 0; q < n; q++) {
+        const s = pts[q].s;
+        if (s < flat || s > L - flat) continue;
+        let sum = 0, cnt = 0;
+        for (let r = Math.max(0, q - 18); r <= Math.min(n - 1, q + 18); r++) { sum += h[r]; cnt++; }
+        sm[q] = Math.max(sum / cnt, req[q]);
+      }
+      h.set(sm);
+    }
+    for (let q = 1; q < n; q++) if (pts[q].s > flat && pts[q].s < L - flat) h[q] = Math.min(h[q], h[q - 1] + Gc);
+    for (let q = n - 2; q >= 0; q--) if (pts[q].s > flat && pts[q].s < L - flat) h[q] = Math.min(h[q], h[q + 1] + Gc);
+    // Clearance raises are capped by what the platforms can reach at the climbing grade, so a bump
+    // close to a station never leaves a step (the beam passes a little lower there instead).
+    const reach = (s: number) => Math.min(H0 + Gc * (s - flat), H1 + Gc * (L - flat - s));
+    for (let q = 0; q < n; q++) if (pts[q].s >= flat && pts[q].s <= L - flat) h[q] = Math.max(h[q], Math.min(req[q] - 3, reach(pts[q].s)));
+    // Ease the clearance bumps out at the climbing grade (raising only).
+    for (let q = 1; q < n; q++) if (pts[q].s > flat && pts[q].s < L - flat) h[q] = Math.max(h[q], h[q - 1] - Gc);
+    for (let q = n - 2; q >= 0; q--) if (pts[q].s > flat && pts[q].s < L - flat) h[q] = Math.max(h[q], h[q + 1] - Gc);
+    for (let q = 0; q < n; q++) pts[q].h = h[q];
+    const { a: ca, b: cb } = this.canon(i0, j0);
+    const color = axis === 0 ? RAIL_COLORS_EW[cb % RAIL_COLORS_EW.length] : RAIL_COLORS_NS[Math.floor(ahash(ca, 0, 804, this.seed) * RAIL_COLORS_NS.length)];
+    return bbox<AtomicSpan>({
+      id, axis, i: i0, j: j0, i1, j1, color, pts,
+      stations: [
+        { s: 0, x: s0.x, z: s0.z, y: H0, tx: s0.tx, tz: s0.tz, nodeKey: n0.key },
+        { s: L, x: s1.x, z: s1.z, y: H1, tx: s1.tx, tz: s1.tz, nodeKey: n1.key },
+      ],
+      minX: 0, maxX: 0, minZ: 0, maxZ: 0,
+    }, pts, 6);
+  }
+
+  // ---- region collection -------------------------------------------------------------
+
+  collect(x0: number, x1: number, z0: number, z1: number) {
+    const decks: AtomicDeck[] = [];
+    const plans: AtomicNodePlan[] = [];
+    const spans: AtomicSpan[] = [];
+    const ov = (d: { minX: number; maxX: number; minZ: number; maxZ: number }) => d.maxX >= x0 && d.minX <= x1 && d.maxZ >= z0 && d.minZ <= z1;
+    const i0 = Math.floor(x0 / CELL) - 1, i1 = Math.ceil(x1 / CELL) + 1;
+    const j0 = Math.floor(z0 / CELL) - 1, j1 = Math.ceil(z1 / CELL) + 1;
+    for (let i = i0; i <= i1; i++) {
+      for (let j = j0; j <= j1; j++) {
+        for (const ax of [0, 1] as const) {
+          const e = this.edge(ax, i, j);
+          if (e && ov(e)) decks.push(e);
+        }
+        const n = this.node(i, j);
+        if (n.kind === 'pass') continue;
+        const lakeReach = n.lake ? Math.hypot(n.lake.x - n.x, n.lake.z - n.z) + n.lake.r + 24 : 0;
+        const reach = Math.max(n.R + n.ringHW + 110, lakeReach);
+        if (n.x + reach < x0 || n.x - reach > x1 || n.z + reach < z0 || n.z - reach > z1) continue;
+        const plan = this.nodePlan(i, j);
+        plans.push(plan);
+        for (const d of plan.decks) if (ov(d)) decks.push(d);
+      }
+    }
+    spans.push(...this.spansIn(x0, x1, z0, z1));
+    return { decks, plans, spans };
+  }
+}
+
+/** Heading-aware A* on a grid: state = cell * 16 + heading. Each step may turn by at most one heading
+ * (22.5 deg on average), so routes leave and enter their end pads straight and bend with a gentle
+ * radius by construction. Returns grid points from start to goal, or null when unreachable. */
+function headingSearch(nx: number, nz: number, G: number, minX: number, minZ: number, start: number, goal: number,
+  dir0: P2, dir1: P2, stepCost: (u: number, v: number, L: number, turned: boolean) => number): P2[] | null {
+  const N = nx * nz;
+  const gx = goal % nx, gz = Math.floor(goal / nx);
+  const HD = 16;
+  const DIRS: [number, number][] = [[1, 0], [2, 1], [1, 1], [1, 2], [0, 1], [-1, 2], [-1, 1], [-2, 1], [-1, 0], [-2, -1], [-1, -1], [-1, -2], [0, -1], [1, -2], [1, -1], [2, -1]];
+  const headingOf = (dx: number, dz: number) => {
+    let best = 0, bd = -Infinity;
+    for (let h = 0; h < HD; h++) {
+      const l = Math.hypot(DIRS[h][0], DIRS[h][1]);
+      const d = (DIRS[h][0] * dx + DIRS[h][1] * dz) / l;
+      if (d > bd) { bd = d; best = h; }
+    }
+    return best;
+  };
+  const S = N * HD;
+  const dist = new Float64Array(S).fill(Infinity);
+  const from = new Int32Array(S).fill(-1);
+  const closed = new Uint8Array(S);
+  // Binary heap of (f, state).
+  const heapF: number[] = [], heapI: number[] = [];
+  const push = (f: number, i: number) => {
+    let c = heapF.length;
+    heapF.push(f); heapI.push(i);
+    while (c > 0) {
+      const p = (c - 1) >> 1;
+      if (heapF[p] < f || (heapF[p] === f && heapI[p] <= i)) break;
+      heapF[c] = heapF[p]; heapI[c] = heapI[p];
+      c = p;
+    }
+    heapF[c] = f; heapI[c] = i;
+  };
+  const pop = () => {
+    const top = heapI[0];
+    const lf = heapF.pop()!, li = heapI.pop()!;
+    if (heapF.length) {
+      let c = 0;
+      const n = heapF.length;
+      for (;;) {
+        let m = c * 2 + 1;
+        if (m >= n) break;
+        if (m + 1 < n && (heapF[m + 1] < heapF[m] || (heapF[m + 1] === heapF[m] && heapI[m + 1] < heapI[m]))) m++;
+        if (heapF[m] > lf || (heapF[m] === lf && heapI[m] > li)) break;
+        heapF[c] = heapF[m]; heapI[c] = heapI[m];
+        c = m;
+      }
+      heapF[c] = lf; heapI[c] = li;
+    }
+    return top;
+  };
+  const hEst = (i: number) => Math.hypot((i % nx) - gx, Math.floor(i / nx) - gz) * G * 0.8;
+  const h0 = headingOf(dir0.x, dir0.z), h1 = headingOf(dir1.x, dir1.z);
+  const s0 = start * HD + h0;
+  dist[s0] = 0;
+  push(hEst(start), s0);
+  let goalState = -1;
+  while (heapF.length) {
+    const st = pop();
+    if (closed[st]) continue;
+    closed[st] = 1;
+    const u = (st / HD) | 0, h = st % HD;
+    if (u === goal) {
+      const dh = Math.min(Math.abs(h - h1), HD - Math.abs(h - h1));
+      if (dh <= 1) { goalState = st; break; }
+    }
+    const ux = u % nx, uz = (u / nx) | 0;
+    for (let t = -1; t <= 1; t++) {
+      const h2 = (h + t + HD) % HD;
+      const [ddx, ddz] = DIRS[h2];
+      const vx = ux + ddx, vz = uz + ddz;
+      if (vx < 0 || vz < 0 || vx >= nx || vz >= nz) continue;
+      const v = vx + vz * nx;
+      const s2 = v * HD + h2;
+      if (closed[s2]) continue;
+      const nd = dist[st] + stepCost(u, v, Math.hypot(ddx, ddz) * G, t !== 0);
+      if (nd < dist[s2]) {
+        dist[s2] = nd;
+        from[s2] = st;
+        push(nd + hEst(v), s2);
+      }
+    }
+  }
+  if (goalState < 0) return null;
+  const path: P2[] = [];
+  let c = goalState;
+  while (c >= 0) {
+    const u = (c / HD) | 0;
+    path.push({ x: minX + (u % nx) * G, z: minZ + ((u / nx) | 0) * G });
+    if (c === s0) break;
+    c = from[c];
+  }
+  path.reverse();
+  return path;
+}
+
+interface RouteEnd { pad: P2; guide: P2; ux: number; uz: number }
+
+/** Turns a grid route between two end guides into a curvature-bounded centreline (guide to guide):
+ * Douglas-Peucker, Taubin smoothing with fixed pads, then two pure-pursuit traces (one from each
+ * end, minimum turning radius 1 / kMax) spliced where they agree in position and heading. */
+function smoothRoute(e0: RouteEnd, e1: RouteEnd, path: P2[], tol: number, ctrlStep: number, kMax: number): P2[] {
+  // Grid snapping near the guides causes lateral jogs: let the spline span the first metres.
+  const trimmed = path.filter((pt, q) => q === 0 || q === path.length - 1
+    || (Math.hypot(pt.x - path[0].x, pt.z - path[0].z) > 34 && Math.hypot(pt.x - path[path.length - 1].x, pt.z - path[path.length - 1].z) > 34));
+  const simplified = douglasPeucker(trimmed.length >= 2 ? trimmed : path, tol);
+  let ctrl: P2[] = [];
+  for (let q = 0; q + 1 < simplified.length; q++) {
+    const p = simplified[q], r = simplified[q + 1];
+    const L = Math.hypot(r.x - p.x, r.z - p.z);
+    const steps = Math.max(1, Math.round(L / ctrlStep));
+    for (let t = 0; t < steps; t++) ctrl.push({ x: lerp(p.x, r.x, t / steps), z: lerp(p.z, r.z, t / steps) });
+  }
+  ctrl.push(simplified[simplified.length - 1]);
+  // Taubin (lambda/mu) smoothing rounds corners without shrinking curves into lakes.
+  // The pads and guides are fixed so the route leaves each end along its pad.
+  ctrl = [e0.pad, ...ctrl, e1.pad];
+  const fixedN = 2;
+  for (let it = 0; it < 40; it++) {
+    const f = it % 2 === 0 ? 0.5 : -0.53;
+    const next = ctrl.map(p => ({ ...p }));
+    for (let q = fixedN; q + fixedN < ctrl.length; q++) {
+      next[q].x = ctrl[q].x + f * ((ctrl[q - 1].x + ctrl[q + 1].x) * 0.5 - ctrl[q].x);
+      next[q].z = ctrl[q].z + f * ((ctrl[q - 1].z + ctrl[q + 1].z) * 0.5 - ctrl[q].z);
+    }
+    ctrl = next;
+  }
+  // Curvature-bounded geometry: trace a vehicle with a minimum turning radius from each end
+  // along the smoothed route (pure pursuit), then splice the two traces where they meet.
+  const poly = resample(ctrl, 2).map(p => ({ x: p.x, z: p.z }));
+  const fwd = pursue(e0.guide, Math.atan2(e0.uz, e0.ux), poly, kMax);
+  const fpts = fwd.map(e => e.p);
+  const bwd = pursue(e1.guide, Math.atan2(e1.uz, e1.ux), [...fpts].reverse(), kMax);
+  let bestM = -1, bestI = -1, bestScore = Infinity;
+  // Splice in the middle half, away from both ends, so each end keeps its exact exit.
+  for (let m = Math.max(12, Math.floor(bwd.length * 0.3)); m < Math.min(bwd.length - 2, Math.ceil(bwd.length * 0.7)); m++) {
+    const q = bwd[m].p;
+    let bi = -1, bd = Infinity;
+    const lo = Math.max(10, fpts.length - m - 80), hi = Math.min(fpts.length - 2, fpts.length - m + 80);
+    for (let f = lo; f <= hi; f++) { const d = (fpts[f].x - q.x) ** 2 + (fpts[f].z - q.z) ** 2; if (d < bd) { bd = d; bi = f; } }
+    if (bi < 0) continue;
+    const qp = bwd[m + 2].p, fp = fpts[Math.max(0, bi - 2)];
+    const hb = Math.atan2(q.z - qp.z, q.x - qp.x), hf = Math.atan2(fpts[bi].z - fp.z, fpts[bi].x - fp.x);
+    const score = Math.sqrt(bd) + 12 * Math.abs(centered(hb - hf, Math.PI * 2));
+    if (score < bestScore) { bestScore = score; bestM = m; bestI = bi; }
+  }
+  if (bestM < 0) return fpts;
+  const curve = fpts.slice(0, bestI).concat(bwd.slice(0, bestM + 1).map(e => e.p).reverse());
+  // Ease any residual offset around the splice (wider for larger mismatches).
+  const j = bestI;
+  const win = Math.round(clamp(24 + bestScore * 10, 24, 80));
+  for (let it = 0; it < 30 + win; it++) {
+    for (let q = Math.max(1, j - win); q < Math.min(curve.length - 1, j + win); q++) {
+      curve[q] = { x: (curve[q - 1].x + curve[q + 1].x) * 0.5 * 0.6 + curve[q].x * 0.4, z: (curve[q - 1].z + curve[q + 1].z) * 0.5 * 0.6 + curve[q].z * 0.4 };
+    }
+  }
+  return curve;
+}
+
+/** Pieces of a perimeter block left standing either side of a monorail corridor (`blocked`). */
+function splitAroundRail(o: AtomicBuilding, blocked: (x: number, z: number, pad: number) => boolean): AtomicBuilding[] {
+  if (o.kind !== BUILD.STALIN && o.kind !== BUILD.CIVIC && o.kind !== BUILD.SLAB) return [];
+  const out: AtomicBuilding[] = [];
+  if (o.shape === 'arc') {
+    const rm = (o.r0 + o.r1) / 2;
+    const n = Math.max(2, Math.ceil((o.a1 - o.a0) * rm));
+    const ok: boolean[] = [];
+    for (let t = 0; t <= n; t++) {
+      const ang = o.a0 + (o.a1 - o.a0) * t / n;
+      ok.push(![o.r0, rm, o.r1].some(r => blocked(o.x + Math.cos(ang) * r, o.z + Math.sin(ang) * r, 1.5)));
+    }
+    let t = 0;
+    while (t <= n) {
+      if (!ok[t]) { t++; continue; }
+      let e = t;
+      while (e + 1 <= n && ok[e + 1]) e++;
+      const b0 = o.a0 + (o.a1 - o.a0) * t / n, b1 = o.a0 + (o.a1 - o.a0) * e / n;
+      if ((b1 - b0) * rm >= 16) {
+        const piece: AtomicBuilding = { ...o, id: `${o.id}:${out.length}`, a0: b0, a1: b1, face: (b0 + b1) / 2 };
+        const corners: P2[] = [];
+        for (let q = 0; q <= 8; q++) {
+          const aa = b0 + (b1 - b0) * q / 8;
+          corners.push({ x: o.x + Math.cos(aa) * o.r0, z: o.z + Math.sin(aa) * o.r0 });
+          corners.push({ x: o.x + Math.cos(aa) * o.r1, z: o.z + Math.sin(aa) * o.r1 });
+        }
+        out.push(bbox(piece, corners, 2));
+      }
+      t = e + 1;
+    }
+    return out;
+  }
+  if (o.shape !== 'rect') return [];
+  const alongX = o.hx >= o.hz;
+  const x0 = Math.round(o.x - o.hx), x1 = Math.round(o.x + o.hx), z0 = Math.round(o.z - o.hz), z1 = Math.round(o.z + o.hz);
+  const a0 = alongX ? x0 : z0, a1 = alongX ? x1 : z1, c0 = alongX ? z0 : x0, c1 = alongX ? z1 : x1;
+  const ok: boolean[] = [];
+  for (let s = a0; s <= a1; s++) ok.push(![c0, (c0 + c1) / 2, c1].some(cv => blocked(alongX ? s : cv, alongX ? cv : s, 1.5)));
+  let t = 0;
+  while (t < ok.length) {
+    if (!ok[t]) { t++; continue; }
+    let e = t;
+    while (e + 1 < ok.length && ok[e + 1]) e++;
+    const s0 = a0 + t, s1 = a0 + e;
+    if (s1 - s0 >= 12) {
+      const nx0 = alongX ? s0 : x0, nx1 = alongX ? s1 : x1, nz0 = alongX ? z0 : s0, nz1 = alongX ? z1 : s1;
+      const hx = (nx1 - nx0) / 2, hz = (nz1 - nz0) / 2, x = (nx0 + nx1) / 2, z = (nz0 + nz1) / 2;
+      out.push({ ...o, id: `${o.id}:${out.length}`, x, z, hx, hz, r: Math.hypot(hx, hz), minX: x - hx - 1, maxX: x + hx + 1, minZ: z - hz - 1, maxZ: z + hz + 1 });
+    }
+    t = e + 1;
+  }
+  return out;
+}
+
+/** Relaxes any vertex turning faster than kMax per metre (the first and last `keep` samples stay
+ * fixed) by local Laplacian smoothing, then resamples at 1 m. */
+function relaxKinks(pts: AtomicPoint[], keep: number, kMax: number): AtomicPoint[] {
+  const n = pts.length;
+  if (n < 2 * keep + 8) return pts;
+  const xs = Float64Array.from(pts, p => p.x), zs = Float64Array.from(pts, p => p.z);
+  let changed = false;
+  for (let pass = 0; pass < 800; pass++) {
+    let bad = false;
+    for (let k = keep; k < n - keep; k++) {
+      const ax = xs[k] - xs[k - 1], az = zs[k] - zs[k - 1], bx = xs[k + 1] - xs[k], bz = zs[k + 1] - zs[k];
+      const d = Math.abs(centered(Math.atan2(bz, bx) - Math.atan2(az, ax), Math.PI * 2));
+      if (d <= kMax * (Math.hypot(ax, az) + Math.hypot(bx, bz)) * 0.5 * 1.05) continue;
+      bad = true;
+      for (let q = Math.max(keep + 1, k - 4); q <= Math.min(n - keep - 2, k + 4); q++) {
+        xs[q] += 0.5 * ((xs[q - 1] + xs[q + 1]) * 0.5 - xs[q]);
+        zs[q] += 0.5 * ((zs[q - 1] + zs[q + 1]) * 0.5 - zs[q]);
+      }
+    }
+    if (!bad) break;
+    changed = true;
+  }
+  if (!changed) return pts;
+  return resample(Array.from(xs, (x, i) => ({ x, z: zs[i] })), 1);
+}
+
+/** Pure pursuit with a curvature bound: returns 1 m samples from `start` following `poly`. */
+function pursue(start: P2, heading: number, poly: P2[], kMax: number): { p: P2; s: number }[] {
+  const out: { p: P2; s: number }[] = [];
+  const cum = [0];
+  for (let i = 1; i < poly.length; i++) cum.push(cum[i - 1] + Math.hypot(poly[i].x - poly[i - 1].x, poly[i].z - poly[i - 1].z));
+  const total = cum[cum.length - 1];
+  let x = start.x, z = start.z, h = heading, idx = 0;
+  const look = 34;
+  for (let step = 0; step < total * 1.6 + 50; step++) {
+    // Closest polyline vertex ahead of the current index.
+    let best = Infinity;
+    for (let q = idx; q < Math.min(poly.length, idx + 40); q++) {
+      const d = (poly[q].x - x) ** 2 + (poly[q].z - z) ** 2;
+      if (d < best) { best = d; idx = q; }
+    }
+    out.push({ p: { x, z }, s: cum[idx] });
+    if (cum[idx] >= total - 1) break;
+    let t = idx;
+    while (t < poly.length - 1 && cum[t] - cum[idx] < look) t++;
+    const want = Math.atan2(poly[t].z - z, poly[t].x - x);
+    let dh = want - h;
+    dh -= Math.round(dh / (Math.PI * 2)) * Math.PI * 2;
+    h += clamp(dh, -kMax, kMax);
+    x += Math.cos(h);
+    z += Math.sin(h);
+  }
+  return out;
+}
+
+/** Joins forward and backward traces, cross-fading around the middle of the route. */
+function blendTraces(fwd: { p: P2; s: number }[], bwd: { p: P2; s: number }[], poly: P2[]): P2[] {
+  let total = 0;
+  for (let i = 1; i < poly.length; i++) total += Math.hypot(poly[i].x - poly[i - 1].x, poly[i].z - poly[i - 1].z);
+  const mid = total / 2, win = Math.min(90, total * 0.4);
+  // Sample both traces as functions of route arc length (from the start).
+  const at = (tr: { p: P2; s: number }[], s: number, rev: boolean) => {
+    let best = tr[0].p, bd = Infinity;
+    for (const e of tr) { const es = rev ? total - e.s : e.s; const d = Math.abs(es - s); if (d < bd) { bd = d; best = e.p; } }
+    return best;
+  };
+  const out: P2[] = [];
+  for (const e of fwd) { if (e.s >= mid - win / 2) break; out.push(e.p); }
+  for (let s = mid - win / 2; s <= mid + win / 2; s += 1) {
+    const w = smooth((s - (mid - win / 2)) / win);
+    const a = at(fwd, s, false), b = at(bwd, s, true);
+    out.push({ x: lerp(a.x, b.x, w), z: lerp(a.z, b.z, w) });
+  }
+  const tail: P2[] = [];
+  for (const e of bwd) { if (total - e.s <= mid + win / 2) break; tail.push(e.p); }
+  // Drop duplicates and back-steps at the seams between the traces.
+  const all = out.concat(tail.reverse());
+  const clean: P2[] = [all[0]];
+  for (let i = 1; i < all.length; i++) {
+    const p = all[i], q = clean[clean.length - 1];
+    const dx = p.x - q.x, dz = p.z - q.z;
+    if (dx * dx + dz * dz < 0.36) continue;
+    if (clean.length >= 2) {
+      const r = clean[clean.length - 2];
+      if ((q.x - r.x) * dx + (q.z - r.z) * dz <= 0) continue;
+    }
+    clean.push(p);
+  }
+  return clean;
+}
+
+function douglasPeucker(pts: P2[], tol: number): P2[] {
+  if (pts.length <= 2) return pts.slice();
+  const keep = new Uint8Array(pts.length);
+  keep[0] = keep[pts.length - 1] = 1;
+  const stack: [number, number][] = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop()!;
+    const A = pts[a], B = pts[b];
+    const dx = B.x - A.x, dz = B.z - A.z, L = Math.hypot(dx, dz) || 1;
+    let best = -1, bi = -1;
+    for (let k = a + 1; k < b; k++) {
+      const d = Math.abs((pts[k].x - A.x) * dz - (pts[k].z - A.z) * dx) / L;
+      if (d > best) { best = d; bi = k; }
+    }
+    if (best > tol) { keep[bi] = 1; stack.push([a, bi], [bi, b]); }
+  }
+  return pts.filter((_, k) => keep[k]);
+}
+
+/** Persisted v16 worlds use the original station selection, cubic viaducts
+ * and line termini. Keep their plan caches separate from the transit network. */
+class AtomicWorldV16 extends AtomicWorld {
+  override readonly layout = 'classic';
+
+  override spanNeighbours(sp: AtomicSpan) {
+    if (sp.axis === 1) return { inbound: this.spanNS(sp.i, sp.j - 1), outbound: this.spanNS(sp.i, sp.j + 1) };
+    const inbound = [this.span(sp.i - 1, sp.j), this.span(sp.i - 2, sp.j)]
+      .find(o => o && o.stations[o.stations.length - 1].nodeKey === sp.stations[0].nodeKey) ?? null;
+    return { inbound, outbound: this.span(sp.i1, sp.j1) };
+  }
+
+  /** Whether town (i, j) already has an east-west monorail station. */
+  override hasEWSpan(i: number, j: number): boolean {
+    const key = this.node(i, j).key;
+    for (const sp of [this.span(i, j), this.span(i - 1, j), this.span(i - 2, j)]) {
+      if (sp && sp.stations.some(st => st.nodeKey === key)) return true;
+    }
+    return false;
   }
 
   /** Station point of a town on its east-west monorail: halfway between plaza and ring, off-centre. */
@@ -2346,7 +3075,7 @@ export class AtomicWorld {
   }
 
   /** Distance from a point to the town's monorail through-line (Infinity without a line). */
-  monorailLineDist(n: AtomicNode, x: number, z: number): number {
+  override monorailLineDist(n: AtomicNode, x: number, z: number): number {
     if (!this.monorailAt(n.i, n.j)) return Infinity;
     if (this.hasEWSpan(n.i, n.j)) {
       const st = this.stationOf(n);
@@ -2359,14 +3088,14 @@ export class AtomicWorld {
     return Infinity;
   }
 
-  monorailAt(i: number, j: number): boolean {
+  override monorailAt(i: number, j: number): boolean {
     const n = this.node(i, j);
     if (n.kind !== 'town') return false;
     const { a, b } = this.canon(i, j);
     return (a === 0 && b === 0) || ahash(a, b, 801, this.seed) < 0.82;
   }
 
-  private buildSpan(a: number, b: number): AtomicSpan | null {
+  protected override buildSpan(a: number, b: number): AtomicSpan | null {
     if (!this.monorailAt(a, b)) return null;
     let next = -1;
     for (let q = 1; q <= 2; q++) if (this.monorailAt(a + q, b)) { next = a + q; break; }
@@ -2377,18 +3106,18 @@ export class AtomicWorld {
     if (!(ca === 0 && cb === 0) && !(mod(next, NI) === 0 && cb === 0) && ahash(ca, cb, 802, this.seed) < 0.26) return null;
     const n0 = this.node(a, b), n1 = this.node(next, b);
     const s0 = this.stationOf(n0), s1 = this.stationOf(n1);
-    return this.buildSpanGeometry(`mono:${a}:${b}`, n0, n1, s0, s1, Math.min(a, next) - 1, Math.max(a, next) + 1, b - 1, b + 1, false);
+    return this.buildClassicSpanGeometry(`mono:${a}:${b}`, n0, n1, s0, s1, Math.min(a, next) - 1, Math.max(a, next) + 1, b - 1, b + 1, false);
   }
 
-  private buildSpanNS(a: number, b: number): AtomicSpan | null {
+  protected override buildSpanNS(a: number, b: number): AtomicSpan | null {
     if (!this.monorailAt(a, b) || !this.monorailAt(a, b + 1)) return null;
     if (this.hasEWSpan(a, b) || this.hasEWSpan(a, b + 1)) return null;
     const n0 = this.node(a, b), n1 = this.node(a, b + 1);
     const s0 = this.stationOfNS(n0), s1 = this.stationOfNS(n1);
-    return this.buildSpanGeometry(`monoNS:${a}:${b}`, n0, n1, s0, s1, a - 1, a + 1, b - 1, b + 2, true);
+    return this.buildClassicSpanGeometry(`monoNS:${a}:${b}`, n0, n1, s0, s1, a - 1, a + 1, b - 1, b + 2, true);
   }
 
-  private buildSpanGeometry(
+  private buildClassicSpanGeometry(
     id: string, n0: AtomicNode, n1: AtomicNode,
     s0: { x: number; z: number; tx: number; tz: number }, s1: { x: number; z: number; tx: number; tz: number },
     i0: number, i1: number, j0: number, j1: number, clearEWSpans: boolean,
@@ -2478,8 +3207,9 @@ export class AtomicWorld {
     for (let q = n - 2; q >= 0; q--) h[q] = Math.min(h[q], h[q + 1] + G * 1.6);
     for (let q = 0; q < n; q++) h[q] = Math.max(h[q], req[q] - 3);
     for (let q = 0; q < n; q++) pts[q].h = h[q];
-    return bbox({
-      id, pts,
+    return bbox<AtomicSpan>({
+      id, pts, axis: clearEWSpans ? 1 : 0, color: 0xc0282a,
+      i: n0.i, j: n0.j, i1: n1.i, j1: n1.j,
       stations: [
         { s: 0, x: s0.x, z: s0.z, y: H0, tx: s0.tx, tz: s0.tz, nodeKey: n0.key },
         { s: L, x: s1.x, z: s1.z, y: H1, tx: s1.tx, tz: s1.tz, nodeKey: n1.key },
@@ -2489,131 +3219,17 @@ export class AtomicWorld {
   }
 
   // ---- region collection -------------------------------------------------------------
-
-  collect(x0: number, x1: number, z0: number, z1: number) {
-    const decks: AtomicDeck[] = [];
-    const plans: AtomicNodePlan[] = [];
-    const spans: AtomicSpan[] = [];
-    const ov = (d: { minX: number; maxX: number; minZ: number; maxZ: number }) => d.maxX >= x0 && d.minX <= x1 && d.maxZ >= z0 && d.minZ <= z1;
-    const i0 = Math.floor(x0 / CELL) - 1, i1 = Math.ceil(x1 / CELL) + 1;
-    const j0 = Math.floor(z0 / CELL) - 1, j1 = Math.ceil(z1 / CELL) + 1;
-    for (let i = i0; i <= i1; i++) {
-      for (let j = j0; j <= j1; j++) {
-        for (const ax of [0, 1] as const) {
-          const e = this.edge(ax, i, j);
-          if (e && ov(e)) decks.push(e);
-        }
-        const n = this.node(i, j);
-        if (n.kind === 'pass') continue;
-        const lakeReach = n.lake ? Math.hypot(n.lake.x - n.x, n.lake.z - n.z) + n.lake.r + 24 : 0;
-        const reach = Math.max(n.R + n.ringHW + 110, lakeReach);
-        if (n.x + reach < x0 || n.x - reach > x1 || n.z + reach < z0 || n.z - reach > z1) continue;
-        const plan = this.nodePlan(i, j);
-        plans.push(plan);
-        for (const d of plan.decks) if (ov(d)) decks.push(d);
-      }
-    }
-    for (let i = i0 - 2; i <= i1; i++) {
-      for (let j = j0 - 1; j <= j1 + 1; j++) {
-        const sp = this.span(i, j);
-        if (sp && ov(sp)) spans.push(sp);
-        const spNS = this.spanNS(i, j);
-        if (spNS && ov(spNS)) spans.push(spNS);
-      }
-    }
-    return { decks, plans, spans };
-  }
 }
 
-/** Pure pursuit with a curvature bound: returns 1 m samples from `start` following `poly`. */
-function pursue(start: P2, heading: number, poly: P2[], kMax: number): { p: P2; s: number }[] {
-  const out: { p: P2; s: number }[] = [];
-  const cum = [0];
-  for (let i = 1; i < poly.length; i++) cum.push(cum[i - 1] + Math.hypot(poly[i].x - poly[i - 1].x, poly[i].z - poly[i - 1].z));
-  const total = cum[cum.length - 1];
-  let x = start.x, z = start.z, h = heading, idx = 0;
-  const look = 34;
-  for (let step = 0; step < total * 1.6 + 50; step++) {
-    // Closest polyline vertex ahead of the current index.
-    let best = Infinity;
-    for (let q = idx; q < Math.min(poly.length, idx + 40); q++) {
-      const d = (poly[q].x - x) ** 2 + (poly[q].z - z) ** 2;
-      if (d < best) { best = d; idx = q; }
-    }
-    out.push({ p: { x, z }, s: cum[idx] });
-    if (cum[idx] >= total - 1) break;
-    let t = idx;
-    while (t < poly.length - 1 && cum[t] - cum[idx] < look) t++;
-    const want = Math.atan2(poly[t].z - z, poly[t].x - x);
-    let dh = want - h;
-    dh -= Math.round(dh / (Math.PI * 2)) * Math.PI * 2;
-    h += clamp(dh, -kMax, kMax);
-    x += Math.cos(h);
-    z += Math.sin(h);
-  }
-  return out;
-}
+const worldCache = new Map<AtomicLayout, AtomicWorld>();
 
-/** Joins forward and backward traces, cross-fading around the middle of the route. */
-function blendTraces(fwd: { p: P2; s: number }[], bwd: { p: P2; s: number }[], poly: P2[]): P2[] {
-  let total = 0;
-  for (let i = 1; i < poly.length; i++) total += Math.hypot(poly[i].x - poly[i - 1].x, poly[i].z - poly[i - 1].z);
-  const mid = total / 2, win = Math.min(90, total * 0.4);
-  // Sample both traces as functions of route arc length (from the start).
-  const at = (tr: { p: P2; s: number }[], s: number, rev: boolean) => {
-    let best = tr[0].p, bd = Infinity;
-    for (const e of tr) { const es = rev ? total - e.s : e.s; const d = Math.abs(es - s); if (d < bd) { bd = d; best = e.p; } }
-    return best;
-  };
-  const out: P2[] = [];
-  for (const e of fwd) { if (e.s >= mid - win / 2) break; out.push(e.p); }
-  for (let s = mid - win / 2; s <= mid + win / 2; s += 1) {
-    const w = smooth((s - (mid - win / 2)) / win);
-    const a = at(fwd, s, false), b = at(bwd, s, true);
-    out.push({ x: lerp(a.x, b.x, w), z: lerp(a.z, b.z, w) });
+export function getAtomicWorld(seed: number, layout: AtomicLayout = 'transit'): AtomicWorld {
+  let world = worldCache.get(layout);
+  if (!world || world.seed !== (Math.floor(seed) | 0)) {
+    world = layout === 'classic' ? new AtomicWorldV16(seed) : new AtomicWorld(seed);
+    worldCache.set(layout, world);
   }
-  const tail: P2[] = [];
-  for (const e of bwd) { if (total - e.s <= mid + win / 2) break; tail.push(e.p); }
-  // Drop duplicates and back-steps at the seams between the traces.
-  const all = out.concat(tail.reverse());
-  const clean: P2[] = [all[0]];
-  for (let i = 1; i < all.length; i++) {
-    const p = all[i], q = clean[clean.length - 1];
-    const dx = p.x - q.x, dz = p.z - q.z;
-    if (dx * dx + dz * dz < 0.36) continue;
-    if (clean.length >= 2) {
-      const r = clean[clean.length - 2];
-      if ((q.x - r.x) * dx + (q.z - r.z) * dz <= 0) continue;
-    }
-    clean.push(p);
-  }
-  return clean;
-}
-
-function douglasPeucker(pts: P2[], tol: number): P2[] {
-  if (pts.length <= 2) return pts.slice();
-  const keep = new Uint8Array(pts.length);
-  keep[0] = keep[pts.length - 1] = 1;
-  const stack: [number, number][] = [[0, pts.length - 1]];
-  while (stack.length) {
-    const [a, b] = stack.pop()!;
-    const A = pts[a], B = pts[b];
-    const dx = B.x - A.x, dz = B.z - A.z, L = Math.hypot(dx, dz) || 1;
-    let best = -1, bi = -1;
-    for (let k = a + 1; k < b; k++) {
-      const d = Math.abs((pts[k].x - A.x) * dz - (pts[k].z - A.z) * dx) / L;
-      if (d > best) { best = d; bi = k; }
-    }
-    if (best > tol) { keep[bi] = 1; stack.push([a, bi], [bi, b]); }
-  }
-  return pts.filter((_, k) => keep[k]);
-}
-
-let worldCache: AtomicWorld | null = null;
-
-export function getAtomicWorld(seed: number): AtomicWorld {
-  if (!worldCache || worldCache.seed !== (Math.floor(seed) | 0)) worldCache = new AtomicWorld(seed);
-  return worldCache;
+  return world;
 }
 
 export function atomicTerrainHeight(x: number, z: number, seed: number): number {

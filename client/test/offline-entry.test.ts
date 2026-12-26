@@ -51,6 +51,15 @@ test('nature and default offline fixtures select green terrain instead of silent
   assert.equal(atomic.token, '');
 });
 
+test('development previews use separate identities and the correct starting heights', () => {
+  for (const [slug, version, y] of [['aether-citadels', 18, 18000], ['atomic-transit', 19, 4200]] as const) {
+    const session = offlineSession(slug);
+    assert.equal(session.world.id, `dev-offline-${slug}`);
+    assert.equal(session.world.terrain_generator_version, version);
+    assert.equal(session.player.start_y_cm, y);
+  }
+});
+
 test('development links to retired worlds use the standard fallback', () => {
   for (const slug of ['astra-63', 'astra63', 'ASTRA-63']) {
     const session = offlineSession(slug);

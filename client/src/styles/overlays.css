@@ -506,6 +506,10 @@
   gap: 4px;
 }
 
+#setting-offline-world-group {
+  flex-wrap: wrap;
+}
+
 .settings-agent-guide {
   padding: 16px;
   border: 1px solid rgba(98, 182, 82, 0.4);

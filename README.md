@@ -126,6 +126,13 @@ private development domain. Production is available at
 `https://space.entropydrop.com/?world=aether-archipelago`; `default` and an omitted
 selector enter Aether. Nature and Copper retain their existing identities and data.
 
+On a loopback Vite server, open `/space/offline/?world=aether-citadels` (v18)
+or `/space/offline/?world=atomic-transit` (v19) to try the new layouts.
+The original `aether-archipelago` (v3) and `atomic` (v16) selectors keep their
+terrain, saved positions, edits and entities. Each layout has its own distant
+terrain cache. The published offline build still offers Aether Archipelago,
+Nature and Copper Metropolis.
+
 ### Headless browser smoke test
 
 ```sh

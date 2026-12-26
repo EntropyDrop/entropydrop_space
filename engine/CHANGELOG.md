@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12 — Aether Citadels and Atomic Transit
+
+- Keep v3 Aether and v16 Atomic terrain reproducible for existing saves.
+  The new layouts use separate generator versions and offline world IDs.
+- Add Aether Citadels (v18) with new castles, hanging rocks, vegetation and bridges.
+  Stop paths at incomplete shoreline rows and size diagonal stair flights by
+  their number of walkable rows.
+- Give Atomic Transit (v19) the same street details across both torus seams.
+  Curved blocks keep their street frontage when split by a rail corridor.
+- Replan the Atomic monorail as a network of lines: east-west lines along every site row
+  (looping round the torus where buildable), spaced north-south lines with two-level
+  interchange stations, one straight through-station per town and line, A*-routed
+  viaducts around massifs and other towns with a curvature bound and grade-limited,
+  level-platform profiles. Perimeter blocks are split around the corridors instead of
+  being removed, and stations, beams and trains carry their line colour.
+- Dress towns with pedestrians, traffic signals, trolleybus overhead wiring, stop
+  shelters, kiosks, kvass and ice-cream carts, phone booths, courtyard playgrounds,
+  sports courts, laundry yards, entry steles, manhole covers and slab sidewalks; add
+  shopfronts, balconies, porches and rooftop clutter to blocks and gardens to cottages.
+
 ## 2026-10 — Portable Items and backpack v10
 
 - Add an inventory v8 Item alternative that reuses optional static BlockSet geometry

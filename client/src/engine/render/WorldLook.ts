@@ -1,5 +1,5 @@
 import { TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
-import { TERRAIN_GENERATOR_ATOMIC } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
+import { atomicLayoutForVersion } from '@entropydrop/space-engine/worldgen/atomic/AtomicGenerator.ts';
 
 /** Per-world atmosphere: sky, clouds, distance haze, sun and a light colour grade. */
 export interface WorldLook {
@@ -103,5 +103,5 @@ export const ASTRA_WORLD_LOOK = Object.freeze<WorldLook>({
 
 export function worldLookFor(terrainGeneratorVersion: number | undefined): Readonly<WorldLook> {
   if (terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA) return ASTRA_WORLD_LOOK;
-  return terrainGeneratorVersion === TERRAIN_GENERATOR_ATOMIC ? ATOMIC_WORLD_LOOK : DEFAULT_WORLD_LOOK;
+  return atomicLayoutForVersion(terrainGeneratorVersion) ? ATOMIC_WORLD_LOOK : DEFAULT_WORLD_LOOK;
 }

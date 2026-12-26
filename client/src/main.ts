@@ -43,7 +43,7 @@ import { onlinePanelSettingsTab } from './bootstrap/SpaceSiteLinks.ts';
 import { captureTutorialLevel, tutorialDestination, type TutorialLevel } from './bootstrap/TutorialLevel.ts';
 import { rememberSpacePlayerName } from './bootstrap/SpacePlayerName.ts';
 import { configureTutorialTerrain } from './bootstrap/TutorialTerrain.ts';
-import { TERRAIN_GENERATOR_ATOMIC, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
+import { atomicLayoutForVersion, TERRAIN_GENERATOR_ATOMS, TERRAIN_GENERATOR_SKYWEAVE } from '@entropydrop/space-engine/worldgen/TerrainGenerator.ts';
 import { preloadRapierPhysics } from '@entropydrop/space-engine/rapier/loadRapierPhysics.ts';
 
 logConsoleSecurityWarning();
@@ -491,7 +491,7 @@ class Game {
     await preloadInitialDistantTerrain({
       framesAfter,
       getDataBudgetBytes: () => this.world.getDistantSurfaceSettings().dataBudgetMiB * 1024 * 1024,
-      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE || version === TERRAIN_GENERATOR_ATOMS || version === TERRAIN_GENERATOR_ATOMIC
+      installMissingOverview: version === TERRAIN_GENERATOR_SKYWEAVE || version === TERRAIN_GENERATOR_ATOMS || atomicLayoutForVersion(version)
         ? () => installSkyweaveOverview(seed, this.world.distantSurface.loadedZones, zone => this.world.installSurfaceZone(zone), version)
         : undefined,
       remote: this.surfaceSnapshotRemote,
@@ -807,10 +807,11 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       }));
     return;
   }
-  if (import.meta.env.VITE_SPACE_OFFLINE === '1' && SPACE_OFFLINE_BUILD) {
+  if ((import.meta.env.VITE_SPACE_OFFLINE === '1' || import.meta.env.DEV) && SPACE_OFFLINE_BUILD) {
     await import('./bootstrap/OfflineSpace.ts').then(({ enterOfflineSpace }) =>
       enterOfflineSpace(async (session, storage, reportProgress) => {
         const game = new Game(session, storage, await loadGamePhysics());
+        if (import.meta.env.DEV) (window as any).game = game;
         await game.sceneRenderer.ready;
         await game.ensureFirstEntryGraphicsCalibration(reportProgress);
         const nearTerrain = game.preloadInitialTerrain(reportProgress);

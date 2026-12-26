@@ -11,18 +11,20 @@
  *   4. buildings & landmarks (AtomicArchitecture)
  *   5. vegetation birch / cypress / spruce / linden / apple / willow, flowers, boulders
  *   6. furniture  retro lamps, red banner avenues, benches
- *   7. monorail   white T-pylons, box beam, rail, stations
- *   8. paint      flush road paint inlays
+ *   7. monorail   white T-pylons, box beam, rail, line-coloured stations, trains; vehicles
+ *   8. street life pedestrians, signals, trolleybus wiring, stops, kiosks, yards, steles
+ *   9. paint      flush road paint inlays, manhole covers, kerb gullies
  */
 
 import {
-  ATOMIC_WATER, ATOMIC_SNOW, MODE_ELEV, MODE_TUNNEL, MODE_CUT,
+  ATOMIC_WATER, ATOMIC_SNOW, MODE_ELEV, MODE_TUNNEL, MODE_CUT, PROP,
   clamp, lerp, mod, smooth, getAtomicWorld, wrapAtomicX, wrapAtomicZ, pnoise, pfbm, parkSdf, spawnViewZone,
-  type AtomicDeck, type AtomicBuilding, type AtomicLandmark, type AtomicPark,
+  type AtomicWorld, type AtomicDeck, type AtomicBuilding, type AtomicLandmark, type AtomicPark, type AtomicProp,
 } from './AtomicPlan.ts';
 import { AC, M, createCanvas, type AtomicCanvas } from './AtomicCanvas.ts';
 import { drawBuilding, drawLakesideFeatures, drawLandmark, drawPark, drawPlaza } from './AtomicArchitecture.ts';
 import { drawMonorail, drawVehicles } from './AtomicVehicles.ts';
+import { drawStreetLife } from './AtomicStreetLife.ts';
 
 export interface AtomicConfig {
   seed: number;
@@ -66,7 +68,15 @@ function walkDeck(
 }
 
 export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
-  const world = getAtomicWorld(config.seed);
+  return rasterizeWorld(config, includeDetails, getAtomicWorld(config.seed));
+}
+
+export function rasterizeAtomicV16(config: AtomicConfig, includeDetails: boolean) {
+  return rasterizeWorld(config, includeDetails, getAtomicWorld(config.seed, 'classic'));
+}
+
+function rasterizeWorld(config: AtomicConfig, includeDetails: boolean, world: AtomicWorld) {
+  const transit = world.layout === 'transit';
   const seed = world.seed;
   const viewW = Math.max(1, Math.floor(config.sizeX)), viewD = Math.max(1, Math.floor(config.sizeZ));
   const halo = 8;
@@ -107,8 +117,10 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
   const landmarks: AtomicLandmark[] = [];
   const plazas: { x: number; z: number; r: number; square: number; H: number; style: number }[] = [];
   const parks: AtomicPark[] = [];
+  const props: AtomicProp[] = [];
   for (const pl of plan.plans) {
     for (const pk of pl.parks) if (near(pk.x, pk.z, pk.L + pk.d + MG)) parks.push(pk);
+    for (const o of pl.props) if (near(o.x, o.z, o.r + MG)) props.push(o);
     for (const b of pl.buildings) if (b.maxX >= PX0 && b.minX <= PX0 + PW && b.maxZ >= PZ0 && b.minZ <= PZ0 + PD) buildings.push(b);
     for (const l of pl.landmarks) if (l.maxX >= PX0 - 30 && l.minX <= PX0 + PW + 30 && l.maxZ >= PZ0 - 30 && l.minZ <= PZ0 + PD + 30) landmarks.push(l);
     for (const p of pl.plazas) if (near(p.x, p.z, p.r + MG)) plazas.push({ ...p, H: pl.node.H, style: pl.node.style });
@@ -140,6 +152,8 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
     }
   }
   for (const l of landmarks) markDisc(l.x, l.z, l.r + 1.5, BIT_BUILD);
+  // Yards keep trees and wildflowers off their surfaces; steles stand clear like buildings.
+  for (const o of props) markDisc(o.x, o.z, o.kind === PROP.STELE ? o.r + 1 : o.r + 1.5, o.kind === PROP.STELE ? BIT_BUILD : BIT_PLAZA);
   for (const p of plazas) {
     if (p.square === 1) {
       for (let z = Math.floor(p.z - p.r); z <= p.z + p.r; z++) for (let x = Math.floor(p.x - p.r); x <= p.x + p.r; x++) {
@@ -344,8 +358,10 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
       if (surfPri[idx] >= pri && !(s === 'median' && surfPri[idx] === 2)) return;
       surfPri[idx] = pri;
       const alt = ((lx + ox) + (lz + oz)) & 1;
+      // Sidewalks are laid in slabs: alternate tones in 2 m bands along the street.
+      const slab = transit && (Math.floor(d.pts[k].s / 2) & 1) === 1;
       cells[idx] = s === 'asphalt' ? asp : s === 'shoulder' ? shoulderId : s === 'median' ? medianId
-        : s === 'plaza' ? (alt ? pavingId : pavingAltId) : pavingId;
+        : s === 'plaza' ? (alt ? pavingId : pavingAltId) : slab ? pavingAltId : pavingId;
       const m = mode[k];
       if (m === MODE_ELEV || (m !== MODE_TUNNEL && tmap[lx + lz * width] < y - 1)) {
         // Girder under bridge decks (piers and arches are added per span below).
@@ -508,6 +524,7 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
     white: P(AC.paint), yellow: P(AC.paintYellow), kerb: P(AC.kerb), kerbTop: P(AC.limeBright),
     paving: P(AC.paving), concrete: P(AC.concrete), concreteShade: P(AC.concreteShade), girder: P(AC.girder),
     median: P(AC.lawn), lime: P(AC.lime), limeShade: P(AC.limeShade), rail: P(AC.steel), railLight: P(AC.steelLight),
+    iron: P(0x34383c), ironRim: P(0x52575c), grate: P(0x26292c),
   };
   const paintedCells = new Set<number>();
   const bands: Record<string, { w: number; dash: boolean; val: number }[]> = {
@@ -578,6 +595,15 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
                 if (band.dash && Math.floor(s / 4) % 3 === 2) continue;
                 if (Math.abs(aw - band.w) < 0.075) { paint = band.val; break; }
               }
+              if (transit && !paint && d.kind !== 'lane' && d.kind !== 'trunk') {
+                // Cast-iron manhole covers in alternate lanes and gully grates along the kerbs.
+                const mi = Math.floor(s / 37), ms = (mi + 0.5) * 37 - s, mw = w - ((mi & 1) ? 1 : -1) * d.road * 0.5;
+                const mr = Math.hypot(ms, mw);
+                if (mr < 0.42) paint = mr > 0.3 ? vals.ironRim : (Math.floor((ms + 1) * 8) + Math.floor((mw + 1) * 8)) & 1 ? vals.iron : vals.ironRim;
+                else if (aw > d.road - 0.4 && aw < d.road - 0.05 && Math.abs(mod(s + 6, 25) - 12.5) < 0.4) {
+                  paint = Math.floor(mod(s + 6, 25) * 8) & 1 ? vals.grate : vals.ironRim;
+                }
+              }
             }
           }
           let val = paint || (surf === 'asphalt' ? roadVal : surf === 'shoulder' ? vals.concrete : surf === 'median' ? vals.median : vals.paving);
@@ -642,8 +668,8 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
   // 4. Architecture.
   // -------------------------------------------------------------------------
   for (const p of plazas) drawPlaza(c, p, world);
-  for (const pk of parks) drawPark(c, pk);
-  for (const b of buildings) if (near((b.minX + b.maxX) / 2, (b.minZ + b.maxZ) / 2, (b.maxX - b.minX) / 2 + 4, (b.maxZ - b.minZ) / 2 + 4)) drawBuilding(c, b);
+  for (const pk of parks) drawPark(c, pk, transit);
+  for (const b of buildings) if (near((b.minX + b.maxX) / 2, (b.minZ + b.maxZ) / 2, (b.maxX - b.minX) / 2 + 4, (b.maxZ - b.minZ) / 2 + 4)) drawBuilding(c, b, transit);
   for (const l of landmarks) if (near(l.x, l.z, l.r * 2.2 + 12)) drawLandmark(c, l, world);
   const isRoadMask = (x: number, z: number) => (maskAt(x, z) & (BIT_ROAD | BIT_BUFFER)) !== 0;
   for (const pl of plan.plans) if (pl.node.lake) drawLakesideFeatures(c, pl.node, world, isRoadMask);
@@ -939,8 +965,9 @@ export function rasterizeAtomic(config: AtomicConfig, includeDetails: boolean) {
   // -------------------------------------------------------------------------
   // 7. Monorail: slim box beam, Y-pylons, stations, plus static vehicles & aircraft.
   // -------------------------------------------------------------------------
-  for (const sp of spans) drawMonorail(c, sp, maskAt, BIT_ROAD | BIT_BUILD, isWaterCol);
+  for (const sp of spans) drawMonorail(c, world, sp, maskAt, BIT_ROAD | BIT_BUILD);
   drawVehicles(c, world, decks, plan.plans, spans, maskAt, { road: BIT_ROAD, buffer: BIT_BUFFER, build: BIT_BUILD, plaza: BIT_PLAZA, rail: BIT_RAIL });
+  if (transit) drawStreetLife(c, world, decks, plan.plans, spans, maskAt, { road: BIT_ROAD, buffer: BIT_BUFFER, build: BIT_BUILD, plaza: BIT_PLAZA, rail: BIT_RAIL });
 
   // -------------------------------------------------------------------------
   // 8. Inlay road paint at the asphalt height (flat 1 m cells become micro shells).

@@ -14,7 +14,7 @@
  */
 
 import {
-  ATOMIC_D, ATOMIC_W, ATOMIC_WATER, MODE_TUNNEL, ahash, clamp, getAtomicWorld, lerp, mod, smooth,
+  ATOMIC_D, ATOMIC_W, ATOMIC_WATER, MODE_TUNNEL, ahash, clamp, lerp, mod, smooth,
   type AtomicDeck, type AtomicDeckKind, type AtomicNode, type AtomicNodePlan, type AtomicSpan, type AtomicWorld,
 } from './AtomicPlan.ts';
 import { AC, M, sdBox, sdCapsule, sdCylY, smin, type AtomicCanvas } from './AtomicCanvas.ts';
@@ -34,14 +34,14 @@ export interface VehicleMaskBits { road: number; buffer: number; build: number; 
 type Kind = 'normal' | 'translucent' | 'emissive' | 'metal';
 
 /** Packs a micro-voxel value exactly like AtomicCanvas.pack (module level, canvas independent). */
-function pk(color: number, kind: Kind = 'normal', level = 0): number {
+export function pk(color: number, kind: Kind = 'normal', level = 0): number {
   const mid = kind === 'normal' ? 0
     : kind === 'metal' ? metalVoxelMaterialId(level)
     : kind === 'translucent' ? clamp(Math.round(level), 1, 100) + 1 : clamp(Math.round(level), 1, 100) + 101;
   return (((color & 0xffffff) << 8) | ((mid + 1) & 0xff)) >>> 0;
 }
 
-function strHash(s: string): number {
+export function strHash(s: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return h | 0;
@@ -57,10 +57,10 @@ function roundedInside(r: number, a: number, b: number, c = 1e9, d = 1e9): boole
   return qa * qa + qb * qb + qc * qc + qd * qd < r * r;
 }
 
-type MicroPut = (ix: number, iy: number, iz: number, val: number) => void;
+export type MicroPut = (ix: number, iy: number, iz: number, val: number) => void;
 
 /** Fast micro writer (brick cache); skips cells that are already full 1 m voxels. */
-function microWriter(c: AtomicCanvas): MicroPut {
+export function microWriter(c: AtomicCanvas): MicroPut {
   const { mBricks, cells, width, layer } = c;
   const mw = c.width * 8, md = c.depth * 8, mh = c.ceiling * 8;
   let lastKey = -1;
@@ -84,7 +84,7 @@ function microWriter(c: AtomicCanvas): MicroPut {
 // Material slots and palettes
 // ---------------------------------------------------------------------------
 
-const SL = {
+export const SL = {
   PAINT: 1, PAINT2: 2, PAINT3: 3, CHROME: 4, GLASS: 5, TYRE: 6, HUB: 7, WALL: 8, HEAD: 9, TAIL: 10,
   INTERIOR: 11, GRILLE: 12, UNDER: 13, ACCENT: 14, PLATE: 15, WOOD: 16, WOOD2: 17, TARP: 18, TANK: 19,
   POLE: 20, TRIM: 21, AMBER: 22, ROOF: 23, STRIPE: 24, CHECK: 25, SIGN: 26, LAMP: 27, DARK: 28,
@@ -111,7 +111,7 @@ const BASE_PAL: [number, number][] = [
   [SL.BLUE, pk(0x2f5f9e)],
 ];
 
-function palette(over: [number, number][]): Uint32Array {
+export function palette(over: [number, number][]): Uint32Array {
   const p = new Uint32Array(64);
   for (const [s, v] of BASE_PAL) p[s] = v;
   for (const [s, v] of over) p[s] = v;
@@ -122,10 +122,10 @@ function palette(over: [number, number][]): Uint32Array {
 // Voxel model templates
 // ---------------------------------------------------------------------------
 
-type SlotFn = (u: number, v: number, w: number) => number;
+export type SlotFn = (u: number, v: number, w: number) => number;
 
 /** A model voxelised at 0.125 m in its local frame (u forward, v right, w up). */
-interface VoxModel {
+export interface VoxModel {
   nu: number; nv: number; nw: number;
   u0: number; v0: number; w0: number;
   /** Slot per voxel (index iu + nu * (iv + nv * iw)), used for coarse sampling. */
@@ -137,7 +137,7 @@ interface VoxModel {
 
 const snap8 = (x: number, up: boolean) => (up ? Math.ceil(x * 8 - 1e-6) : Math.floor(x * 8 + 1e-6)) / 8;
 
-function buildModel(u0: number, u1: number, v0: number, v1: number, w0: number, w1: number, fn: SlotFn): VoxModel {
+export function buildModel(u0: number, u1: number, v0: number, v1: number, w0: number, w1: number, fn: SlotFn): VoxModel {
   u0 = snap8(u0, false); v0 = snap8(v0, false); w0 = snap8(w0, false);
   const nu = Math.round((snap8(u1, true) - u0) * 8), nv = Math.round((snap8(v1, true) - v0) * 8), nw = Math.round((snap8(w1, true) - w0) * 8);
   const NV = nu * nv, N = NV * nw;
@@ -187,14 +187,14 @@ function buildModel(u0: number, u1: number, v0: number, v1: number, w0: number, 
 }
 
 const MODEL_CACHE = new Map<string, VoxModel>();
-function model(key: string, make: () => VoxModel): VoxModel {
+export function model(key: string, make: () => VoxModel): VoxModel {
   let m = MODEL_CACHE.get(key);
   if (!m) { m = make(); MODEL_CACHE.set(key, m); }
   return m;
 }
 
 /** Rigid placement: local u along (fx, fz), v along (-fz, fx); local w = 0 at y + u * grade. */
-interface Pose { x: number; z: number; fx: number; fz: number; y: number; grade: number }
+export interface Pose { x: number; z: number; fx: number; fz: number; y: number; grade: number }
 
 function poseBox(m: VoxModel, p: Pose) {
   const rx = -p.fz, rz = p.fx;
@@ -207,7 +207,7 @@ function poseBox(m: VoxModel, p: Pose) {
   return { minX, maxX, minZ, maxZ };
 }
 
-function stampModel(c: AtomicCanvas, put: MicroPut, m: VoxModel, p: Pose, pal: Uint32Array) {
+export function stampModel(c: AtomicCanvas, put: MicroPut, m: VoxModel, p: Pose, pal: Uint32Array) {
   const bb = poseBox(m, p);
   const mw = c.width * 8, md = c.depth * 8;
   const ix0 = Math.max(0, Math.floor((bb.minX - c.ox) * 8)), ix1 = Math.min(mw - 1, Math.floor((bb.maxX - c.ox) * 8));
@@ -664,10 +664,10 @@ function pickWeighted(mix: number[], r: number): number {
   return 0;
 }
 
-interface DeckPt { x: number; z: number; h: number; tx: number; tz: number }
+export interface DeckPt { x: number; z: number; h: number; tx: number; tz: number }
 
 /** Point on a deck at arc length s and lateral offset w (positive = right of +s). */
-function deckPoint(d: AtomicDeck, s: number, w: number, out: DeckPt) {
+export function deckPoint(d: AtomicDeck, s: number, w: number, out: DeckPt) {
   const pts = d.pts, n = pts.length;
   const ds = pts[1].s - pts[0].s;
   const total = d.closed ? n * ds : (n - 1) * ds;
@@ -685,9 +685,9 @@ function deckPoint(d: AtomicDeck, s: number, w: number, out: DeckPt) {
   out.tx = tx; out.tz = tz;
 }
 
-const deckLength = (d: AtomicDeck) => (d.pts[1].s - d.pts[0].s) * (d.closed ? d.pts.length : d.pts.length - 1);
+export const deckLength = (d: AtomicDeck) => (d.pts[1].s - d.pts[0].s) * (d.closed ? d.pts.length : d.pts.length - 1);
 /** Top of the drivable asphalt (wheel contact) for a deck height h: the 1/8 m surface step. */
-const surfaceY = (h: number) => Math.round(h * 8) / 8 + 1;
+export const surfaceY = (h: number) => Math.round(h * 8) / 8 + 1;
 
 interface Placed { s0: number; s1: number; type: number; pal: number; jit: number }
 
@@ -846,27 +846,17 @@ function sweepSpan(c: AtomicCanvas, sp: AtomicSpan, k0: number, k1: number, reac
   }
 }
 
-interface SpanLinks { inbound: AtomicSpan | null; outbound: AtomicSpan | null; known: boolean }
+interface SpanLinks { inbound: AtomicSpan | null; outbound: AtomicSpan | null }
 const LINK_CACHE = new WeakMap<AtomicWorld, Map<string, SpanLinks>>();
 
-/** Neighbouring spans sharing this span's start station (inbound) and end station (outbound). */
+/** Neighbouring spans of the same line sharing this span's start (inbound) and end (outbound) station. */
 function spanLinks(world: AtomicWorld, sp: AtomicSpan): SpanLinks {
   let memo = LINK_CACHE.get(world);
   if (!memo) { memo = new Map(); LINK_CACHE.set(world, memo); }
+  // Canonical id: the topology is identical in every wrapped copy.
   const old = memo.get(sp.id);
   if (old) return old;
-  let res: SpanLinks = { inbound: null, outbound: null, known: false };
-  const m = /^mono(NS)?:(-?\d+):(-?\d+)$/.exec(sp.id);
-  if (m) {
-    const a = Number(m[2]), b = Number(m[3]);
-    if (m[1]) res = { inbound: world.spanNS(a, b - 1), outbound: world.spanNS(a, b + 1), known: true };
-    else {
-      const k0 = sp.stations[0].nodeKey, k1 = sp.stations[sp.stations.length - 1].nodeKey;
-      const inbound = [world.span(a - 1, b), world.span(a - 2, b)].find(o => !!o && o.stations[o.stations.length - 1].nodeKey === k0) ?? null;
-      const [ea, eb] = k1.split(':').map(Number);
-      res = { inbound, outbound: world.span(ea, eb), known: true };
-    }
-  }
+  const res = world.spanNeighbours(sp);
   memo.set(sp.id, res);
   return res;
 }
@@ -874,7 +864,7 @@ function spanLinks(world: AtomicWorld, sp: AtomicSpan): SpanLinks {
 /** Whether the line continues through the start / end station of a span (else it is a terminus). */
 function spanThrough(world: AtomicWorld, sp: AtomicSpan): [boolean, boolean] {
   const l = spanLinks(world, sp);
-  return l.known ? [!!l.inbound, !!l.outbound] : [true, true];
+  return [!!l.inbound, !!l.outbound];
 }
 
 /** The beam runs level at platform height for `len` metres from a station end of a span. */
@@ -943,18 +933,17 @@ function drawPylon(c: AtomicCanvas, world: AtomicWorld, sp: AtomicSpan, s: numbe
   }, 0.24);
 }
 
-/** Restyled monorail viaduct (same call signature as the original raster pass). */
-export function drawMonorail(c: AtomicCanvas, sp: AtomicSpan, maskAt: (x: number, z: number) => number, avoid: number,
-  _isWater: (x: number, z: number) => boolean) {
-  const world = getAtomicWorld(c.seed);
+/** Use the same plan for viaducts, station links and trains, including v16 worlds. */
+export function drawMonorail(c: AtomicCanvas, world: AtomicWorld, sp: AtomicSpan,
+  maskAt: (x: number, z: number) => number, avoid: number) {
   const pts = sp.pts, n = pts.length;
   if (n < 4) return;
   const through = spanThrough(world, sp);
   const k0 = through[0] ? 0 : -STUB, k1 = through[1] ? n - 2 : n - 2 + STUB;
-  // Box beam: white sides with a thin red stripe, light running surface, steel guide rail.
+  // Box beam: white sides with a thin stripe in the line colour, light running surface, steel guide rail.
   if (c.includeDetails) {
     const put = microWriter(c);
-    const white = pk(0xf3f4f1), top = pk(0xe2e5e3), shade = pk(0xcdd1d2), red = pk(AC.crimson), steel = pk(0x9ba7b2, 'metal', 70);
+    const white = pk(0xf3f4f1), top = pk(0xe2e5e3), shade = pk(0xcdd1d2), red = pk(sp.color), steel = pk(0x9ba7b2, 'metal', 70);
     sweepSpan(c, sp, k0, k1, BEAM_HW, false, (ix, iz, _s, w, top8) => {
       const aw = Math.abs(w);
       if (aw > BEAM_HW - M) {
@@ -974,6 +963,12 @@ export function drawMonorail(c: AtomicCanvas, sp: AtomicSpan, maskAt: (x: number
     });
   }
   for (const s of pylonSites(sp, maskAt, avoid, through)) drawPylon(c, world, sp, s);
+  if (world.layout === 'classic') return drawStationsV16(c, world, sp, maskAt, avoid);
+  for (const st of sp.stations) drawStation(c, world, st, sp.color, maskAt, avoid);
+}
+
+function drawStationsV16(c: AtomicCanvas, world: AtomicWorld, sp: AtomicSpan,
+  maskAt: (x: number, z: number) => number, avoid: number) {
   // Stations: platforms either side of the beam under a vaulted canopy, lift tower to the street.
   for (const st of sp.stations) {
     if (!c.near(st.x, st.z, 30)) continue;
@@ -1024,6 +1019,110 @@ export function drawMonorail(c: AtomicCanvas, sp: AtomicSpan, maskAt: (x: number
       const x = st.x - st.tz * w * side, z = st.z + st.tx * w * side;
       c.put(x, y, z, plat);
       c.put(x, y + 4, z, canopy);
+    }
+  }
+}
+
+/** Station: platforms either side of the beam under a vaulted canopy with a line-coloured fascia,
+ * name boards, lamps and benches; a glazed lift & stair tower down to a street pavilion. */
+function drawStation(c: AtomicCanvas, world: AtomicWorld, st: AtomicSpan['stations'][number], color: number,
+  maskAt: (x: number, z: number) => number, avoid: number) {
+  if (!c.near(st.x, st.z, 30)) return;
+  const y = Math.floor(st.y);
+  const plat = c.normalMat(AC.paving), canopy = c.normalMat(0xf2f3f0), glass = c.glassMat(AC.glass, 55), band = c.normalMat(color);
+  const lamp = c.glowMat(0xfff1d0, 40);
+  const at = (a: number, w: number) => ({ x: st.x + st.tx * a - st.tz * w, z: st.z + st.tz * a + st.tx * w });
+  for (let a = -22; a <= 22; a += 0.5) {
+    for (let w = -5; w <= 5; w += 0.5) {
+      const { x, z } = at(a, w);
+      if (!c.inCrop(x, z)) continue;
+      const aw = Math.abs(w);
+      if (aw >= 1.75) c.put(x, y, z, plat);
+      if (aw > 4.5) { c.put(x, y + 1, z, glass); c.put(x, y + 2, z, glass); }
+      if (Math.abs(a) > 21.5 && aw >= 1.75) for (let q = 1; q <= 4; q++) c.put(x, y + q, z, glass);
+      const roofY = y + 5 + Math.round(Math.cos(w / 5.5 * Math.PI / 2) * 1.5);
+      c.put(x, roofY, z, aw > 4.6 ? band : canopy);
+      if (aw > 4.6 && mod(a + 22, 7.33) < 0.6) for (let q = 1; q < roofY - y; q++) c.put(x, y + q, z, canopy);
+      // Pendant lamps over both platforms.
+      if (Math.abs(aw - 3.25) < 0.3 && mod(a + 3, 6) < 0.5 && Math.abs(a) < 20) c.put(x, roofY - 1, z, lamp);
+    }
+  }
+  if (c.includeDetails) {
+    const put = microWriter(c);
+    const P = (x: number, yy: number, z: number, v: number) => put(Math.floor((x - c.ox) * 8), Math.floor(yy * 8), Math.floor((z - c.oz) * 8), v);
+    const edge = pk(AC.paintYellow), wood = pk(AC.wood), iron = pk(AC.iron);
+    for (let a = -21.4; a <= 21.4; a += M) for (const sg of [-1, 1]) for (let w = 1.75; w < 2.0; w += M) {
+      const { x, z } = at(a, w * sg);
+      P(x, y + 1, z, edge);
+    }
+    // Benches along the back of each platform, between the canopy columns.
+    for (const sg of [-1, 1]) for (let a = -18; a <= 18; a += 7.33) {
+      for (let t = -0.9; t <= 0.9; t += M) for (let d = 0; d < 0.5; d += M) {
+        const p = at(a + 3.6 + t, sg * (4.0 - d));
+        P(p.x, y + 1.375, p.z, wood);
+        if (d < M) { const q = at(a + 3.6 + t, sg * 4.25); P(q.x, y + 1.625, q.z, wood); P(q.x, y + 1.75, q.z, wood); }
+      }
+      for (const t of [-0.8, 0.8]) for (let h = 0; h < 3; h++) { const p = at(a + 3.6 + t, sg * 3.8); P(p.x, y + 1 + h * M, p.z, iron); }
+    }
+    // Illuminated name boards hanging under the canopy at both ends, with a roundel in the line colour.
+    const board = pk(0xf6f3e8, 'emissive', 20), letters = pk(0x24303a), ring = pk(color), ringIn = pk(0xffffff);
+    for (const end of [-1, 1]) for (const sg of [-1, 1]) {
+      const a0 = end * 15;
+      for (let t = -2.2; t <= 2.2; t += M) for (let h = 0; h < 0.75; h += M) {
+        const p = at(a0 + t, sg * 3.1);
+        const rr = Math.hypot(t + 1.7, h - 0.375);
+        const v = rr < 0.32 ? (rr < 0.18 ? ringIn : ring) : t > -1.2 && t < 2.0 && h > 0.2 && h < 0.55 && (Math.floor((t + 3) * 4) % 3 !== 0) ? letters : board;
+        P(p.x, y + 3.25 + h, p.z, v);
+      }
+    }
+  }
+  // Lift & stair tower on whichever side stands clear of streets and buildings.
+  let side = 0;
+  for (const sg of [1, -1]) {
+    let ok = true;
+    for (let u = -3; u <= 3 && ok; u += 1.5) for (let v = -3; v <= 3 && ok; v += 1.5) {
+      if (maskAt(st.x - st.tz * 8 * sg + u, st.z + st.tx * 8 * sg + v) & avoid) ok = false;
+    }
+    if (ok) { side = sg; break; }
+  }
+  if (!side) return;
+  const lx = st.x - st.tz * 8 * side, lz = st.z + st.tx * 8 * side;
+  if (!c.near(lx, lz, 6)) return;
+  const ground = Math.round(world.terrain(Math.floor(lx) + 0.5, Math.floor(lz) + 0.5));
+  // Street door on the tower face turned away from the platforms.
+  const ox = -st.tz * side, oz = st.tx * side;
+  const doorU = Math.abs(ox) >= Math.abs(oz) ? 2 * Math.sign(ox) : 99, doorV = Math.abs(ox) < Math.abs(oz) ? 2 * Math.sign(oz) : 99;
+  for (let yy = ground + 1; yy <= y + 6; yy++) {
+    for (let u = -2; u <= 2; u++) for (let v = -2; v <= 2; v++) {
+      if (Math.abs(u) !== 2 && Math.abs(v) !== 2) continue;
+      const corner = Math.abs(u) === 2 && Math.abs(v) === 2;
+      const entry = yy <= ground + 3 && ((u === doorU && Math.abs(v) <= 1) || (v === doorV && Math.abs(u) <= 1));
+      c.put(lx + u, yy, lz + v, entry ? 0 : yy === y + 6 ? band : corner || yy % 4 === 0 ? canopy : glass);
+    }
+  }
+  for (let w = 5; w <= 6.5; w += 0.5) {
+    const { x, z } = at(0, w * side);
+    c.put(x, y, z, plat);
+    c.put(x, y + 4, z, canopy);
+  }
+  // Street pavilion: a flat canopy on slim columns around the tower foot, line-coloured fascia.
+  for (let u = -4; u <= 4; u++) for (let v = -4; v <= 4; v++) {
+    const edgeU = Math.abs(u) === 4, edgeV = Math.abs(v) === 4;
+    c.putIfAir(lx + u, ground + 4, lz + v, edgeU || edgeV ? band : canopy);
+    if (edgeU && edgeV) for (let yy = ground + 1; yy < ground + 4; yy++) c.putIfAir(lx + u, yy, lz + v, canopy);
+  }
+  // Roundel sign on a mast over the tower roof.
+  if (c.includeDetails) {
+    const put = microWriter(c);
+    const ring = pk(color), inner = pk(0xffffff, 'emissive', 25), mast = pk(0xd8dde2, 'metal', 70);
+    const top = y + 7;
+    for (let h = 0; h < 2; h += M) put(Math.floor((lx + 0.5 - c.ox) * 8), Math.floor((top + h) * 8), Math.floor((lz + 0.5 - c.oz) * 8), mast);
+    for (let a = -1; a <= 1; a += M) for (let h = -1; h <= 1; h += M) {
+      const r = Math.hypot(a, h);
+      if (r > 1) continue;
+      const v = r > 0.62 ? ring : r > 0.42 ? inner : Math.abs(h) < 0.14 ? ring : inner;
+      const x = lx + 0.5 + st.tx * a, z = lz + 0.5 + st.tz * a;
+      put(Math.floor((x - c.ox) * 8), Math.floor((top + 3 + h) * 8), Math.floor((z - c.oz) * 8), v);
     }
   }
 }
@@ -1087,12 +1186,30 @@ function trainSlots(head: boolean): SlotFn {
 const trainModel = (head: boolean) => model(head ? 'train:head' : 'train:mid', () => buildModel(
   -(head ? CAR_HALF_HEAD : CAR_HALF_MID) - 0.45, (head ? CAR_HALF_HEAD : CAR_HALF_MID + 0.45), -1.6, 1.6, -1.0, 3.3, trainSlots(head)));
 
-const TRAIN_LIVERIES = [
+const TRAIN_LIVERIES_V16 = [
   palette([[SL.PAINT, pk(0xf4f5f2)], [SL.PAINT2, pk(0xc22a2d)], [SL.STRIPE, pk(0xe6ecf2, 'metal', 90)], [SL.ROOF, pk(0xe2e5e3)]]),
   palette([[SL.PAINT, pk(0xf4f5f2)], [SL.PAINT2, pk(0x2d6cae)], [SL.STRIPE, pk(0x9cc9ea)], [SL.ROOF, pk(0xe2e5e3)]]),
   palette([[SL.PAINT, pk(0xdfe5ea, 'metal', 70)], [SL.PAINT2, pk(0xb8282c)], [SL.STRIPE, pk(0xf4f5f2)], [SL.ROOF, pk(0xcfd6dc, 'metal', 60)]]),
   palette([[SL.PAINT, pk(0xf1ead6)], [SL.PAINT2, pk(0xb8282c)], [SL.STRIPE, pk(AC.gold, 'metal', 90)], [SL.ROOF, pk(0xe0dccf)]]),
 ];
+
+const TRAIN_LIVERY_COUNT = TRAIN_LIVERIES_V16.length;
+
+const LIVERY_CACHE = new Map<number, Uint32Array>();
+/** Train livery in the colours of its line: white, silver or cream bodies over a line-coloured skirt. */
+function lineLivery(color: number, variant: number): Uint32Array {
+  const key = (color & 0xffffff) * 4 + (variant & 3);
+  let p = LIVERY_CACHE.get(key);
+  if (p) return p;
+  const skirt = pk(color);
+  const v = variant & 3;
+  p = v === 0 ? palette([[SL.PAINT, pk(0xf4f5f2)], [SL.PAINT2, skirt], [SL.STRIPE, pk(0xe6ecf2, 'metal', 90)], [SL.ROOF, pk(0xe2e5e3)]])
+    : v === 1 ? palette([[SL.PAINT, pk(0xf4f5f2)], [SL.PAINT2, skirt], [SL.STRIPE, pk(0xf4f5f2)], [SL.ROOF, pk(0xe2e5e3)]])
+    : v === 2 ? palette([[SL.PAINT, pk(0xdfe5ea, 'metal', 70)], [SL.PAINT2, skirt], [SL.STRIPE, pk(0xf4f5f2)], [SL.ROOF, pk(0xcfd6dc, 'metal', 60)]])
+    : palette([[SL.PAINT, pk(0xf1ead6)], [SL.PAINT2, skirt], [SL.STRIPE, pk(AC.gold, 'metal', 90)], [SL.ROOF, pk(0xe0dccf)]]);
+  LIVERY_CACHE.set(key, p);
+  return p;
+}
 
 export interface TrainCar { s: number; head: boolean; rev: boolean }
 
@@ -1117,17 +1234,17 @@ export function planSpanTrains(world: AtomicWorld, sp: AtomicSpan, seed: number)
   };
   const links = spanLinks(world, sp);
   const spawn = sp.id === 'mono:0:0';
-  const liv = spawn ? 0 : Math.floor(r(0, 811) * TRAIN_LIVERIES.length);
+  const liv = spawn ? 0 : Math.floor(r(0, 811) * TRAIN_LIVERY_COUNT);
   // Dwell trains straddle the station point, so the beam must run level at platform height on
   // both sides (this span, and the inbound span or the terminus stub).
   const dwellStart = levelAtStation(sp, 0, 22) && (!links.inbound || levelAtStation(links.inbound, 1, 22));
   const dwellEnd = !through[1] && levelAtStation(sp, 1, 22);
   if (dwellStart && (spawn || r(0, 812) < 0.7)) make(0, spawn || r(0, 813) < 0.55 ? 3 : 2, liv);
-  if (dwellEnd && r(0, 814) < 0.6) make(L, 2, (liv + 1 + Math.floor(r(0, 815) * 3)) % TRAIN_LIVERIES.length);
+  if (dwellEnd && r(0, 814) < 0.6) make(L, 2, (liv + 1 + Math.floor(r(0, 815) * 3)) % TRAIN_LIVERY_COUNT);
   const mids = L > 380 ? (r(0, 816) < 0.65 ? 1 : 0) + (L > 900 && r(0, 817) < 0.5 ? 1 : 0) : 0;
   for (let q = 0; q < mids; q++) {
     const lo = 70 + q * (L - 140) / mids, hi = 70 + (q + 1) * (L - 140) / mids;
-    make(lo + 25 + r(q, 818) * Math.max(0, hi - lo - 50), 2 + Math.floor(r(q, 819) * 3), Math.floor(r(q, 820) * TRAIN_LIVERIES.length));
+    make(lo + 25 + r(q, 818) * Math.max(0, hi - lo - 50), 2 + Math.floor(r(q, 819) * 3), Math.floor(r(q, 820) * TRAIN_LIVERY_COUNT));
   }
   return out;
 }
@@ -1138,7 +1255,7 @@ function drawTrains(c: AtomicCanvas, world: AtomicWorld, spans: AtomicSpan[]) {
   for (const sp of sorted) {
     const ds = sp.pts[1].s - sp.pts[0].s;
     for (const tr of planSpanTrains(world, sp, c.seed)) {
-      const pal = TRAIN_LIVERIES[tr.livery];
+      const pal = world.layout === 'classic' ? TRAIN_LIVERIES_V16[tr.livery] : lineLivery(sp.color, tr.livery);
       for (const car of tr.cars) {
         const m = trainModel(car.head);
         const reach = (car.head ? CAR_HALF_HEAD : CAR_HALF_MID) + 0.5;
