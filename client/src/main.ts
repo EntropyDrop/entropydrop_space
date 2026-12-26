@@ -715,7 +715,8 @@ class Game {
       toolUseSequence: this.controller.toolUseSequence
     });
     this.companion?.update(dt, playerPos, this.controller.bodyYaw,
-      this.playerPhysics.isFlying || this.controller.isDriving, this.controller.perspective === 'first_person');
+      this.playerPhysics.isFlying || this.controller.isDriving, this.controller.perspective === 'first_person',
+      this.sceneRenderer.camera);
     this.sceneRenderer.updateRemotePlayers(this.remotePlayers || [], dt);
 
     // 6. Update Cursor Highlight

@@ -36,13 +36,14 @@ export class CompanionMotion {
   private floor: number | null = null;
 
   update(dt: number, player: Point, yaw: number, flying: boolean, firstPerson: boolean,
-    world: Ground, height: number) {
+    world: Ground, height: number, viewSlope = 1) {
     dt = Math.max(0, Math.min(dt, .1));
     this.clock += dt;
     this.probe -= dt;
-    // Flank the player. In first person prefer the left flank, clear of the reticle and tool.
-    const ahead = firstPerson ? 2.15 : -.55;
-    const side = this.side * (firstPerson ? -1.05 : 1.25);
+    // Stay left of the toolbar and tool in first person. On narrow displays
+    // cap the offset at 72% of the camera's half-width at the target depth.
+    const ahead = firstPerson ? 2.45 : -.55;
+    const side = this.side * (firstPerson ? -Math.min(1.47, .72 * viewSlope * ahead) : 1.25);
     const targetX = player.x + Math.cos(yaw) * side - Math.sin(yaw) * ahead;
     const targetZ = player.z - Math.sin(yaw) * side - Math.cos(yaw) * ahead;
     const dx = wrappedAxisDelta(this.x, targetX, TORUS_SIZE_X);
@@ -50,8 +51,8 @@ export class CompanionMotion {
     const distance = Math.hypot(dx, dz);
     const snap = !this.started || distance > 10 || Math.abs(player.y - this.y) > 8 || this.blocked > .65;
     const step = snap ? 1 : distance < .08 ? 0 : Math.min(1 - Math.exp(-6 * dt), 12 * dt / distance);
-    const x = wrapX(this.x + step * dx);
-    const z = wrapZ(this.z + step * dz);
+    let x = wrapX(this.x + step * dx);
+    let z = wrapZ(this.z + step * dz);
     const hovering = player.y + .48 + Math.sin(this.clock * 3.4) * .065;
     if (flying) {
       this.probe = 0;
@@ -59,9 +60,16 @@ export class CompanionMotion {
     } else if (snap || step || this.probe <= 0) {
       this.probe = .12;
       this.floor = companionFloor(world, x, player.y, z, height);
+      if (snap && this.floor === null) {
+        // A falling player can spend many frames with neither side grounded.
+        // Keep the preferred side until the other one actually has footing.
+        x = wrapX(targetX - 2 * Math.cos(yaw) * side);
+        z = wrapZ(targetZ + 2 * Math.sin(yaw) * side);
+        this.floor = companionFloor(world, x, player.y, z, height);
+        if (this.floor !== null) this.side *= -1;
+      }
       if (this.floor === null) {
-        // Avoid walking through a wall or out over a cliff. Try the other flank.
-        if (snap || this.blocked === 0) this.side *= -1;
+        if (!snap && this.blocked === 0) this.side *= -1;
         this.blocked += dt;
         this.probe = 0;
         this.speed = 0;

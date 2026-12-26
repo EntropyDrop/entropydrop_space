@@ -57,12 +57,26 @@ test('shortest path across both seams, catch-up, grounding, rest and first perso
   player.x = 300;
   player.z = 100;
   tick(true);
-  assert.ok(Math.abs(motion.x - 298.95) < 1e-6);
+  assert.ok(Math.abs(motion.x - 298.53) < 1e-6);
   assert.ok(motion.z < player.z);
   assert.equal(motion.y, 2);
   player.y = 20;
   assert.ok(motion.update(.05, player, 0, true, false, ground, .65));
   assert.ok(motion.y > 20 && motion.y < 21);
+});
+
+test('an airborne spawn keeps the preferred flank and a narrow view keeps the pet on screen', () => {
+  const player = { x: 24, y: 2, z: 24 };
+  const motion = new CompanionMotion();
+  const empty = { ...ground, getStandardCollisionBoxesInAABB: () => [] };
+  for (let i = 0; i < 11; i++) assert.equal(motion.update(.016, player, 0, false, true, empty, .6), false);
+  assert.ok(motion.update(.016, player, 0, false, true, ground, .6, .4));
+  assert.ok(motion.x < player.x && player.x - motion.x < .4 * (player.z - motion.z));
+  const other = new CompanionMotion();
+  const wall = { ...ground, getStandardCollisionBoxesInAABB: ({ minX }: { minX: number }) =>
+    minX < player.x ? [slab(2, 4)] : [slab(1, 2)] };
+  assert.ok(other.update(.016, player, 0, false, true, wall, .6));
+  assert.ok(other.x > player.x);
 });
 
 test('offline launch only consumes a fresh matching appearance and discards identifying metadata', async () => {

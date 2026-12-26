@@ -1,4 +1,4 @@
-import type { Scene, Vector3 } from 'three/webgpu';
+import type { PerspectiveCamera, Scene, Vector3 } from 'three/webgpu';
 import type { World } from '@entropydrop/space-engine/voxel/World.ts';
 import { hookSceneMaterials } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import type { Companion } from '../../vendor/voxel-pet.js';
@@ -34,9 +34,11 @@ export class CompanionView {
     this.rig.dispose();
   }
 
-  update(dt: number, player: Vector3, yaw: number, flying: boolean, firstPerson: boolean) {
+  update(dt: number, player: Vector3, yaw: number, flying: boolean, firstPerson: boolean,
+    camera: PerspectiveCamera) {
     const { rig, motion } = this;
-    rig.root.visible = motion.update(dt, player, yaw, flying, firstPerson, this.world, rig.height);
+    const viewSlope = firstPerson ? camera.aspect * Math.tan(camera.fov * Math.PI / 360) : 1;
+    rig.root.visible = motion.update(dt, player, yaw, flying, firstPerson, this.world, rig.height, viewSlope);
     if (!rig.root.visible) return;
     rig.root.position.set(motion.x, motion.y, motion.z);
     rig.root.rotation.y = motion.yaw;
