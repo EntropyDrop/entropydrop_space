@@ -367,6 +367,7 @@ export interface SpaceUiSnapshot {
   lightingQuality: LightingQuality;
   graphicsBenchmarkRecord: StoredGraphicsBenchmarkRecord | null;
   graphicsBenchmarkRunning: boolean;
+  companion: { name: string | null; unavailable: boolean };
   skinWarning: string | null;
   currentSkin: { url: string; model: 'strong' | 'slim' } | null;
   apiWorldId: string | null;
@@ -585,6 +586,7 @@ export class SpaceUiStore {
     lightingQuality: DEFAULT_LIGHTING_QUALITY,
     graphicsBenchmarkRecord: readStoredBenchmarkRecord(),
     graphicsBenchmarkRunning: false,
+    companion: { name: null, unavailable: false },
     skinWarning: null,
     currentSkin: null,
     apiWorldId: null,
@@ -1501,6 +1503,10 @@ export class SpaceUiStore {
 
   setCurrentSkin(url: string | null, model: 'strong' | 'slim'): void {
     this.patch({ currentSkin: url ? { url, model } : null });
+  }
+
+  setCompanion(name: string | null, unavailable: boolean): void {
+    this.patch({ companion: { name, unavailable } });
   }
 
   setSkinWarning(message: string | null): void {

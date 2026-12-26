@@ -1,4 +1,5 @@
 import './style.css';
+import type { SpaceCompanion } from './bootstrap/SpaceCompanion.ts';
 import { SpaceEntryError, type SpaceEntryAuth } from './bootstrap/SpaceEntryAuth.ts';
 import { DEFAULT_PLAYER_SKIN_URL } from './bootstrap/SpaceBootstrap.ts';
 import * as THREE from 'three';
@@ -116,6 +117,7 @@ class Game {
   distantTerrainProgress: DistantTerrainProgress = { completedFiles: 0, totalFiles: 0, building: false };
   distantTerrainInstalled = false;
   readonly offline: boolean;
+  companion?: Pick<SpaceCompanion, 'update'>;
   private readonly lastAimSamplePos = new THREE.Vector3(NaN, NaN, NaN);
   private lastAimSampleTime = 0;
   private aimThrottleTick = 0;
@@ -712,6 +714,8 @@ class Game {
       activeTool: this.controller.activeTool,
       toolUseSequence: this.controller.toolUseSequence
     });
+    this.companion?.update(dt, playerPos, this.controller.bodyYaw,
+      this.playerPhysics.isFlying || this.controller.isDriving, this.controller.perspective === 'first_person');
     this.sceneRenderer.updateRemotePlayers(this.remotePlayers || [], dt);
 
     // 6. Update Cursor Highlight
@@ -808,6 +812,8 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
     return;
   }
   if ((import.meta.env.VITE_SPACE_OFFLINE === '1' || import.meta.env.DEV) && SPACE_OFFLINE_BUILD) {
+    const { takeOfflinePet } = await import('./bootstrap/OfflinePet.ts');
+    const appearance = takeOfflinePet();
     await import('./bootstrap/OfflineSpace.ts').then(({ enterOfflineSpace }) =>
       enterOfflineSpace(async (session, storage, reportProgress) => {
         const game = new Game(session, storage, await loadGamePhysics());
@@ -826,6 +832,17 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
         reportProgress(99, 'Preparing character animations…');
         await game.sceneRenderer.preparePlayerPipelines();
         game.start();
+        if (appearance) {
+          void import('./bootstrap/CompanionView.ts').then(async ({ CompanionView }) => {
+            const pet = await CompanionView.create(game.sceneRenderer.scene, game.world, appearance);
+            if (!pet) return;
+            game.companion = pet;
+            window.addEventListener('pagehide', () => {
+              game.companion = undefined;
+              pet.dispose();
+            }, { once: true });
+          }).catch(() => spaceUiStore.showToast('Could not load the selected pet.', { tone: 'warning' }));
+        }
       }));
     return;
   }
@@ -858,6 +875,14 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       reportProgress(99, 'Preparing character animations…');
       await game.sceneRenderer.preparePlayerPipelines();
       game.start();
+      if (!game.offline && session.token && session.account_api_origin) {
+        const origin = session.account_api_origin;
+        // No account dependency on the startup path, in tutorials or offline worlds.
+        void import('./bootstrap/SpaceCompanion.ts').then(({ SpaceCompanion }) => {
+          game.companion = new SpaceCompanion(game.sceneRenderer.scene, game.world,
+            origin, session.player.user_id, (name, unavailable) => spaceUiStore.setCompanion(name, unavailable));
+        }).catch(() => spaceUiStore.setCompanion(null, true));
+      }
       const panel = new URLSearchParams(window.location.search).get('panel');
       const settingsTab = onlinePanelSettingsTab(panel);
       // Deep links show their panel above the welcome screen without attempting
