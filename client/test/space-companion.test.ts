@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '@entropydrop/space-engine/torus/TorusWorld.ts';
-import { fetchCompanion } from '../src/bootstrap/SpaceCompanion.ts';
+import { CompanionView } from '../src/bootstrap/CompanionView.ts';
+import { fetchCompanion, SpaceCompanion } from '../src/bootstrap/SpaceCompanion.ts';
 import { companionFloor, CompanionMotion } from '../src/engine/render/CompanionMotion.ts';
 import { wrappedAxisDelta } from '../src/engine/render/RemotePlayerMotion.ts';
 
@@ -12,9 +13,10 @@ const ground = {
   getTerrainDecorationCollisionBoxesInAABB: () => [],
 };
 
-test('a saved companion requires a matching account and a bounded v1 response', async () => {
+const pet = { id: 'p', revision: 2, is_public: true, schema_version: 1, species: 'dog', name: 'Bean', config: { preset: 'corgi' } };
+
+test('a saved companion requires explicit publication, a matching account and a bounded v1 response', async () => {
   const signal = new AbortController().signal;
-  const pet = { id: 'p', revision: 2, schema_version: 1, species: 'dog', name: 'Bean', config: { preset: 'corgi' } };
   const read = (value: unknown, owner_id = 'owner') =>
     fetchCompanion('https://example.invalid/', 'owner', signal, async (url, init) => {
       assert.equal(String(url), 'https://example.invalid/api/pets/primary');
@@ -23,10 +25,38 @@ test('a saved companion requires a matching account and a bounded v1 response', 
       return Response.json({ owner_id, pet: value });
     });
   assert.equal(await read(null), null);
+  for (const is_public of [false, undefined, null, 1, 'true']) {
+    assert.equal(await read({ ...pet, is_public }), null);
+  }
   assert.deepEqual(await read(pet), pet);
   await assert.rejects(read(pet, 'another-account'));
   await assert.rejects(read({ ...pet, schema_version: 2 }));
   await assert.rejects(read({ ...pet, config: { data: 'x'.repeat(32768) } }));
+});
+
+test('a focus refresh removes a companion that became private even without a revision change', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  let is_public = true;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ owner_id: 'owner', pet: { ...pet, is_public } }));
+  const dispose = t.mock.fn();
+  const create = t.mock.method(CompanionView, 'create', async () => ({ dispose }));
+  const changes: [string | null, boolean][] = [];
+  const companion = new SpaceCompanion({} as never, {} as never, 'https://example.invalid', 'owner',
+    (name, failed) => changes.push([name, failed]));
+  t.after(() => companion.dispose());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(changes, [['Bean', false]]);
+  is_public = false;
+  window.dispatchEvent(new Event('focus'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(changes, [['Bean', false], [null, false]]);
+  assert.equal(dispose.mock.callCount(), 1);
+  assert.equal(create.mock.callCount(), 1);
 });
 
 test('footing respects terrain, microsteps, decoration footprints, headroom and unloaded cells', () => {
@@ -79,11 +109,15 @@ test('an airborne spawn keeps the preferred flank and a narrow view keeps the pe
   assert.ok(other.x > player.x);
 });
 
-test('offline launch only consumes a fresh matching appearance and discards identifying metadata', async () => {
+test('offline launch requires a fresh public appearance and discards identifying metadata', async () => {
   const { parseOfflinePet } = await import('../src/bootstrap/OfflinePet.ts');
   const appearance = { species: 'cat', config: { preset: 'calico' } };
-  const raw = JSON.stringify({ ...appearance, schema_version: 1, nonce: 'a', expires: 1050, owner: 'ignored', name: 'ignored' });
+  const payload = { ...appearance, schema_version: 1, nonce: 'a', expires: 1050, owner: 'ignored', name: 'ignored' };
+  const raw = JSON.stringify({ ...payload, is_public: true });
   assert.deepEqual(parseOfflinePet(raw, 'a', 1000), appearance);
+  for (const is_public of [false, undefined, null, 1, 'true']) {
+    assert.equal(parseOfflinePet(JSON.stringify({ ...payload, is_public }), 'a', 1000), null);
+  }
   assert.equal(parseOfflinePet(raw, 'b', 1000), null);
   assert.equal(parseOfflinePet(raw, 'a', 1050), null);
   assert.equal(parseOfflinePet('invalid', 'a', 10), null);

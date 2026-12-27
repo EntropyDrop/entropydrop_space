@@ -25,7 +25,7 @@ export function parseOfflinePet(raw: string | null, nonce: string, now: number):
   if (!raw || raw.length > 32768) return null;
   try {
     const pet = JSON.parse(raw);
-    if (pet?.nonce !== nonce || !Number.isSafeInteger(pet.expires) || pet.expires <= now
+    if (pet?.is_public !== true || pet.nonce !== nonce || !Number.isSafeInteger(pet.expires) || pet.expires <= now
       || pet.expires > now + 120000 || pet.schema_version !== 1
       || !['cat', 'dog'].includes(pet.species) || !pet.config || typeof pet.config !== 'object'
       || Array.isArray(pet.config)) return null;

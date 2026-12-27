@@ -16,7 +16,7 @@ test('the selected companion follows the avatar, changes on focus and leaves no 
   const errors: string[] = [];
   const style = '#dev-render-diagnostics, #canvas-container ~ * {display:none !important}';
   page.on('pageerror', error => errors.push(error.message));
-  const dog = { id: 'd', revision: 1, name: 'Maple', species: 'dog', schema_version: 1, config: { preset: 'corgi' } };
+  const dog = { id: 'd', revision: 1, is_public: true, name: 'Maple', species: 'dog', schema_version: 1, config: { preset: 'corgi' } };
   const cat = { ...dog, id: 'c', name: 'Plum', species: 'cat', config: { preset: 'calico' } };
   let pet: typeof dog | null = dog;
   let calls = 0;
@@ -63,6 +63,14 @@ test('the selected companion follows the avatar, changes on focus and leaves no 
     await page.waitForTimeout(950);
     await page.screenshot({ style, path: process.env.SPACE_PET_SCREENSHOTS + '/space-cat.png' });
   }
+  pet = { ...cat, is_public: false };
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('body')).toHaveAttribute('data-companion', 'none');
+  expect(await pets()).toHaveLength(0);
+  pet = dog;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('body')).toHaveAttribute('data-companion', 'Maple');
+  await expect.poll(async () => (await pets()).length).toBe(1);
   pet = null;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.locator('body')).toHaveAttribute('data-companion', 'none');

@@ -5,6 +5,7 @@ import { readJsonResponse } from './NetworkSafety.ts';
 
 interface Design {
   id: string;
+  is_public: true;
   revision: number;
   species: 'dog' | 'cat';
   name: string;
@@ -23,8 +24,8 @@ export async function fetchCompanion(origin: string, owner: string, signal: Abor
   const data = await readJsonResponse<{ owner_id: string; pet: Design | null }>(response, 32 * 1024);
   if (!data || data.owner_id !== owner) throw new Error('Companion account changed');
   const pet = data.pet;
-  if (pet === null) return null;
-  if (pet?.schema_version !== 1 || !['dog', 'cat'].includes(pet.species) || !pet.config
+  if (pet?.is_public !== true) return null;
+  if (pet.schema_version !== 1 || !['dog', 'cat'].includes(pet.species) || !pet.config
     || typeof pet.id !== 'string' || !Number.isSafeInteger(pet.revision)
     || typeof pet.name !== 'string' || !pet.name || pet.name.length > 64) {
     throw new Error('Unsupported companion');
