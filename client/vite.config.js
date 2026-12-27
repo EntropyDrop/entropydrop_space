@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { defineConfig, loadEnv, searchForWorkspaceRoot } from 'vite';
 import { fileURLToPath } from 'node:url';
@@ -52,11 +53,15 @@ function devOfflineRoute() {
   };
 }
 
-export default defineConfig(({ mode }) => {
+// Resolve at runtime so a standalone checkout can build with the packaged fallback.
+const workshop = new URL('../../entropydrop_frontend/scripts/space-pet.mjs', import.meta.url);
+
+export default defineConfig(async ({ mode }) => {
+  const companion = existsSync(workshop) ? (await import(workshop.href)).workshopPetPlugin() : null;
   const env = loadEnv(mode, fileURLToPath(new URL('../', import.meta.url)), 'VITE_');
   const offline = mode === 'offline';
   return {
-  plugins: [devTrafficFixture(), devTutorialLevel(), devOfflineRoute(), compilerWorkerBoundary(), ...(offline ? [{
+  plugins: [companion, devTrafficFixture(), devTutorialLevel(), devOfflineRoute(), compilerWorkerBoundary(), ...(offline ? [{
     name: 'offline-distribution',
     transformIndexHtml(html) {
       return html.replace(/(<meta http-equiv="Content-Security-Policy" content=")[^"]+/, `$1${[

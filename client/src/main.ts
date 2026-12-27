@@ -714,9 +714,12 @@ class Game {
       activeTool: this.controller.activeTool,
       toolUseSequence: this.controller.toolUseSequence
     });
-    this.companion?.update(dt, playerPos, this.controller.bodyYaw,
-      this.playerPhysics.isFlying || this.controller.isDriving, this.controller.perspective === 'first_person',
-      this.sceneRenderer.camera);
+    this.companion?.update(dt, playerPos, this.controller.bodyYaw, this.playerPhysics.isFlying,
+      this.controller.perspective === 'first_person', this.sceneRenderer.camera, {
+        grounded: this.playerPhysics.isOnGround,
+        driving: this.controller.isDriving,
+        avatar: this.sceneRenderer.playerAvatar.visible ? this.sceneRenderer.playerAvatarCharacter : null,
+      });
     this.sceneRenderer.updateRemotePlayers(this.remotePlayers || [], dt);
 
     // 6. Update Cursor Highlight

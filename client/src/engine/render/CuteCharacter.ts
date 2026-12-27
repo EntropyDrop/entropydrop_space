@@ -1023,6 +1023,12 @@ export class CuteCharacter {
     );
   }
 
+  /** Outer shoulder cap in the current torso pose, independent of arm swing.
+   * The model's local +X is the player's left after its half-turn. */
+  getLeftShoulder(target: THREE.Vector3) {
+    return target.set(5.5, this.parts.leftArm.position.y + .35, 0).applyMatrix4(this.parts.body.matrixWorld);
+  }
+
   dispose() {
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();

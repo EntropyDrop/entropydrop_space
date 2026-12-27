@@ -1,6 +1,6 @@
 import type { PerspectiveCamera, Scene, Vector3 } from 'three/webgpu';
 import type { World } from '@entropydrop/space-engine/voxel/World.ts';
-import { CompanionView } from './CompanionView.ts';
+import { CompanionView, type CompanionRider } from './CompanionView.ts';
 import { readJsonResponse } from './NetworkSafety.ts';
 
 interface Design {
@@ -116,7 +116,7 @@ export class SpaceCompanion {
   };
 
   update(dt: number, player: Vector3, yaw: number, flying: boolean, firstPerson: boolean,
-    camera: PerspectiveCamera) {
-    this.current?.view.update(dt, player, yaw, flying, firstPerson, camera);
+    camera: PerspectiveCamera, rider: CompanionRider) {
+    this.current?.view.update(dt, player, yaw, flying, firstPerson, camera, rider);
   }
 }
