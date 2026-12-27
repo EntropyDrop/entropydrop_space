@@ -12,7 +12,7 @@ const ground = {
   getTerrainDecorationCollisionBoxesInAABB: () => [],
 };
 
-test('a private pet requires a matching account and a bounded v1 response', async () => {
+test('a saved companion requires a matching account and a bounded v1 response', async () => {
   const signal = new AbortController().signal;
   const pet = { id: 'p', revision: 2, schema_version: 1, species: 'dog', name: 'Bean', config: { preset: 'corgi' } };
   const read = (value: unknown, owner_id = 'owner') =>

@@ -591,7 +591,7 @@ entities watch local terrain and keep running their scripts. See
 
 ### Space companion
 
-Choose a primary pet in **My Pets** on the main site. Return to the online game window to refresh it. Character settings link back to the workshop. The signed-in account service supplies just the selected design through `GET /api/pets/primary`. The client checks the owner against the active player. The pet is local to this view, never replicated or written to a world save. The tutorial and offline distribution make no account requests.
+In **My Pets** on the main site, open **Manage** and check **Follow me in Space**. Return to the online game window to refresh it. Character settings link back to the workshop. The signed-in account service supplies just the selected design through `GET /api/pets/primary`. The client checks the owner against the active player. The pet is local to this view, never replicated or written to a world save. The tutorial and offline distribution make no account requests.
 
 The renderer loads `vendor/voxel-pet.js` only when a pet is present. Regenerate it with `node scripts/export-space-pet.mjs` from the sibling frontend checkout. Commit the generated ESM with Space so standalone builds need no website checkout or runtime code downloads. The shared source lives in the frontend's `packages/voxel-pet`. The runtime reuses Space's Three.js and its torus material pass. Run `npm run test:e2e -- companion.spec.ts` from the workspace root for a WebGPU check in an ephemeral development world.
 

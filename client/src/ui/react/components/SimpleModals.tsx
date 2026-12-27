@@ -336,19 +336,6 @@ export function GlobalSettingsModal() {
         <div className="settings-tab-panel" role="tabpanel" id={`settings-panel-${tab}`} aria-labelledby={`settings-tab-${tab}`} tabIndex={0}>
           {tab === 'character' && SPACE_LOCAL_SESSION ? <OnlineSpaceNotice feature="character" /> : null}
           {tab === 'character' && !SPACE_LOCAL_SESSION ? <>
-            <section className="settings-section">
-              <div className="settings-section-title">SPACE COMPANION</div>
-              {state.companion.name ? <div className="settings-label"><bdi>{state.companion.name}</bdi></div> : null}
-              <div className="settings-desc">{state.companion.unavailable
-                ? 'Your pet could not be loaded. Return to this window to try again.'
-                : state.companion.name
-                  ? 'Your primary pet follows you. Only you can see it. Return here after changing pets to meet your new companion.'
-                  : 'Set a primary pet in My Pets and return here. Even private pets can join you.'}</div>
-              <div className="settings-skin-actions">
-                <a className="small-btn primary settings-skin-link" href={mainSiteUrl('/pet/mine')}
-                  target="_blank" rel="noopener noreferrer">My Pets</a>
-              </div>
-            </section>
             {state.currentSkin ? <section className="settings-section settings-character-card">
               <div className="settings-section-title">CURRENT SKIN</div>
               <CharacterSkinPreview url={state.currentSkin.url} model={state.currentSkin.model} />
@@ -381,6 +368,17 @@ export function GlobalSettingsModal() {
                 </div>
               </section>
             ) : null}
+            <div className="settings-row">
+              <div className="settings-desc" style={{ overflowWrap: 'anywhere' }}>
+                {state.companion.unavailable
+                  ? 'Could not load your pet. Return to this window to retry.'
+                  : state.companion.name
+                    ? <><bdi>{state.companion.name}</bdi> is following you. Only you can see your companion here.</>
+                    : 'To bring a pet along, open Manage and select Follow me in Space.'}
+              </div>
+              <a className="small-btn settings-skin-link" href={mainSiteUrl('/pet/mine')}
+                target="_blank" rel="noopener noreferrer">My Pets</a>
+            </div>
           </> : null}
           {tab === 'graphics' ? <>
             {SPACE_OFFLINE_BUILD && !SPACE_TUTORIAL ? (() => {

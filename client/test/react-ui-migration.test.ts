@@ -128,6 +128,9 @@ test('global settings remains English-only', () => {
   assert.match(settingsSource, /Set as My Skin/);
   assert.ok(settingsSource.includes("mainSiteUrl('/skin/collection')"));
   assert.ok(settingsSource.includes("mainSiteUrl('/skin/generate')"));
+  assert.ok(settingsSource.includes("mainSiteUrl('/pet/mine')"));
+  assert.match(settingsSource, /Follow me in Space/);
+  assert.doesNotMatch(settingsSource, /private pets?|primary pet/i);
   assert.doesNotMatch(settingsSource, /Entity Gravity|setting-gravity-group|setGravity/);
   assert.doesNotMatch(settingsSource, /[\u3400-\u9fff]/);
 });

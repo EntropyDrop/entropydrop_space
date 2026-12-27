@@ -12,7 +12,7 @@ type TestWindow = Window & typeof globalThis & { game: {
   playerPhysics: { position: { x: number; y: number; z: number }; isFlying: boolean };
 } };
 
-test('a private companion follows the avatar, changes on focus and leaves no duplicate', async ({ page }) => {
+test('the selected companion follows the avatar, changes on focus and leaves no duplicate', async ({ page }) => {
   const errors: string[] = [];
   const style = '#dev-render-diagnostics, #canvas-container ~ * {display:none !important}';
   page.on('pageerror', error => errors.push(error.message));
