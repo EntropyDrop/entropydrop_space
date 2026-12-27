@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import { torusBlockOffsetBound } from '../torus/TorusWorld.ts';
 import { VOXEL_VISIBILITY_STRIDE as STRIDE } from './VoxelFaceVisibility.ts';
 
 const up = (length: number) => length * (1 + 1e-12) + 1e-12;
@@ -50,7 +51,7 @@ export class VoxelVisibilityTree {
   get bytes() { return this.stamps.byteLength + this.result.byteLength + this.selected.byteLength + this.nodes.length * NODE_WORDS * 8; }
   select(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
     flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array,
-    lengths = voxelPlaneLengths(frustum, planeLengths)) {
+    lengths = voxelPlaneLengths(frustum, planeLengths), localOffset = Infinity) {
     this.positionTests = this.count = this.back = this.outside = 0;
     if (!this.nodes.length) return this.result;
     const accept = (start: number, end: number) => {
@@ -69,14 +70,19 @@ export class VoxelVisibilityTree {
       const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
       const local = flattening && distance + n.radius <= 256 + padding;
       const outside = !flattening || distance - n.radius > 256 + padding;
-      if (local) { accept(n.start, n.end); return; }
+      if (local && localOffset === Infinity) { accept(n.start, n.end); return; }
+      // The deformation can change winding, so only use the cone outside
+      // the entire swept blend region. Plane rejection is safe everywhere
+      // after expanding by the maximum displacement of a vertex.
+      if (local) pending &= ~64;
       // Reject a whole outside range immediately. Back/outside counters record
       // the proof used, not the old per-leaf test precedence. Visible order is exact.
       for (let i = 0; i < 6; i++) if (pending & (1 << i)) {
         const p = frustum.planes[i], normal = p.normal;
         const value = normal.x * n.x + normal.y * n.y + normal.z * n.z + p.constant;
         const extent = n.radius * lengths[i];
-        if (outside && value + extent + padding + (distance + n.radius) * angular < -.001) {
+        if (value + extent + padding + (distance + n.radius) * angular
+          + (outside ? 0 : localOffset * lengths[i]) < -.001) {
           reject(n, 2); return;
         }
         if (value - extent > .001) pending &= ~(1 << i);
@@ -101,8 +107,10 @@ export class VoxelVisibilityTree {
           this.stamps[block] = position; this.positionTests++;
         }
         let reason = facing[block] === 1 ? 1 : 0;
-        if (!reason && facing[block] !== 2) {
-          const margin = -data[at + 3] - padding - distances[block] * angular;
+        if (!reason && (facing[block] !== 2 || localOffset !== Infinity)) {
+          const extent = data[at + 3] + padding;
+          const margin = -extent - distances[block] * angular
+            - (facing[block] === 2 ? torusBlockOffsetBound(localOffset, distances[block], extent) : 0);
           for (let i = 0; i < 6; i++) if (pending & (1 << i)) {
             const p = frustum.planes[i], normal = p.normal;
             if (normal.x * data[at] + normal.y * data[at + 1] + normal.z * data[at + 2] + p.constant < margin) { reason = 2; break; }

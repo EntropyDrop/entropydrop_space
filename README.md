@@ -150,6 +150,46 @@ browser window, run `npm run test:e2e -- --headed`. To use an installed Google
 Chrome, run
 `SPACE_E2E_USE_SYSTEM_CHROME=1 npm run test:e2e`.
 
+### Ultra terrain work counts
+
+For a machine running other tasks, compare deterministic work counts without
+timing frames. Run these from the workspace root with no browser or GPU required.
+
+```sh
+npm run inspect:ultra
+npm run inspect:ultra -- --1m
+npm run inspect:ultra -- --ring
+```
+
+The default fixture repeats one generated district at all 128 positions for
+each of six generators with all source levels down to 2 m (ordinary offline)
+or 1 m. The slower `--ring` run generates 128 distinct Aether districts and
+applies the client's source selection for three cameras. It uses a 512 MiB
+source budget. Both fixtures use the Ultra desktop 48 px² target and 256 MiB
+geometry budget.
+
+To avoid regenerating terrain during comparisons, record once to a new
+directory, then replay the same inputs using the same Node version.
+Use the same `--1m` or `--ring` options on both runs. The full ring can
+use several hundred MiB of local disk space.
+
+```sh
+npm run --silent inspect:ultra -- --record .local/ultra-input
+npm run --silent inspect:ultra -- --replay .local/ultra-input
+```
+
+Compare JSON lines with matching `pose`, `minimum` and `inputHash`.
+`bricks` counts nonempty selected bricks in
+1, 2, 4, 8, 16, 32 and 64 m order. `resident` is the mesh face count.
+`arenaBytes` covers allocated face, map and index buffers.
+`still`, `turn` and `motion` count faces submitted including padding. The
+96-frame turn and moving turn freeze the mesh and near-terrain mask to isolate
+visibility. Map bytes count requested GPU buffer updates. A separate 192 m
+walk reports repacked faces and worker payload bytes. These counts exclude
+asset loading, simulation, presentation and post-processing. They do not
+predict a frame rate. See the
+[Ultra measurements and limitations](client/docs/reports/performance-ultra-terrain-2026-12-26.md).
+
 ### Offscreen WebGPU and terrain benchmark
 
 Run from the workspace root with a hardware WebGPU adapter and Google Chrome.

@@ -187,6 +187,20 @@ export function copyTorusViewInverse(out: THREE.Matrix3) {
 }
 const VIEW_FLAT_RADIUS = 96;
 const VIEW_TORUS_RADIUS = 256;
+const VIEW_OFFSET_EPSILON = .02;
+// Maximise (a + w*t) * (1 - smoothstep(t)) on [0, 1]. Its derivative
+// factors as (1 - t) * (w + (w - 6*a)*t - 8*w*t*t).
+const VIEW_BLEND_PEAK = (() => {
+  const a = VIEW_FLAT_RADIUS, w = VIEW_TORUS_RADIUS - a, b = w - 6 * a;
+  const t = (b + Math.sqrt(b * b + 32 * w * w)) / (16 * w);
+  return a + w * t;
+})();
+function viewBlendReach(distance: number) {
+  if (distance >= VIEW_TORUS_RADIUS) return 0;
+  const t = Math.max(0, (distance - VIEW_FLAT_RADIUS) / (VIEW_TORUS_RADIUS - VIEW_FLAT_RADIUS));
+  return distance * (1 - t * t * (3 - 2 * t));
+}
+const VIEW_BLEND_REACH = Math.ceil(viewBlendReach(VIEW_BLEND_PEAK));
 const _viewJacobian = new THREE.Matrix3();
 const _viewFrame = new THREE.Matrix3();
 const _viewDx = new THREE.Vector3();
@@ -196,6 +210,23 @@ const _viewSample = new THREE.Vector3();
 const _viewProjected = new THREE.Vector3();
 let _viewNearBoundScale = 1;
 let _viewTransitionBoundScale = 1;
+let _viewOffsetBound = 0;
+
+/** The shader displaces a point by (M - I) * delta * (1 - smoothstep).
+ * Bound the displacement of any corner, including in the blend annulus.
+ * An unrelated camera (e.g. a preview) cannot use this bound. */
+export function torusViewOffsetBound(camera: THREE.Vector3) {
+  return _viewEnabled.value && _viewOrigin.equals(camera) ? _viewOffsetBound : Infinity;
+}
+
+/** Restrict the displacement bound to the radial interval swept by a
+ * block sphere and the camera's entire translation guard. The blend
+ * reaches its maximum at the peak or the endpoint closest to it. */
+export function torusBlockOffsetBound(bound: number, distance: number, extent: number) {
+  if (bound === Infinity || Math.abs(distance - VIEW_BLEND_PEAK) <= extent) return bound;
+  const closest = distance < VIEW_BLEND_PEAK ? distance + extent : distance - extent;
+  return VIEW_OFFSET_EPSILON + (bound - VIEW_OFFSET_EPSILON) * (viewBlendReach(closest) / VIEW_BLEND_REACH);
+}
 
 function matrixOperatorBound(matrix: THREE.Matrix3, subtractIdentity = false) {
   const e = matrix.elements;
@@ -385,7 +416,8 @@ export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null, wrapFla
     _viewEnabled.value = 0;
     return;
   }
-  if (!_viewEnabled.value || !_viewCamera.equals(flatCamera)) viewCorrectionRevision++;
+  if (_viewEnabled.value && _viewCamera.equals(flatCamera)) return;
+  viewCorrectionRevision++;
   _viewCamera.copy(flatCamera);
   const { x, y, z } = flatCamera;
   bendPoint(x, y, z, _viewOrigin);
@@ -413,8 +445,10 @@ export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null, wrapFla
   _viewMatrix.copy(_viewFrame).multiply(_viewJacobian.invert());
   _viewInverse.copy(_viewMatrix).invert();
   _viewNearBoundScale = Math.max(1, matrixOperatorBound(_viewMatrix));
+  const distortion = matrixOperatorBound(_viewMatrix, true);
+  _viewOffsetBound = distortion * VIEW_BLEND_REACH + VIEW_OFFSET_EPSILON;
   _viewTransitionBoundScale = _viewNearBoundScale
-    + matrixOperatorBound(_viewMatrix, true) * VIEW_TORUS_RADIUS * 1.5
+    + distortion * VIEW_TORUS_RADIUS * 1.5
       / (VIEW_TORUS_RADIUS - VIEW_FLAT_RADIUS);
   _viewEnabled.value = 1;
 }

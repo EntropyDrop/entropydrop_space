@@ -7,6 +7,8 @@ test('cinematic buffers follow render resolution and cap HDR allocation while re
   const effects = new CinematicEffects();
   assert.equal(effects.rayTracing, null);
   assert.equal(effects.secondaryTarget.textures.length, 1);
+  assert.equal(effects.secondaryTarget.texture.magFilter, THREE.LinearFilter);
+  assert.equal(effects.secondaryTarget.texture.minFilter, THREE.LinearFilter);
   effects.setSize(7680, 4320);
   assert.equal(effects.sceneTarget.width, 2560);
   assert.equal(effects.sceneTarget.height, 1440);

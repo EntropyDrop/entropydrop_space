@@ -83,11 +83,9 @@ function reduceSurfaceRecordsFallback(records: Uint8Array, axis: number): Uint8A
   return output;
 }
 
-async function digestHex(bytes: Uint8Array): Promise<string> {
+async function digestHex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   if (globalThis.crypto?.subtle) {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', copy));
+    const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
     return Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
   }
   // Deterministic 256-bit fallback when SubtleCrypto is unavailable on non-secure origins.
@@ -124,19 +122,19 @@ self.onmessage = async (event: MessageEvent<LocalSurfaceWorkerRequest>) => {
   try {
     const generator = getGenerator(seed, version);
     const kernels = getTerrainKernels();
-    const volume = generateVoxelSurfaceZone(generator, zoneX, zoneZ);
-    let records: Uint8Array = volume.records;
-    const levels: LocalSurfaceWorkerLevel[] = [];
-
     // Only the lake and districts touched by a sculpture need the 1 m
     // source (25 cm on the castings), including all four corner pieces.
     const survey = version === TERRAIN_GENERATOR_ASTRA && (
       (zoneX === ASTRA_CITY_ZONE.x && (zoneZ === ASTRA_CITY_ZONE.z || zoneZ === ASTRA_CITY_ZONE.z + 1))
       || monumentWindows(seed, zoneX, zoneZ).length > 0);
+    // Ordinary offline snapshots begin at 2 m. Still reduce the complete 1 m
+    // volume and height records, but never mesh a level we won't serialize.
+    const volume = generateVoxelSurfaceZone(generator, zoneX, zoneZ, undefined, survey ? 1 : 2);
+    let records: Uint8Array = volume.records;
+    const levels: LocalSurfaceWorkerLevel[] = [];
     for (let size = 1; size <= 64; size *= 2) {
       if (size >= 2 || survey) {
-        const voxel = encodeVoxelLevels(volume.levels.filter(level => level.cellSize >= size));
-        const bytes = new Uint8Array(36 + records.length + voxel.length);
+        const bytes = encodeVoxelLevels(volume.levels.filter(level => level.cellSize >= size), 36 + records.length);
         const view = new DataView(bytes.buffer);
         bytes.set([69, 68, 83, 90, 7, size, 32, 8]);
         view.setUint16(8, zoneX, true);
@@ -147,7 +145,6 @@ self.onmessage = async (event: MessageEvent<LocalSurfaceWorkerRequest>) => {
         view.setUint32(28, (512 / size) ** 2, true);
         bytes.set(records, 32);
         view.setUint32(32 + records.length, 0, true);
-        bytes.set(voxel, 36 + records.length);
         const digest = await digestHex(bytes);
         levels.push({ sampleSize: size, digest, byteLength: bytes.byteLength, bytes });
       }

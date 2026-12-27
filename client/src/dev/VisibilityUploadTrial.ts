@@ -47,7 +47,8 @@ export async function verifyVisibilityMaps(game: any) {
     const active = page.runs.filter((mesh: any) => mesh.visible);
     if (!active.length) continue;
     const end = Math.max(...active.map((m: any) => m.userData.voxelArenaBase + m.userData.voxelArenaFaces / 16));
-    const size = end * 8 * 4, source = renderer.backend.get(page.map).buffer;
+    const stride = page.map.itemSize === 1 ? 1 : arena.getCompactMapsEnabled() ? 4 : 8;
+    const size = end * stride * 4, source = renderer.backend.get(page.map).buffer;
     const target = device.createBuffer({ size, usage: B.MAP_READ | B.COPY_DST });
     const expected = new Uint32Array(page.map.array.buffer, page.map.array.byteOffset, size / 4).slice();
     const encoder = device.createCommandEncoder(); encoder.copyBufferToBuffer(source, 0, target, 0, size); device.queue.submit([encoder.finish()]);

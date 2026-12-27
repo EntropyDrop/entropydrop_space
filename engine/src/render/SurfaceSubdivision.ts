@@ -21,6 +21,13 @@ export function voxelSubdivisionWorldArea(size: number, height: number, minimum:
   return 1.2 * size * size * stretch * stretch;
 }
 
+/** Extra projected area weight for Ultra, shared by source selection and
+ * mesh selection. Keep 1/2 m refinement unchanged. The 8, 16 and 32+ m
+ * transitions move out by 6%, 20% and 40% in distance, respectively. */
+export function voxelFarDetailWeight(size: number) {
+  return size >= 32 ? 1.4 ** 2 : size >= 16 ? 1.2 ** 2 : size >= 8 ? 1.06 ** 2 : 1;
+}
+
 /** Flat, nearly uniform surfaces already accurate to half a pixel need no
  * extra triangles. All other detail is governed by the requested px^2 area. */
 export const SURFACE_SUBPIXEL_ERROR = 0.5;

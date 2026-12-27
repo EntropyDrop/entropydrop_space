@@ -10,10 +10,37 @@ import {
   wrapX, wrapZ, wrapChunkX, wrapChunkZ,
   bendPoint, unbendPoint, bendDirection, unbendDirection, bendFrameQuaternion,
   bendPointForView, unbendPointForView, setTorusViewCorrection,
-  projectBentSphereForView,
+  projectBentSphereForView, projectBentPointForView, torusViewOffsetBound, torusBlockOffsetBound,
   applyCameraBend, computeBentBoundsSphere, computeChunkBentSphere, cullChunks, getWorldProjectionRevision,
   hookSceneMaterials
 } from '../src/torus/TorusWorld.ts';
+
+test('visibility displacement bound contains the entire camera-local blend at both seams and different heights', () => {
+  const delta = new THREE.Vector3(), projected = new THREE.Vector3();
+  try {
+    for (const x of [.25, 8192, 16383.875]) for (const z of [.25, 512, 1024, 2047.875]) for (const y of [0, 16, 180, 255]) {
+      const flat = new THREE.Vector3(x, y, z), origin = bendPoint(x, y, z);
+      setTorusViewCorrection(flat);
+      const bound = torusViewOffsetBound(origin);
+      assert.ok(Number.isFinite(bound));
+      assert.equal(torusViewOffsetBound(flat), Infinity, 'unrelated preview camera');
+      for (const distance of [0, 12, 96, 112, 132.26, 170, 224, 256, 320]) for (let i = 0; i < 32; i++) {
+        delta.set(Math.cos(i), Math.cos(i * .7), Math.sin(i)).setLength(distance).add(origin);
+        projectBentPointForView(delta, projected);
+        const actual = delta.distanceTo(projected);
+        assert.ok(actual <= bound);
+        for (const extent of [.01, 8, 58]) for (const sign of [-1, 1]) {
+          const center = Math.max(0, distance + sign * extent);
+          const local = torusBlockOffsetBound(bound, center, extent);
+          assert.ok(actual <= local && local <= bound);
+        }
+      }
+      assert.ok(torusBlockOffsetBound(bound, 230, 5) < bound / 2);
+      assert.equal(torusBlockOffsetBound(Infinity, 230, 5), Infinity);
+    }
+  } finally { setTorusViewCorrection(null); }
+  assert.equal(torusViewOffsetBound(bendPoint(16383.875, 255, 2047.875)), Infinity);
+});
 
 test('torus wrap: coordinates normalize into [0, size)', () => {
   assert.equal(wrapX(16384), 0);

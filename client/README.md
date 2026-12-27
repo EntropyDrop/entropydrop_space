@@ -209,6 +209,15 @@ the device limit. The separate Shadows preference is retained at Low.
 Automatic resolution, when enabled, targets 60 FPS for both cinematic presets
 and 120 FPS for other presets. It preserves the selected lighting and shadows.
 
+Ultra and Ultra RT keep finer distant voxel terrain farther from the camera
+when source and geometry budgets allow. Compared with the same terrain
+settings at High, the 8 m, 16 m and 32 m or coarser subdivision thresholds
+move outward by 6%, 20% and 40% respectively. Near 1 m and 2 m thresholds,
+saved detail settings, render distance and memory budgets stay unchanged.
+Turning alone does not request new levels. See the
+[terrain work counts](../README.md#ultra-terrain-work-counts) for a repeatable
+comparison on a busy machine.
+
 ### Ultra RT
 
 Select **Settings → Graphics → Performance → Lighting Quality → Ultra RT**

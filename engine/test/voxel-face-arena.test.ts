@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three/webgpu';
 import { VoxelFaceArena, type VoxelFaceMesh } from '../src/render/VoxelFaceArena.ts';
 import { voxelBlockBackFacing } from '../src/render/VoxelFaceVisibility.ts';
-import { bendTorusPoint, setWorldProjection } from '../src/torus/TorusWorld.ts';
+import { bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection } from '../src/torus/TorusWorld.ts';
 
 function source(count: number, x: number): VoxelFaceMesh {
   const geometry = new THREE.InstancedBufferGeometry();
@@ -26,6 +26,71 @@ function settle(arena: VoxelFaceArena) {
 }
 const snapshot = (mesh: VoxelFaceMesh) => Object.fromEntries(Object.entries(mesh.geometry.attributes)
   .map(([name, attribute]) => [name, Array.from(attribute.array)]));
+
+test('zone maps preserve first and last lanes, full 1M addresses, tails and foreign origins', () => {
+  const group = new THREE.BundleGroup(), arena = new VoxelFaceArena(group, () => {
+    const draw = make();
+    draw.userData.voxelArenaProgram = 'natural';
+    return draw;
+  }, 1 << 20);
+  arena.setZoneMapsEnabled(true);
+  const add = (count: number, x: number, z: number) => {
+    const mesh = make();
+    mesh.userData.voxelArenaCompatible = true; mesh.userData.opaqueMaterial = mesh.material;
+    mesh.userData.voxelOrigin = new THREE.Vector3(x, 0, z);
+    mesh.geometry.instanceCount = count;
+    mesh.geometry.userData.voxelArenaRecords = new Uint32Array(count * 4);
+    group.add(mesh);
+  };
+  try {
+    add(1, 0, 0);
+    add(262144 - 16, 512, 0);
+    add(262144, 1024, 512);
+    add(262144, 1536, 1024);
+    add(262144 - 3, 31 * 512, 3 * 512);
+    settle(arena);
+    const page = arena.pages[0];
+    assert.equal(arena.pages.length, 1);
+    const words = page.map.array;
+    assert.ok(words instanceof Uint32Array);
+    assert.equal(words.byteLength, 65536 * 4);
+    assert.equal(words[0], 0, 'zero is a valid one-face block');
+    assert.equal(words[1] & 15, 15);
+    const last = words[65535];
+    assert.equal(last >> 25, 3);
+    assert.equal((last >> 20) & 31, 31);
+    assert.equal(last & 0xffff0, 1048560);
+    assert.equal((last & 15) + 1, 13);
+    arena.setZoneMapsEnabled(false); settle(arena);
+    assert.deepEqual(Array.from(page.map.array.slice(-8, -3)), [1048560, 13, 15872, 0, 1536]);
+    arena.setZoneMapsEnabled(true); settle(arena);
+    assert.deepEqual(page.map.array, words);
+    add(3, 1024, 512); settle(arena);
+    const spill = arena.pages[1];
+    assert.equal(spill.data.count, 1 << 19);
+    assert.equal(spill.map.count, 1 << 15);
+    assert.equal(spill.map.array[0], (1 << 25) | (2 << 20) | 2);
+    assert.equal(page.mesh.material.customProgramCacheKey(), spill.mesh.material.customProgramCacheKey());
+    add(3, 512.25, -512); settle(arena);
+    assert.ok(arena.pages[2].map.array instanceof Float32Array);
+    assert.deepEqual(Array.from(arena.pages[2].map.array.slice(0, 5)), [0, 3, 512.25, 0, -512]);
+  } finally { arena.dispose(false); }
+});
+
+test('an unaligned origin cannot reuse a partially empty packed page', () => {
+  const group = new THREE.BundleGroup(), arena = new VoxelFaceArena(group, make);
+  const first = source(17, 0), other = source(7, 0);
+  first.userData.voxelOrigin.set(512, 0, 512);
+  other.userData.voxelOrigin.set(512, -1.25, 512);
+  first.userData.voxelTile = other.userData.voxelTile = 17;
+  arena.setZoneMapsEnabled(true);
+  group.add(first, other);
+  try {
+    settle(arena);
+    assert.deepEqual(arena.pages.map(p => p.map.itemSize), [1, 4]);
+    assert.deepEqual(Array.from(arena.pages[1].map.array.slice(0, 5)), [0, 7, 512, -1.25, 512]);
+  } finally { arena.dispose(); }
+});
 
 test('larger shared pages reduce draw boundaries and retain all packed face records', () => {
   const run = (capacity:number) => {
@@ -324,21 +389,73 @@ function cullingFixture(cached: boolean, clustered = false) {
   const tick = (mask = coverage, cameraOnly = false) => {
     camera.updateMatrixWorld(); camera.updateProjectionMatrix();
     frustum.setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), THREE.WebGPUCoordinateSystem);
-    arena.setView(camera.position, frustum, mask, true); arena.restoreSources();
+    arena.setView(camera.position, frustum, mask, true);
+    if (!cameraOnly) arena.restoreSources();
     arena.sync(Infinity, undefined, cameraOnly, cameraOnly, undefined, cameraOnly);
   };
   return { arena, mesh, bounds, camera, frustum, data, coverage, tick };
 }
 
+test('local blocks stay visible through moving blend bounds, guard reuse and preview changes', () => {
+  for (const backend of ['linear', 'cache', 'tree']) {
+    const f = cullingFixture(backend !== 'linear'), origin = bendTorusPoint(16376, 153, 2030);
+    const point = new THREE.Vector3(), bent = new THREE.Vector3(), camera = new THREE.Vector3();
+    f.arena.setHierarchicalVisibilityEnabled(backend === 'tree');
+    f.arena.setTightIdleCullingEnabled(true);
+    f.arena.setViewReuse(56, .22, .68);
+    f.mesh.material = f.mesh.userData.opaqueMaterial;
+    for (let i = 0; i < 96; i++) {
+      const a = i * .83, d = 50 + i % 8 * 26;
+      f.bounds.set([origin.x + Math.cos(a)*d, origin.y + Math.sin(i)*38, origin.z + Math.sin(a)*d,
+        4, 1, 0, 0, 2], 12*i);
+    }
+    try {
+      let checked = 0;
+      for (let frame = 0; frame < 120; frame++) {
+        const move = Math.max(frame - 36, 0);
+        camera.set((16376 + move * .35) % 16384, 153 + Math.sin(move * .06) * 42, (2030 + move) % 2048);
+        setTorusViewCorrection(camera);
+        bendTorusPoint(camera.x, camera.y, camera.z, f.camera.position);
+        f.camera.rotation.y = Math.max(frame - 9, 0) * .024;
+        f.tick();
+        const map = f.arena.pages[0].map.array;
+        const visible = new Set(Array.from({ length: f.arena.stats.paddedFaces / 16 }, (_, i) => map[i * 8] / 16));
+        if (frame === 9) {
+          assert.ok(visible.size < 96, 'nearby offscreen blocks are removed');
+          setTorusViewCorrection(null);
+          f.tick();
+          assert.equal(f.arena.stats.visibleFaces, 96 * 16, 'an unrelated camera cannot inherit local rejections');
+          continue;
+        }
+        for (let i = 0; i < 96; i++) for (const dx of [-4, 0, 4]) {
+          point.fromArray(f.bounds, 12*i); point.x += dx;
+          if (f.frustum.containsPoint(projectBentPointForView(point, bent))) {
+            assert.ok(visible.has(i), `${backend} lost block ${i} on frame ${frame}`);
+            checked++;
+          }
+        }
+      }
+      assert.ok(checked > 1000);
+    } finally { f.arena.dispose(); f.coverage.dispose(); setTorusViewCorrection(null); }
+  }
+});
+
 test('camera-only reuse produces the same visible blocks after a membership change', () => {
   const a = cullingFixture(true, true), b = cullingFixture(true, true);
   try {
+    let visible = a.mesh.visible, writes = 0;
+    Object.defineProperty(a.mesh, 'visible', {
+      get: () => visible, set: value => { visible = value; writes++; },
+    });
     for (let frame = 0; frame < 12; frame++) {
+      writes = 0;
       for (const f of [a, b]) {
         if (frame === 4) f.mesh.parent!.add(source(33, 300));
         f.camera.rotation.y = frame * .42;
         f.tick(f.coverage, f === a && frame > 0);
       }
+      if (frame !== 0 && frame !== 4) assert.equal(writes, 0, 'a pure turn leaves merged sources hidden');
+      assert.equal(visible, false);
       assert.equal(a.arena.stats.visibleFaces, b.arena.stats.visibleFaces);
       assert.equal(a.arena.stats.draws, b.arena.stats.draws);
       assert.deepEqual(a.arena.pages.map(p => p.map.array), b.arena.pages.map(p => p.map.array));

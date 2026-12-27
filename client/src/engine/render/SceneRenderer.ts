@@ -2755,10 +2755,11 @@ export class SceneRenderer {
       }
       // Auto resolution responds to GPU pressure while turning. It must not
       // lower terrain LOD and then refine it again when the camera stops.
-      // Clamp the LOD reference height to 720 CSS px so taller Retina windows
-      // keep consistent distant-face density instead of inflating detail +35%.
+      // Keep a stable CSS reference on tall/Retina windows. Ultra extends
+      // the coarse transitions independently of render scale and head turns.
       this.world.distantSurface?.updateView(this.camera,
-        Math.min(720, this.renderer.domElement.clientHeight || this.renderer.domElement.height));
+        Math.min(720, this.renderer.domElement.clientHeight || this.renderer.domElement.height),
+        isCinematicQuality(this.lightingQuality));
       if (!cleanScreenshot) {
         this.unloadedChunkPlaceholders?.sync(this.world, this.camera, this.skyDomeUniforms?.uTime?.value ?? 0);
       }

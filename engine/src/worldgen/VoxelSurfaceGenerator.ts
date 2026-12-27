@@ -111,9 +111,11 @@ class FaceWriter {
  * The height lattice is metadata for residency only; geometry is six-sided 3D.
  * Micro ornaments contribute occupancy/material at the finest distant 1m LOD.
  */
-export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: number, zoneZ: number, onProgress?: (completed: number) => void) {
+export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: number, zoneZ: number,
+  onProgress?: (completed: number) => void, minimumSize: 1 | 2 = 1) {
   const records = new Uint8Array(512 * 512 * 8), view = new DataView(records.buffer);
   const writers = VOXEL_LOD_SIZES.map(() => new FaceWriter());
+  const append = (level: number, bytes: Uint8Array) => writers[level].append(bytes);
   const chunk = new Chunk(0, 0, null);
   const column = getTerrainKernels()?.createVoxelSurfaceColumn();
   const astra = generator.version === TERRAIN_GENERATOR_ASTRA;
@@ -137,7 +139,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
       }
       let data: Uint32Array = scratch, axis = 64;
       for (let level = 0; level < writers.length; level++) {
-        meshVoxelBrick(data, axis, 16 / axis, origin, writers[level].emit);
+        if (VOXEL_LOD_SIZES[level] >= minimumSize) meshVoxelBrick(data, axis, 16 / axis, origin, writers[level].emit);
         // At 1 m also merge the height lattice. This keeps culling, distant
         // surface queries and the coarse upper envelope aware of the landmarks.
         if (axis === 16) for (let x = 0; x < axis; x++) for (let z = 0; z < axis; z++) {
@@ -171,8 +173,7 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
         records.set(localRecords.subarray(x * 64 * 8, (x + 1) * 64 * 8), ((bx * 64 + x) * 512 + bz * 64) * 8);
       }
       for (let by = 0; by < 4; by++) {
-        const levels = column.meshBrick(by, bx * 64, bz * 64);
-        if (levels) for (let level = 0; level < levels.length; level++) writers[level].append(levels[level]);
+        column.writeBrick(by, bx * 64, bz * 64, minimumSize, append);
         if (landmarks?.size) appendLandmarks(bx,by,bz);
       }
       onProgress?.(bx * 8 + bz + 1);
@@ -223,7 +224,8 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
       let data: Uint32Array = bricks[by];
       let axis = 64;
       for (let level = 0; level < VOXEL_LOD_SIZES.length; level++) {
-        meshVoxelBrick(data, axis, VOXEL_LOD_SIZES[level], [bx * 64, by * 64, bz * 64], writers[level].emit);
+        if (VOXEL_LOD_SIZES[level] >= minimumSize)
+          meshVoxelBrick(data, axis, VOXEL_LOD_SIZES[level], [bx * 64, by * 64, bz * 64], writers[level].emit);
         if (axis > 1) data = reduceVoxelBrick(data, axis);
         axis /= 2;
       }
@@ -231,14 +233,17 @@ export function generateVoxelSurfaceZone(generator: TerrainGenerator, zoneX: num
     }
     onProgress?.(bx * 8 + bz + 1);
   }
-  return { records, levels: writers.map((writer, i) => ({ cellSize: VOXEL_LOD_SIZES[i], faces: writer.finish() })) };
+  const levels = writers.map((writer, i) => ({ cellSize: VOXEL_LOD_SIZES[i], faces: writer.finish() }));
+  return { records, levels: levels.filter(level => level.cellSize >= minimumSize) };
 }
 
-export function encodeVoxelLevels(levels: { cellSize: number; faces: Uint8Array }[]) {
-  const bytes = new Uint8Array(8 + levels.reduce((n, level) => n + 8 + level.faces.length, 0));
+/** Optionally reserve the snapshot header and record grid so the trailer can
+ * be written directly into the transferable buffer. Reserved bytes are zero. */
+export function encodeVoxelLevels(levels: { cellSize: number; faces: Uint8Array }[], prefixBytes = 0) {
+  const bytes = new Uint8Array(prefixBytes + 8 + levels.reduce((n, level) => n + 8 + level.faces.length, 0));
   const view = new DataView(bytes.buffer);
-  bytes.set([86, 88, 76, 55, levels.length, 0, 0, 0]);
-  let offset = 8;
+  bytes.set([86, 88, 76, 55, levels.length, 0, 0, 0], prefixBytes);
+  let offset = prefixBytes + 8;
   for (const { cellSize, faces } of levels) {
     bytes[offset] = cellSize; view.setUint32(offset + 4, faces.length / 16, true);
     bytes.set(faces, offset + 8); offset += 8 + faces.length;

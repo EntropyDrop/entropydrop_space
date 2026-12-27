@@ -15,6 +15,9 @@ export async function createVisibilityTrial(game: any) {
   let mode: VisibilityMode = 'original', closed = false;
   const savedVaryings = arena.getPackedVaryingsEnabled();
   const savedHierarchy = arena.getHierarchicalVisibilityEnabled();
+  // The historical GPU classifier reads two vec4 records per block.
+  const savedZoneMaps = arena.getZoneMapsEnabled();
+  arena.setZoneMapsEnabled(false);
   arena.setHierarchicalVisibilityEnabled(false);
   const savedClusterSize = arena.visibilityClusterSize;
   arena.visibilityClusterSize = 0;
@@ -22,7 +25,10 @@ export async function createVisibilityTrial(game: any) {
     arenaMs: 0, arenaCalls: 0, visibilityQueries: 0 };
   const undoCpu = installVisibilityCpuTrial(arena, () => mode);
   let gpu: Awaited<ReturnType<typeof installVisibilityGpuTrial>>;
-  try { gpu = await installVisibilityGpuTrial(game, () => mode, stats); } catch (error) { undoCpu.dispose(); arena.visibilityClusterSize = savedClusterSize; arena.setHierarchicalVisibilityEnabled(savedHierarchy); throw error; }
+  try { gpu = await installVisibilityGpuTrial(game, () => mode, stats); } catch (error) {
+    undoCpu.dispose(); arena.visibilityClusterSize = savedClusterSize; arena.setHierarchicalVisibilityEnabled(savedHierarchy);
+    arena.setZoneMapsEnabled(savedZoneMaps); throw error;
+  }
   const undo = [installVisibilityUploadTrial(arena, () => mode === 'upload'), interceptMethod(arena, 'sync', (original, args) => { const t = performance.now(); const result = original(...args);
     stats.arenaMs += performance.now() - t; stats.arenaCalls++; return result; }),
   interceptMethod(arena, 'setView', (original, args) => { const epoch = arena.viewEpoch; const result = original(...args);
@@ -49,7 +55,7 @@ export async function createVisibilityTrial(game: any) {
       clusters: 'Production wide CPU plus order-preserving sphere groups of 16/32/64 visibility blocks; exact plane masks',
       originalGuards: { translation: 16, rotation: .06, padding: 18, angularPadding: .061 } },
     beginFrame() { stats.arenaMs = stats.arenaCalls = stats.visibilityQueries = 0; },
-    dispose() { if (closed) return; set('original'); closed = true; undo.reverse().forEach(f => f()); gpu.dispose(); undoCpu.dispose(); arena.setPackedVaryingsEnabled(savedVaryings); arena.visibilityClusterSize = savedClusterSize; arena.setHierarchicalVisibilityEnabled(savedHierarchy); }
+    dispose() { if (closed) return; set('original'); closed = true; undo.reverse().forEach(f => f()); gpu.dispose(); undoCpu.dispose(); arena.setPackedVaryingsEnabled(savedVaryings); arena.visibilityClusterSize = savedClusterSize; arena.setHierarchicalVisibilityEnabled(savedHierarchy); arena.setZoneMapsEnabled(savedZoneMaps); }
   };
 }
 export type VisibilityTrial = Awaited<ReturnType<typeof createVisibilityTrial>>;

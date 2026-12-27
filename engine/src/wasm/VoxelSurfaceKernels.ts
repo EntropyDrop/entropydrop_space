@@ -40,7 +40,11 @@ export class VoxelSurfaceColumn {
   }
 
   reset() {
-    new Uint32Array(this.exports.memory.buffer, COLUMN, 4 * BRICK_CELLS).fill(0);
+    // The private column starts zeroed. The two writers report every brick
+    // they touched, so an empty/sparse column need not clear all four MiB.
+    const cells = new Uint32Array(this.exports.memory.buffer, COLUMN, 4 * BRICK_CELLS);
+    for (let y = 0; y < 4; y++) if (this.occupied & (1 << y))
+      cells.fill(0, y * BRICK_CELLS, (y + 1) * BRICK_CELLS);
     this.occupied = 0;
   }
 
@@ -61,7 +65,11 @@ export class VoxelSurfaceColumn {
       const batch = chunk.terrainDetails.subarray(start, start + MICRO_BATCH * 4);
       new Uint32Array(buffer, MICRO, batch.length).set(batch);
       const occupied = this.exports.voxelColumnMicro(COLUMN, MICRO, batch.length / 4, x * 16, z * 16);
-      if (occupied < 0) throw new RangeError('Invalid voxel surface micro cell');
+      if (occupied < 0) {
+        // A malformed batch may already have written some cells.
+        this.occupied = 15;
+        throw new RangeError('Invalid voxel surface micro cell');
+      }
       this.occupied |= occupied;
     }
   }
@@ -73,23 +81,31 @@ export class VoxelSurfaceColumn {
 
   /** All seven mips of one brick. The dense column stays intact for the next brick. */
   meshBrick(y: number, originX: number, originZ: number): Uint8Array[] | null {
+    const levels: Uint8Array[] = [];
+    this.writeBrick(y, originX, originZ, 1, (_, bytes) => levels.push(bytes.slice()));
+    return levels.length ? levels : null;
+  }
+
+  /** Consume the scratch view synchronously, before the next level overwrites it. */
+  writeBrick(y: number, originX: number, originZ: number, minimumSize: 1 | 2,
+    write: (level: number, bytes: Uint8Array) => void) {
     if (!Number.isInteger(y) || y < 0 || y >= 4
       || !Number.isInteger(originX) || originX < 0 || originX > 448 || originX % 64
       || !Number.isInteger(originZ) || originZ < 0 || originZ > 448 || originZ % 64) {
       throw new RangeError('Invalid voxel surface brick');
     }
-    if (!(this.occupied & (1 << y))) return null;
+    if (!(this.occupied & (1 << y))) return;
     let data = COLUMN + y * BRICK_CELLS * 4, next = MIPS;
-    const levels: Uint8Array[] = [];
-    for (let axis = 64, size = 1; axis >= 1; axis /= 2, size *= 2) {
-      const count = this.exports.meshVoxelBrick(data, axis, size, originX, y * 64, originZ, MASK, FACES, FACE_CAPACITY);
-      if (count < 0 || count > FACE_CAPACITY) throw new RangeError('Voxel surface face capacity exceeded');
-      levels.push(new Uint8Array(this.exports.memory.buffer, FACES, count * 16).slice());
+    for (let axis = 64, size = 1, level = 0; axis >= 1; axis /= 2, size *= 2, level++) {
+      if (size >= minimumSize) {
+        const count = this.exports.meshVoxelBrick(data, axis, size, originX, y * 64, originZ, MASK, FACES, FACE_CAPACITY);
+        if (count < 0 || count > FACE_CAPACITY) throw new RangeError('Voxel surface face capacity exceeded');
+        write(level, new Uint8Array(this.exports.memory.buffer, FACES, count * 16));
+      }
       if (axis > 1) {
         this.exports.reduceVoxelBrick(data, axis, next);
         data = next; next += (axis / 2) ** 3 * 4;
       }
     }
-    return levels;
   }
 }

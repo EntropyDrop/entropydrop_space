@@ -4,6 +4,26 @@ import { createHash } from 'node:crypto';
 import { setImmediate as yieldTask } from 'node:timers/promises';
 import { createSpaceSurfaceSnapshotRemote, type SurfaceZoneSnapshot } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
 import type { SurfaceByteCache } from '../src/bootstrap/SurfaceDiskCache.ts';
+import { selectSurfaceLevels } from '../src/bootstrap/SurfaceRefinement.ts';
+import { TERRAIN_GENERATOR_ASTRA } from '@entropydrop/space-engine/worldgen/astra63/AstraSpec.ts';
+
+test('optional Ultra source detail yields to the base view including after a move or budget cut', () => {
+  const available = [64, 32, 16, 8, 4, 2, 1].map((sample_size, byte_length) => ({ sample_size, byte_length }));
+  for (const version of [3, TERRAIN_GENERATOR_ASTRA]) {
+    const plan = (budget: number, previous?: { sampleSize: number }) => {
+      const levels = selectSurfaceLevels([
+        { key: 'near', available, demand: { sampleSize: 1, baseSampleSize: 1, priority: 5 } },
+        { key: 'far', available, demand: { sampleSize: 8, baseSampleSize: 16, priority: 900 }, previous },
+      ], budget, version);
+      return [levels.get('near')!.sample_size, levels.get('far')!.sample_size];
+    };
+    assert.deepEqual(plan(8), [1, 16]);
+    assert.deepEqual(plan(9), [1, 8]);
+    assert.deepEqual(plan(8, { sampleSize: 8 }), [1, 16]);
+    assert.deepEqual(plan(8, { sampleSize: 1 }), [1, 16]);
+    assert.deepEqual(plan(0), [64, 64]);
+  }
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

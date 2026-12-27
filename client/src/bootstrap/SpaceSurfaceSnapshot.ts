@@ -1,4 +1,5 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
+import type { SurfaceZoneDemand } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { selectSurfaceLevels } from './SurfaceRefinement.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
@@ -200,7 +201,7 @@ export interface SurfaceStreamOptions {
   overviewOnly?: boolean;
   signal?: AbortSignal;
   /** Camera demand is evaluated on each pass; 64 keeps only the overview. */
-  getZoneDemand(zoneX: number, zoneZ: number): { sampleSize: number; priority: number };
+  getZoneDemand(zoneX: number, zoneZ: number): SurfaceZoneDemand;
   onProgress?: (progress: SurfaceStreamProgress) => void;
 }
 

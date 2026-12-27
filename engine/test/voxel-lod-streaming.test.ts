@@ -379,6 +379,33 @@ test('shared immutable sources survive alias removal and continue using live sou
   } finally { layer.dispose(); handoff.texture.dispose(); }
 });
 
+test('shared coarse mips use each snapshot’s own height bounds, including replacements', async () => {
+  const handoff = new TerrainHandoff(), snapshot = source();
+  snapshot.voxelMips = snapshot.voxelMips!.slice(-1);
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => new NodeVoxelLodWorker() });
+  const install = (zoneX: number, high: number) => {
+    const bounds = new Uint16Array(256 * 6);
+    bounds.set([0, 0, 0, 512, high, 512]);
+    layer.install({ ...snapshot, zoneX, voxelSummary: { low: 0, high, bounds } });
+  };
+  const settledHeights = async () => {
+    const deadline = performance.now() + 10000;
+    do {
+      layer.updateView(frustum, camera, 720, 48, 32768, 100000, true);
+      await delay(5);
+      assert.ok(performance.now() < deadline);
+    } while (layer.hasPendingWork || layer.hasPendingTransitions);
+    return [16, 17].map(x => layer['zones'].get(`${x},2`)!.batches.get(0)!.top.geometry.getAttribute('voxelOffset').getY(0));
+  };
+  try {
+    install(16, 80); install(17, 192);
+    assert.deepEqual(await settledHeights(), [80, 192]);
+    install(16, 80); install(17, 224);
+    assert.deepEqual(await settledHeights(), [80, 224]);
+    assert.equal(layer.preparationError, null);
+  } finally { layer.dispose(); handoff.texture.dispose(); }
+});
+
 test('movement coalesces behind an in-flight build and settles at the latest view', async () => {
   const handoff = new TerrainHandoff();
   const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => new NodeVoxelLodWorker() });

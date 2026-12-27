@@ -3,6 +3,7 @@ import * as THREE from 'three/webgpu';
 import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, min, uniform, wgslFn } from 'three/tsl';
 import { interceptMethod } from './FrameDiagnostics.ts';
 import { VOXEL_FACE_BLOCK } from '@entropydrop/space-engine/render/VoxelFaceVisibility.ts';
+import { voxelMapNodes } from '@entropydrop/space-engine/render/VoxelFaceArena.ts';
 
 if (import.meta.hot) import.meta.hot.accept();
 export const HALF_MODES = ['original', 'half'] as const;
@@ -20,16 +21,14 @@ const choose = wgslFn(`fn halfTrialChoice(position: vec3<f32>, span: vec2<f32>, 
 
 function halfMesh(arena: any, data: any, map: any) {
   const records = storage(data, 'uvec4' as 'vec4', data.count).toReadOnly();
-  const remap = storage(map, 'vec4', map.count).toReadOnly();
   const base = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaBase ?? 0);
   const runFaces = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaFaces ?? 0);
   const faceIndex = vertexIndex.div(uint(3)).add(instanceIndex.mul(uint(arena.instanceFaces)));
   const bounded = uint(min(float(faceIndex), float(runFaces).sub(1)));
-  const blockIndex = bounded.div(uint(VOXEL_FACE_BLOCK)).add(base).mul(2), block = remap.element(blockIndex);
-  const origin = vec3(block.z, block.w, remap.element(blockIndex.add(1)).x);
+  const { origin, start, count } = voxelMapNodes(map, bounded.div(uint(VOXEL_FACE_BLOCK)).add(base));
   const local = bounded.mod(uint(VOXEL_FACE_BLOCK));
-  const valid = local.lessThan(uint(block.y)).and(faceIndex.lessThan(runFaces));
-  const face = uint(block.x).add(uint(min(float(local), block.y.sub(1))));
+  const valid = local.lessThan(count).and(faceIndex.lessThan(runFaces));
+  const face = start.add(valid.select(local, uint(0)));
   const record = records.element(face);
   const offset = vec3(float(uint(record.x).bitAnd(65535)), float(uint(record.x).shiftRight(16)), float(uint(record.y).bitAnd(65535)));
   const span = vec2(float(uint(record.y).shiftRight(16)), float(uint(record.z).bitAnd(65535)));

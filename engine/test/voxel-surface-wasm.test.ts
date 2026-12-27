@@ -112,8 +112,12 @@ test('voxel columns preserve solid precedence, micro order across batches, emiss
     assert.throws(() => column.addChunk(chunk, 4, 0), /Invalid voxel surface chunk/);
     assert.throws(() => column.meshBrick(4, 0, 0), /Invalid voxel surface brick/);
     assert.throws(() => column.meshBrick(0, 449, 0), /Invalid voxel surface brick/);
-    chunk.terrainDetails = new Uint32Array([128, 0, 0, 1]);
+    chunk.terrainDetails = new Uint32Array([8, 520, 0, 0xabcdef, 128, 0, 0, 1]);
     assert.throws(() => other.addChunk(chunk, 0, 0), /Invalid voxel surface micro cell/);
+    other.reset();
+    chunk.terrainDetails = new Uint32Array([32, 512, 0, 1]);
+    other.addChunk(chunk, 0, 0);
+    assert.equal(other.meshBrick(1, 0, 0)![0].length, 6 * 16, 'reset clears partial writes from an invalid batch');
   } finally { setTerrainKernelMode(previous); }
 });
 
@@ -146,6 +150,15 @@ test('complete voxel zones preserve record layout, VXL7 wire bytes and progress 
     assert.deepEqual(encodeVoxelLevels(actual.levels), encodeVoxelLevels(expected.levels));
     assert.deepEqual(actualProgress, referenceProgress);
     assert.deepEqual(actualProgress, Array.from({ length: 64 }, (_, i) => i + 1));
+    for (const mode of ['wasm', 'js'] as const) {
+      setTerrainKernelMode(mode);
+      const offline = generateVoxelSurfaceZone(new FixtureGenerator(), 31, 3, undefined, 2);
+      assert.deepEqual(offline.records, expected.records);
+      assert.deepEqual(offline.levels, expected.levels.slice(1), mode + ' offline mips match the full generation');
+      const encoded = encodeVoxelLevels(offline.levels, 36);
+      assert.ok(encoded.subarray(0, 36).every(n => !n));
+      assert.deepEqual(encoded.subarray(36), encodeVoxelLevels(expected.levels.slice(1)));
+    }
   } finally { setTerrainKernelMode(previous); }
 });
 

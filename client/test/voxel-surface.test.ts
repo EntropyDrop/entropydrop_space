@@ -6,7 +6,8 @@ import { encodeVoxelLevels } from '@entropydrop/space-engine/worldgen/VoxelSurfa
 import { DistantSurfaceLayer } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { DistantVoxelLayer } from '@entropydrop/space-engine/render/DistantVoxelLayer.ts';
 import { TerrainHandoff } from '@entropydrop/space-engine/render/TerrainHandoff.ts';
-import { bendPoint } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+import { bendPoint, computeBentBoundsSphere } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+import { voxelSubdivisionWorldArea } from '@entropydrop/space-engine/render/SurfaceSubdivision.ts';
 
 function fixture() {
   // At 8m source resolution, a floating bottom face at y=64 and its upper face
@@ -30,6 +31,41 @@ function fixture() {
   bytes.set(trailer, 36+records*8);
   return bytes;
 }
+
+test('Ultra requests the matching finer source while stationary and releases heightfield grids', () => {
+  const layer = new DistantSurfaceLayer(), zone = parseSurfaceZoneSnapshot(fixture());
+  layer.setSettings({ subdivisionSizePx2: 48 });
+  const camera = new THREE.PerspectiveCamera(75, 1.6, .1, 10000);
+  const bounds = computeBentBoundsSphere({ minX: 8192, maxX: 8704, minY: 0, maxY: 72, minZ: 1024, maxZ: 1536 });
+  const focal = camera.projectionMatrix.elements[5] * 360;
+  camera.position.copy(bounds.center);
+  camera.position.x += bounds.radius + Math.sqrt(voxelSubdivisionWorldArea(16, 72, 0) / 48) * focal * 1.1;
+  camera.lookAt(bounds.center); camera.updateMatrixWorld();
+  try {
+    layer.installZone(zone);
+    const stored = (layer as any).zones.get('16,2');
+    assert.deepEqual([stored.low, stored.high, stored.mips.size], [0, 72, 0]);
+    const retained = (layer.voxels as any).zones.get('16,2').snapshot;
+    assert.equal(retained.voxelMips, zone.voxelMips);
+    assert.equal(retained.heightsMicro, undefined);
+    assert.equal(retained.colors, undefined);
+    const demand = (far: boolean) => {
+      layer.updateView(camera, 720, far);
+      return layer.getZoneDemand(16, 2).sampleSize;
+    };
+    assert.equal(demand(false), 16);
+    assert.equal(demand(true), 8);
+    assert.equal(layer.getZoneDemand(16, 2).baseSampleSize, 16, 'a second poll keeps the same optional upgrade');
+    camera.rotateY(Math.PI); camera.updateMatrixWorld();
+    assert.equal(demand(true), 8, 'a turn cannot lower the requested resolution');
+    assert.equal(demand(false), 16);
+    layer.voxels.setFixedCellSizeForBenchmark(32);
+    assert.equal(demand(true), 32);
+  } finally {
+    layer.removeZone(16, 2);
+    layer.setEnabled(false);
+  }
+});
 
 test('raising the geometry budget restores a 1 px^2 target without moving or turning the camera', t => {
   let now = 0;

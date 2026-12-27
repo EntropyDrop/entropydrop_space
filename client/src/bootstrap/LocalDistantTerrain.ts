@@ -10,6 +10,7 @@ import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCac
 import { selectSurfaceLevels } from './SurfaceRefinement.ts';
 import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
 import { parseSurfaceZoneSnapshot } from './SurfaceSnapshotCodec.ts';
+import { parseLocalSurfaceZone } from './SurfaceSnapshotWorkerClient.ts';
 import type {
   LocalSurfaceWorkerRequest,
   LocalSurfaceWorkerResponse,
@@ -401,7 +402,7 @@ export function createLocalDistantTerrainRemote(
     const bytes = recentBytes ?? await byteCache.get(level.digest).catch(() => undefined);
     if (!bytes || bytes.byteLength !== level.byte_length) return null;
     try {
-      const parsed = parseSurfaceZoneSnapshot(bytes);
+      const parsed = await parseLocalSurfaceZone(bytes);
       if (parsed.seed !== seed || parsed.terrainGeneratorVersion !== generatorVersion) return null;
       if (level.sample_size === 64) overviews.set(key, { digest: level.digest, zone: parsed });
       return parsed;
@@ -520,6 +521,7 @@ export function createLocalDistantTerrainRemote(
           break;
         }
         const parsed = await readZoneLevel(key, candidate);
+        signal?.throwIfAborted();
         if (parsed) {
           zone = parsed;
           chosen = candidate;

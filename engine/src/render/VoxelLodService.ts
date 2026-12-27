@@ -2,10 +2,11 @@ import { VoxelLodPlanner, voxelTileTransfers,
   type VoxelLodSource, type VoxelLodView, type VoxelLodUpdate, type VoxelLodStats } from './VoxelLodPlanner.ts';
 
 export type VoxelLodCommand =
-  | { type: 'begin'; key: string; x: number; z: number; token: number; levels: { cellSize: number; length: number }[] }
+  | { type: 'begin'; key: string; x: number; z: number; token: number; brickBounds?: Uint16Array;
+      levels: { cellSize: number; length: number }[] }
   | { type: 'part'; key: string; token: number; level: number; offset: number; bytes: Uint8Array }
   | { type: 'end'; key: string; token: number }
-  | { type: 'link'; key: string; x: number; z: number; token: number; sourceKey: string; sourceToken: number }
+  | { type: 'link'; key: string; x: number; z: number; token: number; brickBounds?: Uint16Array; sourceKey: string; sourceToken: number }
   | { type: 'remove'; key: string }
   | { type: 'build'; id: number; view: VoxelLodView; arena?: boolean }
   | { type: 'ack'; id: number };
@@ -106,7 +107,7 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
       switch (command.type) {
         case 'begin':
           latest.set(command.key, command.token);
-          receiving.set(command.key, { key: command.key, x: command.x, z: command.z, token: command.token,
+          receiving.set(command.key, { key: command.key, x: command.x, z: command.z, token: command.token, brickBounds: command.brickBounds,
             mips: command.levels.map(level => ({ cellSize: level.cellSize, faces: new Uint8Array(level.length) })) });
           break;
         case 'part': {
@@ -130,7 +131,8 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
           if (!original || original.token !== command.sourceToken) {
             post({ type: 'error', message: 'Missing immutable voxel source alias' }, []); break;
           }
-          const source = { key: command.key, x: command.x, z: command.z, token: command.token, mips: original.mips };
+          const source = { key: command.key, x: command.x, z: command.z, token: command.token,
+            brickBounds: command.brickBounds, mips: original.mips };
           receiving.delete(command.key);
           latest.set(source.key, source.token); retained.set(source.key, source);
           jobs.push(function* () {

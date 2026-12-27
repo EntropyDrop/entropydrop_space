@@ -17,6 +17,8 @@ export interface SurfaceZoneSnapshot {
   detailChunks?: DistantChunkSnapshot[];
   /** v7: closed 3D surface meshes at every available voxel resolution. */
   voxelMips?: VoxelSurfaceMip[];
+  /** Optional derived data prepared by the decoder. Never serialized in EDSZ. */
+  voxelSummary?: { low: number; high: number; bounds?: Uint16Array };
 }
 
 export interface VoxelSurfaceMip {

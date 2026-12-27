@@ -119,6 +119,25 @@ export interface VerifiedSurfaceZoneResult {
   rawBytes?: Uint8Array;
 }
 
+/** Keep large local face validation and height scans off the render thread.
+ * Recent bakes and pending IndexedDB writes still own the input. Let the
+ * worker clone it, and transfer the parsed arrays back without copying. */
+export async function parseLocalSurfaceZone(bytes: Uint8Array): Promise<SurfaceZoneSnapshot> {
+  if (bytes.byteLength >= 128 * 1024) {
+    const request = callWorker<{ zone: SurfaceZoneSnapshot }>({ op: 'parseLocal', bytes });
+    if (request) {
+      try {
+        return (await request).zone;
+      } catch (error) {
+        // A worker crash does not invalidate the cache. Preserve codec
+        // errors from a healthy worker so corrupt levels are still evicted.
+        if (!surfaceWorkerDisabled) throw error;
+      }
+    }
+  }
+  return parseSurfaceZoneSnapshot(bytes);
+}
+
 /** Verify SHA-256 digest and parse EDSZ binary snapshot off the main thread. */
 export async function verifyAndParseSurfaceZoneOffThread(
   bytes: Uint8Array,

@@ -28,6 +28,8 @@ import {
 
 export interface VoxelMetalSSROptions {
   scene: any;
+  /** Ultra already reconstructs these for atmosphere and contact shading. */
+  surface?: { texel: any; depth: any; position: any };
   sceneTexture: THREE.Texture;
   depthTexture: THREE.DepthTexture;
   resolution: any;
@@ -49,6 +51,7 @@ export interface VoxelMetalSSROptions {
  */
 export function applyVoxelMetalSSR({
   scene,
+  surface,
   sceneTexture,
   depthTexture,
   resolution,
@@ -74,18 +77,18 @@ export function applyVoxelMetalSSR({
           const q = inverseProjection.mul(vec4(0, 0, d, 1));
           return q.z.div(q.w);
         };
-        const positionAtTexel = (texel: any) => {
+        const positionAtTexel = (texel: any, depth = depthAtTexel(texel)) => {
           const point = texel.add(0.5).div(res);
-          const clip = vec4(point.x.mul(2).sub(1), point.y.mul(-2).add(1), depthAtTexel(texel), 1);
+          const clip = vec4(point.x.mul(2).sub(1), point.y.mul(-2).add(1), depth, 1);
           const p = inverseProjection.mul(clip);
           return p.xyz.div(p.w);
         };
 
-        const centerTexel = texelOf(uv());
-        const centerDepth = depthAtTexel(centerTexel);
+        const centerTexel = surface?.texel ?? texelOf(uv());
+        const centerDepth = surface?.depth ?? depthAtTexel(centerTexel).toVar();
 
         If(centerDepth.lessThan(0.999999), () => {
-          const center = positionAtTexel(centerTexel);
+          const center = surface?.position ?? positionAtTexel(centerTexel, centerDepth);
           const viewDepth = center.z.negate();
 
           // Keep SSR within the near/mid interaction range so nearby chrome monuments & spheres reflect crisply.

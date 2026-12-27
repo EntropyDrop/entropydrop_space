@@ -1,4 +1,5 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
+import { summarizeVoxelZone } from '@entropydrop/space-engine/render/VoxelBrickBounds.ts';
 import {
   decodeSurfaceCacheRecord,
   encodeSurfaceCacheRecord,
@@ -9,6 +10,7 @@ import {
 type SurfaceWorkerRequest =
   | { id: number; op: 'encodeCache'; digest: string; bytes: Uint8Array }
   | { id: number; op: 'decodeCache'; row: SurfaceCacheRecord }
+  | { id: number; op: 'parseLocal'; bytes: Uint8Array }
   | {
     id: number;
     op: 'verifyAndParse';
@@ -49,6 +51,7 @@ function collectZoneTransfers(zone: SurfaceZoneSnapshot, transfers: Set<ArrayBuf
   }
   if (zone.voxelMips) {
     for (const mip of zone.voxelMips) add(mip.faces);
+    add(zone.voxelSummary?.bounds);
   }
 }
 
@@ -67,16 +70,18 @@ self.onmessage = async (event: MessageEvent<SurfaceWorkerRequest>) => {
       self.postMessage({ id: request.id, ok: true, bytes }, { transfer: transfers });
       return;
     }
-    if (request.op === 'verifyAndParse') {
-      const { bytes, expectedDigest, expectedLength, keepRawBytes } = request;
-      if (bytes.byteLength !== expectedLength || await sha256HexInWorker(bytes) !== expectedDigest) {
+    if (request.op === 'verifyAndParse' || request.op === 'parseLocal') {
+      const { bytes } = request;
+      if (request.op === 'verifyAndParse'
+        && (bytes.byteLength !== request.expectedLength || await sha256HexInWorker(bytes) !== request.expectedDigest)) {
         self.postMessage({ id: request.id, ok: true, checksumMismatch: true });
         return;
       }
       const zone = parseSurfaceZoneSnapshot(bytes);
+      if (zone.voxelMips) zone.voxelSummary = summarizeVoxelZone(zone);
       const transfers = new Set<ArrayBuffer>();
       collectZoneTransfers(zone, transfers);
-      const rawBytes = keepRawBytes ? bytes : undefined;
+      const rawBytes = request.op === 'verifyAndParse' && request.keepRawBytes ? bytes : undefined;
       if (rawBytes?.buffer instanceof ArrayBuffer) transfers.add(rawBytes.buffer);
       self.postMessage(
         { id: request.id, ok: true, checksumMismatch: false, zone, rawBytes },

@@ -79,10 +79,16 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
     }
     const at = first / VOXEL_FACE_BLOCK * VOXEL_VISIBILITY_STRIDE;
     // Padding covers CPU/GPU float rounding, including the metre angle lookup.
-    result.set([(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2,
-      Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2 + .01,
-      reference.x, reference.y, reference.z, deviation + .00001,
-      flatMinX, flatMaxX, flatMinZ, flatMaxZ], at);
+    // Write directly into the transferable, avoiding a temporary array
+    // for every 16 faces in a newly published mesh.
+    result[at] = (minX + maxX) / 2;
+    result[at + 1] = (minY + maxY) / 2;
+    result[at + 2] = (minZ + maxZ) / 2;
+    result[at + 3] = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2 + .01;
+    result[at + 4] = reference.x; result[at + 5] = reference.y; result[at + 6] = reference.z;
+    result[at + 7] = deviation + .00001;
+    result[at + 8] = flatMinX; result[at + 9] = flatMaxX;
+    result[at + 10] = flatMinZ; result[at + 11] = flatMaxZ;
     if ((first & 1023) === 0) yield;
   }
   return result;

@@ -1,6 +1,7 @@
 import { attribute, positionGeometry, vec2, vec3, uniform, mix, varying, screenCoordinate } from 'three/tsl';
 import { terrainCoverage, terrainDither, discardWhen } from './NodeMaterials.ts';
 import { DistantVoxelLayer, voxelFaceBudget } from './DistantVoxelLayer.ts';
+import { summarizeVoxelZone } from './VoxelBrickBounds.ts';
 import { DEFAULT_VOXEL_TEXTURE_BAKE, type VoxelTextureBakeSettings } from './VoxelTextureBake.ts';
 import { SurfaceBatch } from './SurfaceBatch.ts';
 import { TerrainHandoff } from './TerrainHandoff.ts';
@@ -10,7 +11,8 @@ import * as THREE from 'three/webgpu';
 import type { SurfaceZoneSnapshot } from '../voxel/SurfaceZoneSnapshot.ts';
 import { getTerrainKernels, type SurfaceMip, type SurfaceConnectionKernel } from '../wasm/TerrainKernels.ts';
 import { prepareSurfaceSelection, surfaceNodeIndex } from '../wasm/SurfaceSelection.ts';
-import { surfaceSubdivisionWorldArea, voxelSubdivisionWorldArea, surfaceSubdivisionDistance, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
+import { surfaceSubdivisionWorldArea, voxelSubdivisionWorldArea, voxelFarDetailWeight,
+  surfaceSubdivisionDistance, SURFACE_AREA_HYSTERESIS } from './SurfaceSubdivision.ts';
 import {
   TORUS_SIZE_X, TORUS_SIZE_Z, TORUS_RHO, TORUS_GREF,
   computeBentBoundsSphere, flatViewDistance, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision,
@@ -49,6 +51,12 @@ export interface DistantSurfaceSettings extends VoxelTextureBakeSettings {
   geometryBudgetMiB: number;
   adaptiveLod: boolean;
   torusBackfaceCulling: boolean;
+}
+export interface SurfaceZoneDemand {
+  readonly sampleSize: number;
+  readonly priority: number;
+  /** Resolution before spending spare source bytes on Ultra's far detail. */
+  readonly baseSampleSize?: number;
 }
 export type DistantSurfaceSettingKey = keyof DistantSurfaceSettings;
 export const DEFAULT_DISTANT_SURFACE_SETTINGS: Readonly<DistantSurfaceSettings> = Object.freeze({
@@ -110,6 +118,8 @@ interface StoredSurfaceZone {
   volumetric?: boolean;
   zoneX: number;
   zoneZ: number;
+  low: number;
+  high: number;
   mips: Map<number, SurfaceMip>;
   sampleSize: number;
   sourceTerrainRevision: number;
@@ -414,7 +424,7 @@ export class DistantSurfaceLayer {
   private inFrustum(sphere: THREE.Sphere) {
     return this.frustum.intersectsSphere(this.flatWindow ? projectBentSphereForView(sphere, this.flatBounds) : sphere);
   }
-  private readonly zoneDemandSizes = new Map<string, number>();
+  private readonly zoneDemandSizes = new Map<string, SurfaceZoneDemand>();
   // 683 bytes per touched 64m root (bounded by the 8192 roots on the torus).
   private readonly rootSplits = new Map<number, Uint8Array>();
   private readonly rootCache = new Map<string, {
@@ -439,6 +449,7 @@ export class DistantSurfaceLayer {
   private rebuildQueued = false;
   private hasView = false;
   private pixelScale = REFERENCE_PIXEL_SCALE;
+  private farDetail = false;
   private lodViewKey = '';
   private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingBuild: Promise<void> | null = null;
@@ -511,7 +522,7 @@ export class DistantSurfaceLayer {
 
   /** Called with the bent camera. Visibility updates immediately, without
    * rebuilding geometry when the player turns toward the opposite ring. */
-  updateView(camera: THREE.PerspectiveCamera, viewportHeight: number) {
+  updateView(camera: THREE.PerspectiveCamera, viewportHeight: number, farDetail = false) {
     this.updateHandoffs();
     if (!this.enabled) return;
     if (this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow()) {
@@ -528,10 +539,10 @@ export class DistantSurfaceLayer {
     }
     if (!this.hasView) {
       // Snapshots can arrive before the far layer has received its first view.
-      for (const [key, zone] of this.zones) {
+      for (const zone of this.zones.values()) {
         computeBentBoundsSphere({ minX: zone.zoneX * 512, maxX: (zone.zoneX + 1) * 512,
           minZ: zone.zoneZ * 512, maxZ: (zone.zoneZ + 1) * 512, minY: 0,
-          maxY: Math.max(...zone.mips.get(64)!.heights) * MICRO_SIZE }, zone.bounds);
+          maxY: zone.high }, zone.bounds);
       }
       for (const [key, batch] of this.batches) batch.bounds.copy(this.drawBounds(key));
     }
@@ -544,6 +555,10 @@ export class DistantSurfaceLayer {
       this.frustum.setFromProjectionMatrix(this.projection, camera.coordinateSystem);
     }
     const scale = Math.max(1, viewportHeight * camera.projectionMatrix.elements[5] / 2);
+    if (this.farDetail !== farDetail) {
+      this.farDetail = farDetail;
+      this.zoneDemandSizes.clear();
+    }
     this.authoredChunks.updateView(this.frustum, this.cameraPosition, this.settings.renderDistanceChunks * CHUNK_SIZE, scale);
     const now = performance.now();
     for (const batch of this.batches.values()) {
@@ -551,7 +566,7 @@ export class DistantSurfaceLayer {
       if (cullChanged) batch.setVisible(this.inFrustum(batch.bounds));
     }
     this.voxels.updateView(this.frustum, this.cameraPosition, scale, this.settings.subdivisionSizePx2,
-      this.settings.renderDistanceChunks * CHUNK_SIZE, voxelFaceBudget(this.settings.geometryBudgetMiB));
+      this.settings.renderDistanceChunks * CHUNK_SIZE, voxelFaceBudget(this.settings.geometryBudgetMiB), farDetail);
     this.syncVisibility();
     // Hysteresis avoids rebuilding for sub-pixel motion or tiny resolution changes.
     if (this.lodViewKey && this.lodPosition.distanceTo(camera.position) < 8
@@ -565,7 +580,7 @@ export class DistantSurfaceLayer {
     }
   }
 
-  getZoneDemand(zoneX: number, zoneZ: number): { sampleSize: number; priority: number } {
+  getZoneDemand(zoneX: number, zoneZ: number): SurfaceZoneDemand {
     if (!this.enabled || !this.hasView) return { sampleSize: 64, priority: 0 };
     const fixed = this.voxels.getFixedCellSizeForBenchmark();
     if (fixed !== undefined) return { sampleSize: fixed, priority: 0 };
@@ -580,27 +595,38 @@ export class DistantSurfaceLayer {
     const distance = Math.max(0, flatViewDistance(this.lodPosition, sphere.center) - sphere.radius);
     let sampleSize = 64;
     const zone = this.zones.get(key);
+    const boost = this.farDetail && zone?.volumetric;
+    let baseSampleSize: number | undefined;
     if (distance <= (this.settings.renderDistanceChunks * CHUNK_SIZE)) {
       // Match data demand to the geometric pixel-area budget. A tall residual
       // must not force every far-away column down to 1m when its footprint is
       // already subpixel. Unknown finer levels retain conservative bounds.
-      const high = zone ? Math.max(...zone.mips.get(64)!.heights) * MICRO_SIZE : 256;
-      const low = zone ? Math.min(...zone.mips.get(64)!.minHeights) * MICRO_SIZE : 0;
-      for (const size of [...LOD_SAMPLE_SIZES].reverse()) {
+      const high = zone?.high ?? 256, low = zone?.low ?? 0;
+      const previous = this.zoneDemandSizes.get(key);
+      const previousSize = previous?.sampleSize ?? 64;
+      const previousBase = previous?.baseSampleSize ?? previousSize;
+      for (let i = LOD_SAMPLE_SIZES.length - 1; i >= 0; i--) {
+        const size = LOD_SAMPLE_SIZES[i];
         sampleSize = size;
-        const mip = zone?.mips.get(size);
-        const error = zone?.volumetric ? Infinity : mip?.maxResidual ?? Infinity;
-        const previous = this.zoneDemandSizes.get(key) ?? 64;
-        const hysteresis = size > previous ? SURFACE_AREA_HYSTERESIS : 1;
+        const error = zone?.mips.get(size)?.maxResidual ?? Infinity;
+        const hysteresis = size > previousSize ? SURFACE_AREA_HYSTERESIS : 1;
         const area = zone?.volumetric
           ? voxelSubdivisionWorldArea(size, high, low)
           : surfaceSubdivisionWorldArea(size, high, low);
-        if (distance >= surfaceSubdivisionDistance(area, error, this.pixelScale,
+        // Keep separate histories. A previous upgrade must not become
+        // mandatory on the next poll merely because of hysteresis.
+        if (boost && baseSampleSize === undefined && distance >= surfaceSubdivisionDistance(area, error,
+          this.pixelScale, this.settings.subdivisionSizePx2 * (size > previousBase ? SURFACE_AREA_HYSTERESIS : 1))) {
+          baseSampleSize = size;
+        }
+        if (distance >= surfaceSubdivisionDistance(boost ? area * voxelFarDetailWeight(size) : area, error, this.pixelScale,
           this.settings.subdivisionSizePx2 * hysteresis)) break;
       }
     }
-    this.zoneDemandSizes.set(key, sampleSize);
-    return { sampleSize, priority: distance };
+    const demand = boost ? { sampleSize, priority: distance, baseSampleSize: baseSampleSize ?? sampleSize }
+      : { sampleSize, priority: distance };
+    this.zoneDemandSizes.set(key, demand);
+    return demand;
   }
 
   private hasHeightfieldZones() {
@@ -646,7 +672,7 @@ export class DistantSurfaceLayer {
     const minX = zone.zoneX * 512 + x * DRAW_TILE_SIZE, minZ = zone.zoneZ * 512 + z * DRAW_TILE_SIZE;
     return computeBentBoundsSphere({ minX, maxX: minX + DRAW_TILE_SIZE,
       minZ, maxZ: minZ + DRAW_TILE_SIZE, minY: 0,
-      maxY: Math.max(...zone.mips.get(64)!.heights) * MICRO_SIZE });
+      maxY: zone.high });
   }
 
   private publishBatches() {
@@ -1387,7 +1413,7 @@ export class DistantSurfaceLayer {
     }
     this.buildSubdivisionAreaPx2 = this.settings.subdivisionSizePx2 * this.geometryAreaScale;
     const previousCount = this.sideMesh.geometry.instanceCount;
-    const orderedZones = [...this.zones.values()];
+    const orderedZones = [...this.zones.values()].filter(zone => !zone.volumetric);
     if (this.hasView) orderedZones.sort((a, b) => {
       const priority = (zone: StoredSurfaceZone) => flatViewDistance(this.lodPosition, zone.bounds.center) - zone.bounds.radius;
       return priority(a) - priority(b) || a.zoneX - b.zoneX || a.zoneZ - b.zoneZ;
@@ -1512,6 +1538,8 @@ export class DistantSurfaceLayer {
       || zone.zoneSizeChunks !== ZONE_SIZE_CHUNKS
       || zone.heightsMicro.length !== recordsPerZone
       || zone.colors.length !== recordsPerZone * 3
+      || (zone.minHeightsMicro && zone.minHeightsMicro.length !== recordsPerZone)
+      || (zone.colorErrors && zone.colorErrors.length !== recordsPerZone)
       || zone.zoneX < 0
       || zone.zoneX >= TORUS_SIZE_X / ZONE_WORLD_SIZE
       || zone.zoneZ < 0
@@ -1525,15 +1553,19 @@ export class DistantSurfaceLayer {
     const replacing = this.zones.has(key);
     if ((this.zones.get(key)?.sourceTerrainRevision ?? -1) > zone.sourceTerrainRevision) return;
     for (const chunk of zone.detailChunks ?? []) this.authoredChunks.install(chunk);
-    if (zone.voxelMips) this.voxels.install(zone);
+    const summary = isVolumetric ? zone.voxelSummary ?? summarizeVoxelZone(zone) : undefined;
+    if (summary) this.voxels.install(zone, summary.bounds);
     else this.voxels.removeZone(zone.zoneX, zone.zoneZ);
-    const mips = buildMipPyramid(zone);
-    const coarsest = mips.get(64)!;
-    const stored = { volumetric: isVolumetric, zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize,
+    // VXL7 supplies its own geometry. Do not construct a second heightfield
+    // pyramid or keep its colour and error grids alive alongside the faces.
+    const mips = isVolumetric ? new Map<number, SurfaceMip>() : buildMipPyramid(zone);
+    const high = (summary?.high ?? Math.max(...mips.get(64)!.heights)) * MICRO_SIZE;
+    const low = (summary?.low ?? Math.min(...mips.get(64)!.minHeights)) * MICRO_SIZE;
+    const stored = { volumetric: isVolumetric, zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize, low, high,
       sourceTerrainRevision: zone.sourceTerrainRevision,
       bounds: computeBentBoundsSphere({ minX: zone.zoneX * 512, maxX: (zone.zoneX + 1) * 512,
         minZ: zone.zoneZ * 512, maxZ: (zone.zoneZ + 1) * 512,
-        minY: 0, maxY: Math.max(...coarsest.heights) * MICRO_SIZE }),
+        minY: 0, maxY: high }),
     };
     this.zones.set(key, stored);
     this.loadedZones.add(key);
@@ -1616,7 +1648,7 @@ export class DistantSurfaceLayer {
       : this.mesh.userData.lodEffectiveSubdivisionPx2;
     let sourceLimitedZones = 0;
     for (const [key, zone] of this.zones) {
-      if (zone.sampleSize > (this.zoneDemandSizes.get(key) ?? 64)) sourceLimitedZones++;
+      if (zone.sampleSize > (this.zoneDemandSizes.get(key)?.sampleSize ?? 64)) sourceLimitedZones++;
     }
     return {
       requestedAreaPx2: this.settings.subdivisionSizePx2,

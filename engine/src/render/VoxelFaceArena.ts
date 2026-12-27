@@ -1,11 +1,11 @@
 import * as THREE from 'three/webgpu';
-import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, min, uniform, wgslFn } from 'three/tsl';
+import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, min, wgslFn } from 'three/tsl';
 import { VOXEL_FACE_BLOCK, VOXEL_VISIBILITY_STRIDE } from './VoxelFaceVisibility.ts';
 import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
 import { voxelPlaneLengths, VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
 import { voxelHandoffMode } from './VoxelDrawCulling.ts';
 import { orderVoxelPages } from './VoxelDrawOrder.ts';
-import { flatViewOffset, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision,
+import { flatViewOffset, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision, torusBlockOffsetBound, torusViewOffsetBound,
   TORUS_SIZE_X, TORUS_SIZE_Z } from '../torus/TorusWorld.ts';
 import { BACKFACE_PROXY_STRIDE, surfaceFacingProxy, surfaceBlockBackFacing } from './TorusBackfaceMath.ts';
 import { buildVoxelVisibilityClusters, updateVoxelVisibilityClusters, type VoxelVisibilityClusters } from './VoxelVisibilityClusters.ts';
@@ -15,6 +15,35 @@ export type VoxelFaceMesh = THREE.Mesh<THREE.InstancedBufferGeometry, THREE.Mesh
 export type ArenaInputs = { origin: any; offset: any; span: any; direction: any; emission: any; color: any; valid: any; quad: any; bakeLayer?: any; bakeDescriptor?: any; baked?: boolean };
 const BLOCK = VOXEL_FACE_BLOCK;
 const PAGE_FACES = 256 * 1024;
+// A page has at most 2^20 faces. Starts are 16-aligned, leaving the low
+// four bits for the last valid lane. Natural terrain has one of 32 x 4
+// exact, 512 m zone origins. Use a single u32 without Float32 rounding.
+const ZONE_X_SHIFT = 20, ZONE_Z_SHIFT = 25;
+const START_MASK = (1 << ZONE_X_SHIFT) - BLOCK;
+function isZoneOrigin(origin: THREE.Vector3) {
+  return origin.y === 0 && origin.x >= 0 && origin.x < TORUS_SIZE_X && origin.x % 512 === 0
+    && origin.z >= 0 && origin.z < TORUS_SIZE_Z && origin.z % 512 === 0;
+}
+
+/** Same block address and origin for the arena and offline shader comparisons. */
+export function voxelMapNodes(map: THREE.StorageBufferAttribute, index: THREE.Node<'uint'>, compact = false) {
+  const bind = ({ object }: { object?: THREE.Object3D }) => object?.userData.voxelArenaPage?.map ?? map;
+  if (map.itemSize === 1) {
+    const words = storage(map, 'uint', map.count).toReadOnly();
+    (words as any).onObjectUpdate(bind);
+    const word = words.element(index).toVar();
+    const origin = vec3(float(word.shiftRight(ZONE_X_SHIFT).bitAnd(31)).mul(512), 0,
+      float(word.shiftRight(ZONE_Z_SHIFT)).mul(512));
+    return { origin, start: word.bitAnd(START_MASK), count: word.bitAnd(BLOCK - 1).add(uint(1)), layer: float(0) };
+  }
+  const remap = storage(map, 'vec4', map.count).toReadOnly();
+  (remap as any).onObjectUpdate(bind);
+  const at = compact ? index : index.mul(uint(2));
+  const block = remap.element(at).toVar();
+  if (compact) return { origin: block.yzw, start: uint(block.x).shiftRight(5), count: uint(block.x).bitAnd(31), layer: float(0) };
+  const tail = remap.element(at.add(uint(1))).toVar();
+  return { origin: vec3(block.z, block.w, tail.x), start: uint(block.x), count: uint(block.y), layer: tail.y };
+}
 let arenaSerial = 0;
 // Every sync visits each source several times. Its entry lives on the mesh
 // (set by allocate, cleared by remove), so those visits are property reads
@@ -64,6 +93,8 @@ const REFRESH_AHEAD = .75, REFRESH_SLICES = 8, REFRESH_MIN_SLICES = 2, REFRESH_M
 export const ARENA_COPY_MS = .75;
 const names = ['voxelOffset', 'voxelSpan', 'voxelDirection', 'voxelEmission', 'color'] as const;
 const unpackColor = wgslFn('fn voxelArenaColor(value: u32) -> vec3<f32> { return unpack4x8unorm(value).xyz; }');
+// The r183 min() declaration only lists the float overloads.
+const minUint = min as unknown as (a: THREE.Node<'uint'>, b: THREE.Node<'uint'>) => THREE.Node<'uint'>;
 type Range = { start: number; count: number };
 type GuardMode = 'motion' | 'turn' | 'idle';
 type OcclusionTest = Pick<TerrainDepthPyramid, 'occluded'>;
@@ -92,7 +123,7 @@ type BlockTests = { data: Float32Array; position: number; coverage: number;
   sphere: THREE.Sphere; view: number; planeMask: number; tree?: VoxelVisibilityTree; treeView?: number; treeCoverage?: number; treeMasked?: boolean; coveredPrefix?: Uint32Array; clusters?: VoxelVisibilityClusters };
 type Entry = Range & { mesh: VoxelFaceMesh; geometry: THREE.InstancedBufferGeometry; page: Page; allocated: number; copied: number;
   attributes?: THREE.BufferAttribute[]; prepacked?: Uint32Array; versions: number[]; origin: THREE.Vector3;
-  visibility?: { map: Float32Array; blocks: number; faces: number; view: number; mask: number; masked: boolean;
+  visibility?: { map: Float32Array | Uint32Array; blocks: number; faces: number; view: number; mask: number; masked: boolean;
     back: number; outside: number; covered: number; occluded: number; revision: number };
   uploaded?: { blocks: number; map: THREE.StorageBufferAttribute; start: number; revision: number; pass: number };
   translated?: { input: Float32Array; bounds: Float32Array; dx: number; dz: number };
@@ -151,6 +182,7 @@ export class VoxelFaceArena {
   private readonly entries = new Map<VoxelFaceMesh, Entry>();
   private readonly orders = new Map<VoxelFaceMesh, number>();
   private hidden: VoxelFaceMesh[] = [];
+  private hiddenInDrawOrder = false;
   private drawing: (Entry | VoxelFaceMesh)[] = [];
   private drawingMaterials: THREE.Material[] = [];
   private nextDrawing: (Entry | VoxelFaceMesh)[] = [];
@@ -166,6 +198,7 @@ export class VoxelFaceArena {
   private viewEpoch = 0;
   private positionEpoch = 0;
   private resetView = true;
+  private localOffset = Infinity;
   // Progressive refresh: the query before the current one. Entries still on it
   // keep drawing their (conservative) lists while a bounded slice migrates each
   // sync, instead of every entry recomputing in the frame a guard is crossed.
@@ -205,8 +238,8 @@ export class VoxelFaceArena {
   private surfaceProxies = new WeakMap<Float32Array, Float64Array>();
   private blockInstancing = true;
   private instanceFaces = 32;
-  // Experimental: far replay improves, but ordinary turning GPU spans regress.
-  // Keep the original layout until the full-frame regression is resolved.
+  private zoneMaps = false;
+  // Older Float32 experiment, retained for same-workload comparisons.
   private compactMaps = false;
   private packedVaryings = true;
   private programSharing = true;
@@ -342,16 +375,25 @@ export class VoxelFaceArena {
     if (enabled && this.pageFaces > PAGE_FACES) throw new Error('Compact maps require 256K-face pages for exact Float32 addresses');
     if (this.compactMaps === enabled) return;
     this.compactMaps = enabled;
+    this.replaceMaps();
+  }
+  getCompactMapsEnabled() { return this.compactMaps; }
+  setZoneMapsEnabled(enabled: boolean) {
+    if (this.zoneMaps === enabled) return;
+    this.zoneMaps = enabled;
+    this.replaceMaps();
+  }
+  getZoneMapsEnabled() { return this.zoneMaps; }
+  private replaceMaps() {
     for (const page of this.pages) {
       const previous = page.map;
-      page.map = this.createMap(page.data.count);
+      page.map = this.createMap(page.data.count, !page.baked && [...page.entries].every(entry => isZoneOrigin(entry.origin)));
       for (const release of page.releaseMap) release(previous);
       for (const entry of page.entries) entry.visibility = undefined;
     }
     this.rebuildDrawingMaterials();
-    this.maintenanceDirty = this.visibilityDirty = true; this.root.needsUpdate = true;
+    this.resetView = this.maintenanceDirty = this.visibilityDirty = true; this.root.needsUpdate = true;
   }
-  getCompactMapsEnabled() { return this.compactMaps; }
   /** Lossless face color/emission stay packed until the fragment stage, reducing
    * vertex output bandwidth without changing records, geometry or shading. */
   setPackedVaryingsEnabled(enabled: boolean) {
@@ -382,7 +424,9 @@ export class VoxelFaceArena {
   }
   getProgramSharingEnabled() { return this.programSharing; }
   private get mapStride() { return this.compactMaps ? 4 : 8; }
-  private createMap(capacity: number) {
+  private createMap(capacity: number, natural: boolean) {
+    if (this.zoneMaps && !this.compactMaps && natural)
+      return new THREE.StorageBufferAttribute(new Uint32Array(capacity / BLOCK), 1);
     return new THREE.StorageBufferAttribute(new Float32Array(capacity / BLOCK * this.mapStride), 4);
   }
   getInstanceFaces() { return this.instanceFaces; }
@@ -427,6 +471,14 @@ export class VoxelFaceArena {
       this.resetView = true;
       this.positionEpoch++;
     }
+    // Projection is camera-local. Keep the *same* displacement allowance
+    // for both epochs during progressive refresh, and discard both before
+    // drawing if this frame would exceed it. Non-unit/custom cameras keep
+    // the old nearby exemption.
+    const offset = getWorldProjection() === 'torus'
+      && frustum.planes.every(p => Math.abs(p.normal.lengthSq() - 1) < 1e-6)
+      ? torusViewOffsetBound(camera) : Infinity;
+    if (offset > this.localOffset || (this.localOffset === Infinity && offset < Infinity)) this.resetView = true;
     // Retain a conservative guard around the last visibility query. Ordinary
     // motion then reuses GPU maps and command bundles instead of rebuilding
     // every face-block list each frame. The padding below bounds all accepted
@@ -437,6 +489,7 @@ export class VoxelFaceArena {
       || enabled !== this.visibilityEnabled) {
       if (!this.camera.equals(camera)) this.positionEpoch++;
       this.resetView = false;
+      this.localOffset = offset + (this.guardMode === 'motion' ? 8 : 0);
       this.camera.copy(camera); this.frustum.copy(frustum); this.viewEpoch++;
       this.emptyFrustum = empty;
       this.visibilityEnabled = enabled; this.visibilityDirty = true;
@@ -549,14 +602,15 @@ export class VoxelFaceArena {
     const distance = Math.sqrt(dx * dx + dy * dy + dz * dz), { padding, angular } = this.viewReuse;
     const facing = blockFacing(data, at, dx, dy, dz, distance, padding, !this.flatBlockCulling || getWorldProjection() !== 'flat');
     if (facing === 1) return 1;
-    // Nearby vertices receive view-local flattening, so their bent-space sphere
-    // cannot reject them. The source draw retains its conservative view bounds.
+    // Nearby vertices can move outside their original bent-space sphere.
     if (this.torusBackfaceCulling && getWorldProjection() === 'torus'
       && surfaceBlockBackFacing(this.surfaceProxy(data), block * BACKFACE_PROXY_STRIDE,
         x, y, z, distance, data[at + 3], padding)) return 1;
-    if (facing !== 2) {
+    if (facing !== 2 || this.localOffset !== Infinity) {
+      const extent = data[at + 3] + padding;
+      const margin = -extent - distance * angular - (facing === 2 ? torusBlockOffsetBound(this.localOffset, distance, extent) : 0);
       for (const p of this.frustum.planes) if (p.normal.x * data[at] + p.normal.y * data[at + 1]
-        + p.normal.z * data[at + 2] + p.constant < -data[at + 3] - padding - distance * angular) return 2;
+        + p.normal.z * data[at + 2] + p.constant < margin) return 2;
     }
     return 0;
   }
@@ -624,7 +678,7 @@ export class VoxelFaceArena {
       if (cache.treeView !== this.viewEpoch || cache.treeMasked !== masked || (masked && cache.treeCoverage !== this.coverageEpoch)) {
         cache.tree.select(this.camera, this.frustum, this.viewReuse.padding, this.viewReuse.angular,
           !this.flatBlockCulling || getWorldProjection() !== 'flat', this.positionEpoch, cache.distance, cache.facing,
-          masked ? cache.coveredPrefix : undefined, this.planeLengths);
+          masked ? cache.coveredPrefix : undefined, this.planeLengths, this.localOffset);
         this.stats.positionBlockTests += cache.tree.positionTests;
         cache.treeView = this.viewEpoch; cache.treeCoverage = this.coverageEpoch; cache.treeMasked = masked;
       }
@@ -668,7 +722,16 @@ export class VoxelFaceArena {
     if (masked && cache.covered[block]) return 3;
     if (cache.tree) return cache.tree.result[block];
     if (cache.facing[block] === 1) return 1;
-    if (cache.facing[block] === 2) return 0;
+    // The cached sphere and cluster plane masks enclose undeformed geometry.
+    // Recheck all planes when a local block could move across those bounds.
+    if (cache.facing[block] === 2) {
+      if (this.localOffset === Infinity) return 0;
+      const extent = data[at + 3] + this.viewReuse.padding, distance = cache.distance[block];
+      const margin = -extent - distance * this.viewReuse.angular - torusBlockOffsetBound(this.localOffset, distance, extent);
+      for (const p of this.frustum.planes) if (p.normal.x * data[at] + p.normal.y * data[at + 1]
+        + p.normal.z * data[at + 2] + p.constant < margin) return 2;
+      return 0;
+    }
     const planeMask = cache.planeMask > 0 && cache.clusters
       ? cache.clusters.planes[Math.floor(block / cache.clusters.size)] : cache.planeMask;
     if (planeMask === -1) return 2;
@@ -689,7 +752,10 @@ export class VoxelFaceArena {
       if (cached.view === this.staleEpoch && this.refreshBudget <= 0) { this.refreshPending++; return cached; }
     }
     this.refreshBudget--;
-    const result = cached ?? { map: new Float32Array(Math.ceil(entry.count / BLOCK) * this.mapStride),
+    const zoned = entry.page.map.itemSize === 1;
+    const zone = zoned ? (entry.origin.x / 512 << ZONE_X_SHIFT) | (entry.origin.z / 512 << ZONE_Z_SHIFT) : 0;
+    const result = cached ?? { map: zoned ? new Uint32Array(entry.allocated / BLOCK)
+      : new Float32Array(entry.allocated / BLOCK * this.mapStride),
       blocks: 0, faces: 0, view: 0, mask: -1, masked, back: 0, outside: 0, covered: 0, occluded: 0, revision: 0 };
     const previousBlocks = result.blocks;
     let changed = !cached;
@@ -731,7 +797,14 @@ export class VoxelFaceArena {
         result.occluded += count;
         continue;
       }
-      const dst = result.blocks++ * this.mapStride, map = result.map;
+      const slot = result.blocks++, map = result.map;
+      if (zoned) {
+        const word = zone | (entry.start + offset) | (count - 1);
+        if (map[slot] !== word) { map[slot] = word; changed = true; }
+        result.faces += count;
+        continue;
+      }
+      const dst = slot * this.mapStride;
       // A new view/mask epoch often produces the same visible block list.
       // Compare record identities while visiting them, without a second scan.
       if (cached && (this.compactMaps ? map[dst] === (entry.start + offset) * 32 + count
@@ -770,22 +843,20 @@ export class VoxelFaceArena {
     // drawn. Three rebinds a render object's buffers when the node value differs.
     const records = storage(data, 'uvec4' as 'vec4', capacity).toReadOnly();
     (records as any).onObjectUpdate(({ object }: { object?: THREE.Object3D }) => object?.userData.voxelArenaPage?.data ?? data);
-    const remap = storage(map, 'vec4', capacity / BLOCK * this.mapStride / 4).toReadOnly();
-    (remap as any).onObjectUpdate(({ object }: { object?: THREE.Object3D }) => object?.userData.voxelArenaPage?.map ?? map);
-    const base = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaBase ?? 0);
-    const runFaces = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaFaces ?? 0);
+    const base = new THREE.UniformNode<'uint', number>(0, 'uint').onObjectUpdate(({ object }) => object?.userData.voxelArenaBase ?? 0);
+    const runFaces = new THREE.UniformNode<'uint', number>(0, 'uint').onObjectUpdate(({ object }) => object?.userData.voxelArenaFaces ?? 0);
     const faceIndex = this.blockInstancing ? vertexIndex.div(uint(4)).add(instanceIndex.mul(uint(this.instanceFaces))) : vertexIndex.div(uint(4));
-    const boundedFace = this.blockInstancing ? uint(min(float(faceIndex), float(runFaces).sub(1))) : faceIndex;
+    const boundedFace = this.blockInstancing ? minUint(faceIndex, runFaces.sub(uint(1))) : faceIndex;
     const corner = vertexIndex.mod(uint(4));
-    const blockIndex = boundedFace.div(uint(BLOCK)).add(base).mul(this.compactMaps ? 1 : 2);
-    const block = remap.element(blockIndex);
-    const origin = this.compactMaps ? block.yzw : vec3(block.z, block.w, remap.element(blockIndex.add(1)).x);
-    const blockFaces = this.compactMaps ? float(uint(block.x).bitAnd(31)) : block.y;
-    const blockStart = this.compactMaps ? uint(block.x).shiftRight(5) : uint(block.x);
+    const { origin, start: blockStart, count: blockFaces, layer } = voxelMapNodes(map,
+      boundedFace.div(uint(BLOCK)).add(base), this.compactMaps);
     const local = boundedFace.mod(uint(BLOCK));
-    const valid = this.blockInstancing ? local.lessThan(uint(blockFaces)).and(faceIndex.lessThan(runFaces)) : local.lessThan(uint(blockFaces));
-    const face = blockStart.add(uint(min(float(local), float(blockFaces).sub(1))));
-    const record = records.element(face);
+    const inBlock = local.lessThan(blockFaces);
+    const valid = this.blockInstancing ? inBlock.and(faceIndex.lessThan(runFaces)) : inBlock;
+    const face = blockStart.add(minUint(local, blockFaces.sub(uint(1))));
+    // Share the two storage loads across position, normal, coverage, colour
+    // and emission. Three otherwise inlines them in each conditional branch.
+    const record = records.element(face).toVar();
     const surface = varying(uint(record.w).bitAnd(uint(0xffffff)).bitOr(uint(record.z).bitAnd(uint(0xff000000))));
     const mesh = this.make({ origin, baked,
       offset: vec3(float(uint(record.x).bitAnd(65535)), float(uint(record.x).shiftRight(16)), float(uint(record.y).bitAnd(65535))),
@@ -793,7 +864,7 @@ export class VoxelFaceArena {
       direction: float(uint(record.z).shiftRight(16).bitAnd(255)),
       emission: this.packedVaryings ? float(surface.shiftRight(24)) : varying(float(uint(record.z).shiftRight(24))),
       color: this.packedVaryings ? unpackColor(surface) : varying(unpackColor(uint(record.w))), valid,
-      bakeLayer: this.compactMaps ? float(0) : remap.element(blockIndex.add(1)).y,
+      bakeLayer: layer,
       bakeDescriptor: vec3(float(uint(record.w).bitAnd(255)), float(uint(record.w).shiftRight(8).bitAnd(255)), float(uint(record.w).shiftRight(16).bitAnd(255))),
       quad: vec2(float(corner.equal(1).or(corner.equal(2))), float(corner.greaterThanEqual(2))) });
     // Every page used to compile its own, textually identical program: an
@@ -802,7 +873,9 @@ export class VoxelFaceArena {
     // same layout then reuse one build and its pipelines.
     const program = mesh.userData.voxelArenaProgram;
     if (this.programSharing && typeof program === 'string') {
-      const key = `VoxelArena:${this.id}:${program}:${baked}:${capacity}:${this.blockInstancing}:${this.instanceFaces}:${this.compactMaps}:${this.packedVaryings}:`;
+      // Both WebGPU storage arrays are runtime-sized. Full and half pages
+      // use the same bindings and shader, including the 20-bit face address.
+      const key = `VoxelArena:${this.id}:${program}:${baked}:${this.blockInstancing}:${this.instanceFaces}:${map.itemSize}:${this.compactMaps}:${this.packedVaryings}:`;
       const opaque = mesh.userData.opaqueMaterial ?? mesh.material, masked = mesh.userData.maskedMaterial;
       opaque.customProgramCacheKey = () => `${key}opaque`;
       if (masked && masked !== opaque) masked.customProgramCacheKey = () => `${key}masked`;
@@ -813,11 +886,9 @@ export class VoxelFaceArena {
   private bindPage(mesh: VoxelFaceMesh, page: Page) {
     Object.defineProperty(mesh.userData, 'voxelArenaPage', { value: page, configurable: true, enumerable: false });
   }
-  private createPage(capacity: number, baked: boolean) {
+  private createPage(capacity: number, baked: boolean, natural: boolean) {
     const data = new THREE.StorageBufferAttribute(new Uint32Array(capacity * 4), 4);
-    // Address/count plus the original xyz origin fit in one vec4. Position
-    // arithmetic stays local offset + origin, including nonzero origin.y.
-    const map = this.createMap(capacity);
+    const map = this.createMap(capacity, natural);
     const mesh = this.createDrawingMesh(data, map, baked);
     mesh.geometry.setIndex(this.blockInstancing ? blockIndex(this.instanceFaces) : pageIndex(capacity));
     mesh.geometry.deleteAttribute('position'); mesh.geometry.deleteAttribute('normal');
@@ -851,8 +922,9 @@ export class VoxelFaceArena {
     const hasAttributes = attributes.every((a): a is THREE.BufferAttribute => !!a && a.count >= count);
     if (!hasAttributes && !prepacked) return null;
     const baked = this.unifiedBaked || (mesh.geometry.userData.voxelBakeLayer ?? 0) > 0;
-    const fits = (candidate: Page | undefined): candidate is Page =>
-      !!candidate && candidate.baked === baked && this.pages.includes(candidate)
+    const natural = !baked && isZoneOrigin(mesh.userData.voxelOrigin);
+    const fits = (candidate: Page) =>
+      candidate.baked === baked && (natural || candidate.map.itemSize !== 1)
       && candidate.free.some(range => range.count >= allocated);
     let page: Page | undefined;
     const tile = mesh.userData.voxelTile;
@@ -868,11 +940,21 @@ export class VoxelFaceArena {
         this.tilePages[(tx << 4) | ((tz + 1) & 15)],
       ];
       for (const candidate of candidates) {
-        if (fits(candidate)) { page = candidate; break; }
+        if (candidate && this.pages.includes(candidate) && fits(candidate)) { page = candidate; break; }
       }
     }
-    page ??= this.pages.find(p => p.baked === baked && p.free.some(range => range.count >= allocated));
-    if (!page) page = this.createPage(Math.max(this.pageFaces, allocated), baked);
+    page ??= this.pages.find(fits);
+    if (!page) {
+      let capacity = this.pageFaces;
+      if (natural && this.zoneMaps && capacity === 4 * PAGE_FACES) {
+        // Many Ultra rings just overflow the first 1M faces. Allocate the
+        // second million in two steps, saving 8.125 MiB of CPU and GPU
+        // storage on a short spill. Larger views resume full-page growth.
+        const reserved = this.pages.reduce((sum, p) => sum + (p.map.itemSize === 1 ? p.data.count : 0), 0);
+        if (reserved >= capacity && reserved < 2 * capacity) capacity /= 2;
+      }
+      page = this.createPage(Math.max(capacity, allocated), baked, natural);
+    }
     if (typeof tile === 'number' && tile >= 0 && tile < this.tilePages.length) this.tilePages[tile] = page;
     const index = page.free.findIndex(range => range.count >= allocated), range = page.free[index];
     const entry: Entry = { mesh, geometry: mesh.geometry, page, start: range.start, count, allocated, copied: 0,
@@ -960,6 +1042,7 @@ export class VoxelFaceArena {
   restoreSources() {
     for (const mesh of this.hidden) mesh.visible = true;
     this.hidden.length = 0;
+    this.hiddenInDrawOrder = false;
   }
   idle() { this.stats.copyFaces = this.stats.copyMs = this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0; }
   /** visibilityOnly skips source adoption and bookkeeping. It still validates
@@ -1086,6 +1169,10 @@ export class VoxelFaceArena {
     // A camera-only update changes block selection but keeps source visibility,
     // materials and page assignments. Reuse the previous ordered source list.
     const reuse = cameraOnly && this.visibilityDirty && this.previousGrouping === this.groupPageDraws;
+    // The ordered hidden array contains exactly the submitted sources when
+    // all active meshes were merged. Any unmerged draw is an ordering barrier.
+    const replay = reuse && this.hiddenInDrawOrder && this.hidden.length === this.drawing.length;
+    if (!replay && this.hidden.length) this.restoreSources();
     if (!reuse && this.updateDrawing(sources)) {
       for(const item of this.drawing) if('page' in item) {item.mesh.visible=false;this.hidden.push(item.mesh);}
       return;
@@ -1119,12 +1206,14 @@ export class VoxelFaceArena {
       this.groupedSources = sources; this.groupedKeys = sources.map(groupKey);
       this.groupedOrder = orderVoxelPages(sources, groupKey, mesh => mesh.userData.voxelTile);
     }
-    const drawSources = this.groupPageDraws ? this.groupedOrder : sources;
-    const ordered = this.groupPageDraws && drawSources.some(mesh => mesh.userData.voxelTile !== undefined);
+    const drawSources = replay ? this.hidden : this.groupPageDraws ? this.groupedOrder : sources;
+    const ordered = !replay && this.groupPageDraws && drawSources.some(mesh => mesh.userData.voxelTile !== undefined);
     for (let drawIndex = 0; drawIndex < drawSources.length; drawIndex++) {
-      const mesh = drawSources[drawIndex], drawOrder = ordered ? sources[0].id + drawIndex : mesh.id;
-      mesh.renderOrder = drawOrder;
-      if (!mesh.visible) continue;
+      const mesh = drawSources[drawIndex];
+      if (!replay) {
+        mesh.renderOrder = ordered ? sources[0].id + drawIndex : mesh.id;
+        if (!mesh.visible) continue;
+      }
       const entry = entryOf(mesh);
       if (!entry || entry.attributes || entry.prepacked) { lastPage = null; stream.push(mesh); continue; }
       const page = entry.page, at = blocks.get(page) ?? 0;
@@ -1135,7 +1224,7 @@ export class VoxelFaceArena {
       this.stats.outsideFaces += visible.outside; this.stats.coveredFaces += visible.covered;
       this.stats.occludedFaces += visible.occluded;
       this.stats.sourceDraws++;
-      mesh.visible = false; this.hidden.push(mesh);
+      if (!replay) { mesh.visible = false; this.hidden.push(mesh); }
       // An empty block list is no draw and must not split two otherwise
       // contiguous runs from the same page/material.
       if (!visible.blocks) continue;
@@ -1153,7 +1242,7 @@ export class VoxelFaceArena {
         run = page.runs[index]; runs.set(page, index + 1); active.add(run);
         stream.push(run, drawMaterial);
         run.material = drawMaterial;
-        run.userData.voxelArenaBase = at; run.renderOrder = drawOrder; run.visible = true;
+        run.userData.voxelArenaBase = at; run.renderOrder = mesh.renderOrder; run.visible = true;
         // Remember the old count before assembling this run.
         run.userData.voxelArenaOldCount = run.userData.voxelArenaFaces ?? 0; run.userData.voxelArenaFaces = 0;
         lastPage = page;
@@ -1165,7 +1254,7 @@ export class VoxelFaceArena {
       // hidden, another entry could have overwritten its old page location.
       if (!this.incrementalMapUploads || !uploaded || uploaded.map !== page.map
         || uploaded.start !== at || uploaded.revision !== visible.revision || uploaded.pass !== previousPass) {
-        const stride = this.mapStride, start = at * stride;
+        const stride = page.map.itemSize === 1 ? 1 : this.mapStride, start = at * stride;
         let from = 0, end = visible.blocks * stride;
         // Keep the equivalent single-span cost for this exact publication
         // schedule. Independent worker runs can group packets differently.
@@ -1197,6 +1286,7 @@ export class VoxelFaceArena {
       }
       run!.userData.voxelArenaFaces += (n - at) * BLOCK; blocks.set(page, n);
     }
+    this.hiddenInDrawOrder = true;
     this.hasMaskedDrawing = hasMasked;
     for (const page of [...this.pages]) {
       if (!page.entries.size) { this.disposePage(page); continue; }

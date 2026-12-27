@@ -4,6 +4,7 @@ import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, 
 import { makePalette } from './ColorPaletteMath.ts';
 import { interceptMethod } from './FrameDiagnostics.ts';
 import { VOXEL_FACE_BLOCK } from '@entropydrop/space-engine/render/VoxelFaceVisibility.ts';
+import { voxelMapNodes } from '@entropydrop/space-engine/render/VoxelFaceArena.ts';
 
 if (import.meta.hot) import.meta.hot.accept();
 export const COLOR_MODES = ['original', 'palette256', 'packed256', 'mono'] as const;
@@ -14,17 +15,16 @@ function compactMesh(arena: any, data: any, map: any, palette: any) {
   if (!arena.blockInstancing || arena.compactMaps) throw new Error('Expected production block instancing and original maps.');
   const records = storage(data, 'uint', data.count).toReadOnly();
   const colors = storage(palette, 'uint', 256).toReadOnly();
-  const remap = storage(map, 'vec4', map.count).toReadOnly();
   const base = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaBase ?? 0);
   const runFaces = uniform(uint(0)).onObjectUpdate(({ object }) => object?.userData.voxelArenaFaces ?? 0);
   const faceIndex = vertexIndex.div(uint(4)).add(instanceIndex.mul(uint(arena.instanceFaces)));
   const bounded = uint(min(float(faceIndex), float(runFaces).sub(1))), corner = vertexIndex.mod(uint(4));
-  const blockIndex = bounded.div(uint(VOXEL_FACE_BLOCK)).add(base).mul(2), block = remap.element(blockIndex);
+  const { origin, start, count } = voxelMapNodes(map, bounded.div(uint(VOXEL_FACE_BLOCK)).add(base));
   const local = bounded.mod(uint(VOXEL_FACE_BLOCK));
-  const valid = local.lessThan(uint(block.y)).and(faceIndex.lessThan(runFaces));
-  const face = uint(block.x).add(uint(min(float(local), block.y.sub(1)))).mul(3);
+  const valid = local.lessThan(count).and(faceIndex.lessThan(runFaces));
+  const face = start.add(valid.select(local, uint(0))).mul(3);
   const x = records.element(face), y = records.element(face.add(1)), z = records.element(face.add(2));
-  return arena.make({ origin: vec3(block.z, block.w, remap.element(blockIndex.add(1)).x),
+  return arena.make({ origin,
     offset: vec3(float(x.bitAnd(65535)), float(x.shiftRight(16)), float(y.bitAnd(65535))),
     span: vec2(float(y.shiftRight(16)), float(z.bitAnd(65535))),
     direction: float(z.shiftRight(16).bitAnd(7)), emission: float(z.shiftRight(19).bitAnd(1)),

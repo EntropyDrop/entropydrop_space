@@ -24,7 +24,8 @@ export const MAX_VOXEL_LOD_FACES = 4 * 1024 * 1024;
 export const VOXEL_GPU_BYTES_PER_FACE = 32;
 // Keep the historical 48-byte budget so the smaller block index buffers do not
 // silently select more faces. Actual settled storage is 16-byte records and
-// 2-byte maps per face plus 768 bytes of indices per page; slack/copies are extra.
+// one 4-byte map word per 16 faces (32 bytes for baked/foreign blocks)
+// plus 768 bytes of indices per page. Slack and copies are extra.
 export const VOXEL_RESIDENT_BYTES_PER_FACE = 48;
 export const voxelFaceBudget = (mib: number) => Math.floor(mib * 1024 * 1024 / VOXEL_RESIDENT_BYTES_PER_FACE);
 
@@ -58,11 +59,13 @@ export function createVoxelSurfaceMaterial(mask: THREE.DataTexture, coverage: TH
   const zoneOrigin = arena?.origin ?? uniform(new THREE.Vector3()).onObjectUpdate(({object}) => object?.userData.voxelOrigin ?? origin);
   setFlatViewOwner(result, zoneOrigin.add(vec3(256, 0, 256)));
   const flat = Fn(() => {
-    const p = surfaceUv.mul(span).mul(.125);
+    const p = surfaceUv.mul(span).mul(.125).toVar();
     return zoneOrigin.add((arena?.offset ?? attribute<'vec3'>('voxelOffset', 'vec3')).mul(.125)).add(
       dir.lessThan(2).select(vec3(0,p.x,p.y), dir.lessThan(4).select(vec3(p.y,0,p.x), vec3(p.x,p.y,0))));
-  })();
-  result.positionNode = arena ? arena.valid.select(flat, vec3(0)) : flat;
+  })().toVar();
+  // The arena clamps padded lanes to an in-bounds record. Collapse their
+  // triangles without splitting record loads across conditional scopes.
+  result.positionNode = arena ? flat.mul(float(arena.valid)) : flat;
   let surfaceColor: any = arena?.color ?? attribute<'vec3'>('color', 'vec3');
   if (bakedTexture) {
     const packed = arena?.bakeDescriptor ?? surfaceColor.mul(255).round();
@@ -139,7 +142,9 @@ const material = createVoxelSurfaceMaterial;
 export const VOXEL_PUBLICATION_BUDGET_MS = 1.25;
 export const VOXEL_PUBLICATION_BUDGET_BYTES = 1024 * 1024;
 const SOURCE_PART_BYTES = 256 * 1024;
-type RenderZone = { snapshot: SurfaceZoneSnapshot; token: number; readyMask: number; splitMask: number; batches: Map<number, SurfaceBatch> };
+type VoxelSource = Pick<SurfaceZoneSnapshot, 'zoneX' | 'zoneZ' | 'seed' | 'terrainGeneratorVersion'
+  | 'sourceTerrainRevision' | 'voxelMips'>;
+type RenderZone = { snapshot: VoxelSource; brickBounds?: Uint16Array; token: number; readyMask: number; splitMask: number; batches: Map<number, SurfaceBatch> };
 type SourceUpload = { zone: RenderZone; level: number; offset: number; started: boolean };
 type DrawState = { tight: THREE.Sphere; flatBounds: readonly number[]; looseFlatBounds: readonly number[];
   tileIndex: number; maskVersion: number; transitioning: boolean; inView: boolean; handoffMode: { value: number }; projection: WorldProjection };
@@ -220,8 +225,12 @@ export class DistantVoxelLayer {
   getZoneReadyMask(x: number, z: number): number { return this.zones.get(`${x},${z}`)?.readyMask ?? 0; }
   get hasPendingWork() { return this.active && !this.halted && this.zones.size > 0
     && (this.dirty || this.busy || !!this.packet || this.uploads.size > 0 || !!this.arena?.hasPendingWork || this.textureReconfigure || this.synchronousPending.size > 0); }
-  get hasPendingTransitions() { return this.active && [...this.zones.values()]
-    .some(zone => [...zone.batches.values()].some(batch => batch.transitioning)); }
+  get hasPendingTransitions() {
+    if (this.active) for (const zone of this.zones.values()) {
+      for (const batch of zone.batches.values()) if (batch.transitioning) return true;
+    }
+    return false;
+  }
   get preparationError(): string | null {
     return this.halted ? this.group.userData.voxelLodWorkStats.error || 'Distant voxel preparation failed.' : null;
   }
@@ -298,6 +307,7 @@ export class DistantVoxelLayer {
         mesh.userData.voxelArenaProgram = `${this.mask.id}:${baked?.id ?? 0}`;
         return mesh;
       }, this.arenaPageFaces, this.unifiedBakedArena);
+      this.arena.setZoneMapsEnabled(true);
       this.arena.setTorusBackfaceCullingEnabled(this.torusBackfaceCulling);
       this.arena.setFlatBlockCullingEnabled(this.flatBlockCulling);
       // Balanced motion guard + idle tightening: smooth progressive slicing on
@@ -468,22 +478,28 @@ export class DistantVoxelLayer {
     };
   }
 
-  install(snapshot: SurfaceZoneSnapshot) {
+  install(snapshot: SurfaceZoneSnapshot, brickBounds = snapshot.voxelSummary?.bounds) {
     const key = `${snapshot.zoneX},${snapshot.zoneZ}`, previous = this.zones.get(key);
     if (previous && snapshot.sourceTerrainRevision < previous.snapshot.sourceTerrainRevision) return;
-    const old = previous?.snapshot;
+    const old = previous?.snapshot, oldBounds = previous?.brickBounds;
     if (old && old.sourceTerrainRevision === snapshot.sourceTerrainRevision && old.seed === snapshot.seed
       && old.terrainGeneratorVersion === snapshot.terrainGeneratorVersion
       && old.voxelMips?.length === snapshot.voxelMips?.length
       && old.voxelMips!.every((mip, i) => mip.cellSize === snapshot.voxelMips![i].cellSize
-        && mip.faces === snapshot.voxelMips![i].faces)) return;
-    const zone: RenderZone = { snapshot, token: ++this.nextToken,
+        && mip.faces === snapshot.voxelMips![i].faces)
+      && (oldBounds === brickBounds || (oldBounds && brickBounds && oldBounds.length === brickBounds.length
+        && oldBounds.every((value, i) => value === brickBounds[i])))) return;
+    // Retain the immutable face levels and compact bounds. Release decoded
+    // height/colour arrays and any authored chunk snapshots.
+    const { zoneX, zoneZ, seed, terrainGeneratorVersion, sourceTerrainRevision, voxelMips } = snapshot;
+    const zone: RenderZone = { snapshot: { zoneX, zoneZ, seed, terrainGeneratorVersion, sourceTerrainRevision, voxelMips },
+      brickBounds, token: ++this.nextToken,
       readyMask: previous?.readyMask ?? 0, splitMask: previous?.splitMask ?? 0, batches: previous?.batches ?? new Map() };
     if (old && this.sharedSources.get(old.voxelMips!)?.key === key) this.sharedSources.delete(old.voxelMips!);
     this.zones.set(key, zone); this.dirty = this.cullDirty = true;
     if (this.planner) {
       for (const _ of this.planner.install({ key, x: snapshot.zoneX, z: snapshot.zoneZ,
-        token: zone.token, mips: snapshot.voxelMips! })) { /* Explicit headless reference path. */ }
+        token: zone.token, mips: snapshot.voxelMips!, brickBounds })) { /* Explicit headless reference path. */ }
       this.buildSynchronously();
     } else {
       this.uploads.set(key, { zone, level: 0, offset: 0, started: false });
@@ -732,16 +748,23 @@ export class DistantVoxelLayer {
       const [key, upload] = this.uploads.entries().next().value!;
       const { snapshot, token } = upload.zone, mips = snapshot.voxelMips!;
       if (!upload.started) {
+        // Aliases share immutable face grids, but height extrema belong to
+        // each individual snapshot even when the coarse faces are identical.
+        const { brickBounds } = upload.zone;
+        const bytes = brickBounds?.byteLength ?? 0;
+        if (sourceBytes + publicationBytes + bytes > VOXEL_PUBLICATION_BUDGET_BYTES) break;
+        sourceBytes += bytes;
         const shared = this.sharedSources.get(mips);
         if (shared) {
-          port.postMessage({ type: 'link', key, x: snapshot.zoneX, z: snapshot.zoneZ, token,
+          port.postMessage({ type: 'link', key, x: snapshot.zoneX, z: snapshot.zoneZ, token, brickBounds,
             sourceKey: shared.key, sourceToken: shared.token });
           this.sharedSources.set(mips, { key, token }); this.uploads.delete(key);
           this.hasWorkerSources = true; this.dirty = true; continue;
         }
-        port.postMessage({ type: 'begin', key, x: snapshot.zoneX, z: snapshot.zoneZ, token,
+        port.postMessage({ type: 'begin', key, x: snapshot.zoneX, z: snapshot.zoneZ, token, brickBounds,
           levels: mips.map(mip => ({ cellSize: mip.cellSize, length: mip.faces.length })) });
         upload.started = true;
+        if (sourceBytes + publicationBytes === VOXEL_PUBLICATION_BUDGET_BYTES) break;
       }
       if (upload.level >= mips.length) {
         port.postMessage({ type: 'end', key, token }); this.uploads.delete(key);
@@ -767,7 +790,7 @@ export class DistantVoxelLayer {
   }
 
   updateView(frustum: THREE.Frustum, camera: THREE.Vector3, focal: number, area: number, distance: number,
-    faceBudget = MAX_VOXEL_LOD_FACES) {
+    faceBudget = MAX_VOXEL_LOD_FACES, farDetail = false) {
     this.updateTexturePool();
     const projection = getWorldProjection();
     const window = getFlatViewWindow();
@@ -811,9 +834,10 @@ export class DistantVoxelLayer {
     const lodStep = this.fastMotionFrames >= 3 ? Math.min(64, Math.max(16, this.smoothedSpeed * 0.85)) : 8;
     const changed = !this.view.hasView || Math.hypot(camera.x - this.view.camera[0], camera.y - this.view.camera[1],
       camera.z - this.view.camera[2]) >= lodStep || Math.abs(focal / this.view.focal - 1) > .05
-      || area !== this.view.area || distance !== this.view.distance || faceBudget !== this.view.faceBudget;
+      || area !== this.view.area || distance !== this.view.distance || faceBudget !== this.view.faceBudget
+      || farDetail !== !!this.view.farDetail;
     if (changed) {
-      Object.assign(this.view, { camera: camera.toArray(), focal, area, distance, faceBudget, hasView: true });
+      Object.assign(this.view, { camera: camera.toArray(), focal, area, distance, faceBudget, farDetail, hasView: true });
       this.dirty = true;
     }
     if (this.planner && this.dirty) this.buildSynchronously();
@@ -824,11 +848,12 @@ export class DistantVoxelLayer {
     this.maskVersion = maskVersion;
     const maintenanceDue = !this.idleMaintenanceEnabled || batchNow >= this.nextBatchUpdate;
     const maintenanceWork = maskChanged || this.arenaDirty || this.membershipDirty || this.arena?.hasPendingWork || !!this.packet
-      || (this.idleMaintenanceEnabled ? maintenanceDue
-        : [...this.zones.values()].some(zone => [...zone.batches.values()].some(batch => batch.transitioning)));
+      || (this.idleMaintenanceEnabled ? maintenanceDue : this.hasPendingTransitions);
     const visitBatches = !this.idleMaintenanceEnabled || maintenanceWork || (cullChanged && !this.allBatchesUseArena);
     const arenaWork = visibilityChanged || maintenanceWork || (cullChanged && (!this.idleMaintenanceEnabled || !this.allBatchesUseArena));
-    if (arenaWork) this.arena?.restoreSources();
+    // A view-only refresh can replay the merged order with its source
+    // meshes still hidden. Restore before any batch changes visibility.
+    if (arenaWork && (visitBatches || !this.allBatchesUseArena || this.synchronousPending.size)) this.arena?.restoreSources();
     if (visitBatches) {
       const tileVersions = this.mask.userData.voxelTileVersionEpoch === maskVersion
         ? this.mask.userData.voxelTileVersions as Uint32Array | undefined

@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { Fn, If, Loop, Continue, Break, uv, texture, uniform, vec2, vec3, vec4, float, int, outputStruct, property,
+import { Fn, If, Loop, Break, uv, texture, textureLoad, uniform, vec2, vec3, vec4, ivec2, float, int, outputStruct, property,
   max, min, abs, dot, cross, mix, clamp, select, smoothstep, exp, exp2, log2, pow, sin, cos, sqrt, floor, fract, renderOutput } from 'three/tsl';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 import { BoundedBloom, EMISSIVE_BLOOM_STRENGTH, emissiveBloomColor, emissiveCoverage } from './EmissiveBloom.ts';
@@ -61,6 +61,9 @@ export class CinematicEffects {
     // bilinear filtering, unlike the depth-aware reconstruction of irradiance.
     this.secondaryTarget = new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false,
       count: rays ? 2 : 1, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    // Point reads for the bilateral filter use textureLoad. Far surfaces
+    // and sky can filter the shaft channel with one hardware bilinear tap.
+    if (!rays) this.secondaryTarget.texture.magFilter = this.secondaryTarget.texture.minFilter = THREE.LinearFilter;
     const indirect = rays ? property('vec4') : null;
     if (rays) {
       const shaft = this.secondaryTarget.textures[1];
@@ -74,7 +77,6 @@ export class CinematicEffects {
     this.secondaryTarget.texture.name = 'Space.Ultra.Secondary';
     this.displayTarget.texture.name = 'Space.Ultra.Display';
     const colorAt = (point: any) => texture(this.sceneTarget.texture, point);
-    const depthAt = (point: any) => texture(this.sceneTarget.depthTexture!, point).r;
     // Depth is point-sampled, so positions are reconstructed per depth texel.
     // The half-resolution AO pass sits exactly on full-resolution texel
     // borders: offsetting its UV by one texel let float rounding pick the same
@@ -82,36 +84,49 @@ export class CinematicEffects {
     // normal and false occlusion in a three-row cycle (stripes on flat roofs
     // and ground). Neighbours are therefore taken as integer texel offsets.
     const texelOf = (point: any) => clamp(floor(point.mul(this.resolution)), vec2(0), this.resolution.sub(1));
-    const positionAtTexel = (texelIndex: any) => {
+    const depthAtTexel = (index: any) => textureLoad(this.sceneTarget.depthTexture!, ivec2(index.x, index.y)).r;
+    const positionAtTexel = (texelIndex: any, depth = depthAtTexel(texelIndex)) => {
       const point = texelIndex.add(.5).div(this.resolution);
       // Texture UV is top-left in WebGPU; the camera projection's Y points up.
-      const clip = vec4(point.x.mul(2).sub(1), point.y.mul(-2).add(1), depthAt(point), 1);
+      const clip = vec4(point.x.mul(2).sub(1), point.y.mul(-2).add(1), depth, 1);
       const p = this.inverseProjection.mul(clip);
       return p.xyz.div(p.w);
     };
-    const positionAt = (point: any) => positionAtTexel(texelOf(point));
+    const surfaceAtPixel = () => {
+      const texel = texelOf(uv()).toVar(), depth = depthAtTexel(texel).toVar();
+      return { texel, depth, position: positionAtTexel(texel, depth).toVar() };
+    };
     const inBounds = (point: any) => point.x.greaterThanEqual(0).and(point.y.greaterThanEqual(0))
       .and(point.x.lessThanEqual(1)).and(point.y.lessThanEqual(1));
-    const contact = (center: any) => Fn(() => {
+    const contact = (center: any, centerTexel: any) => Fn(() => {
       const result = float(1).toVar();
       If(center.z.negate().greaterThanEqual(.8).and(center.z.negate().lessThanEqual(180)), () => {
-        const texel = vec2(1).div(this.resolution), centerTexel = texelOf(uv());
+        const texel = vec2(1).div(this.resolution).toVar();
         const neighbor = (offset: any) => positionAtTexel(clamp(centerTexel.add(offset), vec2(0), this.resolution.sub(1)));
         const l = neighbor(vec2(-1,0)), r = neighbor(vec2(1,0));
         const b = neighbor(vec2(0,1)), t = neighbor(vec2(0,-1));
         const dx = abs(l.z.sub(center.z)).lessThan(abs(r.z.sub(center.z))).select(center.sub(l),r.sub(center));
         const dy = abs(b.z.sub(center.z)).lessThan(abs(t.z.sub(center.z))).select(center.sub(b),t.sub(center));
-        const normal = cross(dx,dy).add(vec3(0,0,.0000001)).normalize();
+        // Pin the four depth reads and tangent reconstruction outside the
+        // 12-tap loop. TSL otherwise emits them inside every accepted tap.
+        const normal = cross(dx,dy).add(vec3(0,0,.0000001)).normalize().toVar();
         if (rays && indirect) indirect.assign(rays.indirect(center, normal));
-        const pixels = clamp(float(1.3).mul(this.resolution.y).div(center.z.negate().mul(vec4(this.inverseProjection.element(int(1))).y).mul(2)),2,72);
+        const pixels = clamp(float(1.3).mul(this.resolution.y).div(center.z.negate().mul(vec4(this.inverseProjection.element(int(1))).y).mul(2)),2,72).toVar();
         const occlusion = float(0).toVar();
         const jitter = fract(fract(dot(floor(uv().mul(this.secondaryResolution)), vec2(.06711056, .00583715))).mul(52.9829189));
-        const angleOffset = jitter.mul(6.2831853);
+        const angleOffset = jitter.mul(6.2831853).toVar();
+        // A fixed golden-angle rotation advances the same 12 disk taps.
+        // Evaluate sin/cos once per pixel and keep the direction in registers.
+        const direction = vec2(cos(angleOffset), sin(angleOffset)).toVar();
+        const angle = 2.399963;
         Loop(12, ({i}) => {
-          const angle = float(i).mul(2.399963).add(angleOffset), ring = sqrt(float(i).add(.5).div(12));
-          const sampleUv = uv().add(vec2(cos(angle),sin(angle)).mul(ring).mul(pixels).mul(texel));
-          If(inBounds(sampleUv).and(depthAt(sampleUv).lessThan(.999999)), () => {
-            const p = positionAt(sampleUv), delta = p.sub(center), distance = delta.length();
+          const ring = sqrt(float(i).add(.5).div(12));
+          const sampleUv = uv().add(direction.mul(ring).mul(pixels).mul(texel)).toVar();
+          direction.assign(direction.mul(Math.cos(angle))
+            .add(vec2(direction.y.negate(), direction.x).mul(Math.sin(angle))));
+          const sampleTexel = texelOf(sampleUv).toVar(), sampleDepth = depthAtTexel(sampleTexel).toVar();
+          If(inBounds(sampleUv).and(sampleDepth.lessThan(.999999)), () => {
+            const p = positionAtTexel(sampleTexel, sampleDepth), delta = p.sub(center), distance = delta.length();
             If(p.z.negate().greaterThanEqual(.8), () => {
               occlusion.addAssign(max(dot(normal,delta.div(max(distance,.0001))).sub(.2),0)
                 .mul(smoothstep(.15,1.3,distance).oneMinus()));
@@ -126,14 +141,16 @@ export class CinematicEffects {
       const illumination = float(0).toVar();
       If(this.sunVisibility.greaterThan(0), () => {
         const jitter = fract(fract(dot(floor(uv().mul(this.secondaryResolution)), vec2(.06711056, .00583715))).mul(52.9829189));
-        const step = this.sunUv.sub(uv()).mul(.94/12), p = uv().add(step.mul(jitter)).toVar(), decay = float(1).toVar();
+        const step = this.sunUv.sub(uv()).mul(.94/12).toVar(), p = uv().add(step.mul(jitter)).toVar(), decay = float(1).toVar();
         Loop(12, () => {
           p.addAssign(step);
           If(inBounds(p), () => {
-            const sky = depthAt(p).greaterThanEqual(.999999).select(1,0);
-            const proximity = max(p.sub(this.sunUv).mul(vec2(this.resolution.x.div(this.resolution.y),1)).length().div(.85).oneMinus(),0);
-            const transmission = smoothstep(.3,1.4,dot(colorAt(p).rgb,vec3(.2126,.7152,.0722)));
-            illumination.addAssign(sky.mul(proximity).mul(proximity).mul(decay).mul(transmission));
+            If(depthAtTexel(texelOf(p)).greaterThanEqual(.999999), () => {
+              const proximity = max(p.sub(this.sunUv).mul(vec2(this.resolution.x.div(this.resolution.y),1)).length().div(.85).oneMinus(),0);
+              const skyColor = (colorAt(p).level(float(0)) as any).rgb;
+              const transmission = smoothstep(.3,1.4,dot(skyColor,vec3(.2126,.7152,.0722)));
+              illumination.addAssign(proximity.mul(proximity).mul(decay).mul(transmission));
+            });
           });
           decay.mulAssign(.931225);
         });
@@ -142,26 +159,36 @@ export class CinematicEffects {
     })();
     const secondary = Fn(() => {
       if (indirect) indirect.assign(vec4(0));
-      const p = positionAt(uv());
-      const ao = depthAt(uv()).lessThan(.999999).select(contact(p),1).toVar();
+      const { position: p, depth: sceneDepth, texel } = surfaceAtPixel();
+      const ao = sceneDepth.lessThan(.999999).select(contact(p, texel),1).toVar();
       const depth = log2(max(p.z.negate(),0).add(1));
       if (indirect) return vec4(indirect.rgb.add(ao.mul(indirect.a.oneMinus())),depth);
       return vec4(ao,shafts,depth,1);
     })();
     this.secondary = fullscreen(rays ? outputStruct(secondary, shafts) : secondary, 'Space.Ultra.Secondary');
-    const secondaryAt = (position: any) => Fn(() => {
-      const grid = uv().mul(this.secondaryResolution).sub(.5), base = floor(grid), fraction = fract(grid);
-      const depth = log2(max(position.z.negate(),0).add(1));
+    const secondaryAt = (position: any, litSurface: any) => Fn(() => {
       const ambient = vec3(0).toVar(), weight = float(0).toVar(), shaft = float(0).toVar();
-      for(let y=0;y<2;y++) for(let x=0;x<2;x++) {
-        const offset = vec2(x,y), sampleUv = base.add(offset).add(.5).div(this.secondaryResolution);
-        const effect = texture(this.secondaryTarget.texture,sampleUv);
-        const blend = fraction.oneMinus().mul(offset.oneMinus()).add(fraction.mul(offset)), spatial = blend.x.mul(blend.y);
-        const bilateral = spatial.mul(exp2(abs((rays ? effect.a : effect.b).sub(depth)).mul(-128)));
-        ambient.addAssign((rays ? effect.rgb : effect.rrr).mul(bilateral));
-        weight.addAssign(bilateral);
-        if (!rays) shaft.addAssign(effect.g.mul(spatial));
-      }
+      // Only depths <= 180 m can carry non-neutral AO/indirect light.
+      // Beyond 512 m their bilateral weights are below 2^-190 (zero in
+      // f32). Sky and distant surfaces still receive unattenuated shafts.
+      const needsAmbient = litSurface.and(position.z.negate().lessThanEqual(512));
+      If(needsAmbient, () => {
+        const grid = uv().mul(this.secondaryResolution).sub(.5), base = floor(grid), fraction = fract(grid);
+        const depth = log2(max(position.z.negate(),0).add(1));
+        for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+          const offset = vec2(x,y);
+          const sample = clamp(base.add(offset), vec2(0), this.secondaryResolution.sub(1));
+          const effect = textureLoad(this.secondaryTarget.texture, ivec2(sample.x, sample.y));
+          const blend = fraction.oneMinus().mul(offset.oneMinus()).add(fraction.mul(offset)), spatial = blend.x.mul(blend.y);
+          const bilateral = spatial.mul(exp2(abs((rays ? effect.a : effect.b).sub(depth)).mul(-128)));
+          ambient.addAssign((rays ? effect.rgb : effect.rrr).mul(bilateral));
+          weight.addAssign(bilateral);
+          if (!rays) shaft.addAssign(effect.g.mul(spatial));
+        }
+      });
+      if (!rays) If(needsAmbient.not().and(this.sunVisibility.greaterThan(0)), () => {
+        shaft.assign((texture(this.secondaryTarget.texture, uv()).level(float(0)) as any).g);
+      });
       if (rays) If(this.sunVisibility.greaterThan(0), () => {
         shaft.assign(texture(this.secondaryTarget.textures[1],uv()).r);
       });
@@ -169,8 +196,10 @@ export class CinematicEffects {
     })();
     this.atmosphere = fullscreen(Fn(() => {
       const scene = colorAt(uv()), coverage = clamp(scene.a.sub(1),0,1);
+      const surface = surfaceAtPixel(), p = surface.position;
       const color = applyVoxelMetalSSR({
         scene,
+        surface,
         sceneTexture: this.sceneTarget.texture,
         depthTexture: this.sceneTarget.depthTexture!,
         resolution: this.resolution,
@@ -178,9 +207,11 @@ export class CinematicEffects {
         inverseProjection: this.inverseProjection,
         rayTracing: rays,
       }).toVar();
-      const p = positionAt(uv()).toVar(), ray = this.cameraWorld.mul(vec4(p,0)).xyz.normalize();
-      const effects = secondaryAt(p);
-      If(depthAt(uv()).lessThan(.999999).and(p.z.negate().greaterThan(.8)), () => {
+      const ray = this.cameraWorld.mul(vec4(p,0)).xyz.normalize();
+      // Reuse one depth-aware reconstruction for shading and shafts.
+      const litSurface = surface.depth.lessThan(.999999).and(p.z.negate().greaterThan(.8)).toVar();
+      const effects = secondaryAt(p, litSurface).toVar();
+      If(litSurface, () => {
         const world = this.cameraWorld.mul(vec4(p,1)).xyz;
         if (this.casting) color.assign(this.casting.shade(color, scene.a, world, ray, this.sunDirection, p.length()));
         color.mulAssign(mix(effects.rgb,vec3(1),coverage));
@@ -196,7 +227,9 @@ export class CinematicEffects {
       const luminance = dot(color,vec3(.2126,.7152,.0722)).toVar();
       color.assign(mix(vec3(luminance),color,this.saturation));
       color.mulAssign(mix(vec3(.91,.97,1.06),vec3(1.035,1.015,.96),smoothstep(.05,.9,luminance)));
-      If(p.z.negate().greaterThan(.8), () => { color.addAssign(vec3(1,.72,.38).mul(effects.w).mul(coverage.oneMinus())); });
+      If(p.z.negate().greaterThan(.8).and(this.sunVisibility.greaterThan(0)), () => {
+        color.addAssign(vec3(1,.72,.38).mul(effects.w).mul(coverage.oneMinus()));
+      });
       return vec4(max(color,vec3(0)),1);
     })(), 'Space.Ultra.Atmosphere');
     const scene = colorAt(uv()), atmosphere = texture(this.atmosphereTarget.texture);

@@ -39,6 +39,104 @@ function updates(planner: VoxelLodPlanner, fixedCellSize?: number) {
   return [...planner.build({ ...view, fixedCellSize }, true)].filter((t): t is VoxelLodUpdate => !!t);
 }
 
+test('far detail refines coarse bricks before the normal boundary and yields first to the face budget', () => {
+  const planner = prepare([mip(8, 4, 1), mip(16, 1, 1), mip(32, 1, 1)]);
+  const select = (farDetail: boolean, faceBudget = 4, fixedCellSize?: number) => {
+    const stream = planner.build({ ...view, camera: [-198, 32, 32], farDetail, faceBudget, fixedCellSize }, true);
+    let step = stream.next(), published = 0;
+    while (!step.done) {
+      if (step.value) published++;
+      step = stream.next();
+    }
+    assert.equal(step.value.effectiveAreaPx2, view.area);
+    return [step.value.faces, published];
+  };
+  assert.deepEqual(select(false), [1, 16]);
+  assert.deepEqual(select(true), [4, 1]);
+  assert.deepEqual(select(true), [4, 0]);
+  assert.deepEqual(select(true, 1), [1, 1], 'drop bonus, not base quality');
+  assert.deepEqual(select(true, 1), [1, 0]);
+  assert.deepEqual(select(true), [4, 1]);
+  assert.deepEqual(select(false), [1, 1], 'switching quality without moving resets the extension');
+  assert.deepEqual(select(true, 4, 16), [1, 0]);
+  assert.throws(() => select(true, 1, 8), /Fixed LOD reference exceeds face budget/);
+});
+
+test('a partial budget cut keeps the closest far upgrade without a second publication', () => {
+  const planner = prepare([mip(8, 4, 2), mip(16, 1, 2), mip(32, 1, 2)]);
+  const select = (faceBudget: number) => {
+    const stream = planner.build({ ...view, camera: [-191, 32, 32], farDetail: true, faceBudget }, true);
+    let step = stream.next(), publications = 0;
+    while (!step.done) {
+      if (step.value) publications++;
+      step = stream.next();
+    }
+    const sizes = [...planner['zones'].get('0,0')!.bricks.values()].map(b => b.size);
+    return [step.value.faces, publications, ...sizes];
+  };
+  assert.deepEqual(select(8), [8, 16, 8, 8]);
+  assert.deepEqual(select(5), [5, 1, 8, 16]);
+  assert.deepEqual(select(5), [5, 0, 8, 16]);
+  assert.deepEqual(select(8), [8, 1, 8, 8]);
+});
+
+test('direction grouping preserves every sparse face and its order within the same orientation', () => {
+  const level = mip(8, 48, 2), data = new DataView(level.faces.buffer);
+  for (let i = 0; i < 96; i++) {
+    const at = i * 16;
+    data.setUint16(at, (8 + i % 48) * 8, true);
+    data.setUint16(at + 4, (8 + Math.floor(i / 48) * 64) * 8, true);
+    level.faces[at + 10] = Math.floor(i % 48 / 8);
+  }
+  const planner = prepare([level]), tile = updates(planner, 8)[0];
+  assert.ok('parts' in tile);
+  const part = tile.parts[0];
+  const reference = [...planner.build({ ...view, fixedCellSize: 8 })].find(t => !!t)!;
+  const order = Array.from(reference.direction.keys()).sort((a, b) => reference.direction[a] - reference.direction[b]);
+  const attrs = unpackVoxelAttributes(part.arenaRecords, part.count);
+  assert.equal(part.count, 96);
+  for (const [i, original] of order.entries()) {
+    assert.equal(attrs.voxelDirection.getX(i), Math.floor(i / 16));
+    assert.equal(attrs.voxelEmission.getX(i), reference.emission[original]);
+    assert.deepEqual(Array.from(attrs.voxelOffset.array.slice(3*i, 3*i+3)), Array.from(reference.offset.slice(3*original, 3*original+3)));
+    assert.deepEqual(Array.from(attrs.color.array.slice(4*i, 4*i+3)), Array.from(reference.color.slice(3*original, 3*original+3)));
+  }
+  for (let i = 7; i < part.visibility.length; i += 12) assert.ok(part.visibility[i] < .001, 'tight flat cone');
+});
+
+test('a short run cannot mix orientations in the next full block or lose a tail face', () => {
+  // 19 faces per direction. Six pure blocks followed by 18 interleaved faces.
+  const level = mip(4, 57, 2), data = new DataView(level.faces.buffer);
+  for (let i = 0; i < 114; i++) {
+    data.setUint16(i * 16, (4 + i % 32) * 8, true);
+    data.setUint16(i * 16 + 4, (4 + Math.floor(i / 57) * 64) * 8, true);
+    level.faces[i * 16 + 10] = i % 6;
+    level.faces[i * 16 + 11] = i;
+  }
+  const tile = updates(prepare([level]), 4)[0];
+  assert.ok('parts' in tile);
+  const part = tile.parts[0], attributes = unpackVoxelAttributes(part.arenaRecords, part.count);
+  assert.equal(part.count, 114);
+  for (let i = 0; i < part.count; i++) {
+    const original = i < 96 ? Math.floor(i / 16) + (i % 16) * 6 : i;
+    assert.equal(attributes.voxelDirection.getX(i), original % 6);
+    assert.equal(attributes.voxelEmission.getX(i), original);
+  }
+});
+
+test('Ultra only republishes a changed column of a medium-density tile', () => {
+  const planner = prepare([mip(4, 760), mip(8, 400)]);
+  const render = (x: number) => [...planner.build({ ...view, farDetail: true, camera: [x, 32, 32] }, true)]
+    .filter((t): t is VoxelLodUpdate => !!t);
+  const first = render(64)[0];
+  assert.ok('parts' in first && first.split);
+  assert.equal(first.count, 3040);
+  const next = render(-55)[0];
+  assert.ok(next && 'parts' in next && next.split);
+  assert.equal(next.count, 400);
+  assert.equal(render(-55).length, 0);
+});
+
 test('packed worker deltas cover changed columns, preserve empty replacements and use hysteresis', () => {
   const planner = prepare();
   const first = updates(planner, 1);
