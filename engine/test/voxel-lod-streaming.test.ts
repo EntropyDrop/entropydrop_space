@@ -352,6 +352,38 @@ test('source transfers are bounded per frame and identical immutable sources do 
   } finally { layer.dispose(); handoff.texture.dispose(); }
 });
 
+test('copying LOD ports reuse full packets without detaching or cloning neighboring source bytes', () => {
+  const handoff = new TerrainHandoff(), snapshot = source(1, 128, 60001);
+  const mip = snapshot.voxelMips![0];
+  const original = mip.faces.slice(), backing = new Uint8Array(original.length + 32);
+  backing.fill(234); backing.set(original, 16);
+  mip.faces = backing.subarray(16, 16 + original.length);
+  const received = new Uint8Array(original.length), fullPackets = new Set<ArrayBufferLike>();
+  let complete = false, sent = 0;
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => ({
+    copiesSourceParts: true, onmessage: null, onerror: null, terminate() {},
+    postMessage(message, transfer = []) {
+      if (message.type === 'end') complete = true;
+      if (message.type !== 'part') return;
+      assert.equal(message.bytes.byteLength, message.bytes.buffer.byteLength);
+      if (message.bytes.length === 256 * 1024) fullPackets.add(message.bytes.buffer);
+      const copy = structuredClone(message, { transfer });
+      if (!copy.level) { received.set(copy.bytes, copy.offset); sent += copy.bytes.length; }
+    },
+  }) });
+  try {
+    layer.install(snapshot);
+    for (let i = 0; i < 50 && !complete; i++) tick(layer);
+    assert.ok(complete);
+    assert.equal(fullPackets.size, 1);
+    assert.equal(sent, original.length);
+    assert.deepEqual(received, original);
+    assert.deepEqual(mip.faces, original);
+    assert.equal(backing[0], 234);
+    assert.equal(backing.at(-1), 234);
+  } finally { layer.dispose(); handoff.texture.dispose(); }
+});
+
 test('prepared publication adopts arrays and never hides an unbudgeted third generation', () => {
   const root = new THREE.Group();
   const batch = new SurfaceBatch(root, 'prepared', new THREE.Sphere(), () =>

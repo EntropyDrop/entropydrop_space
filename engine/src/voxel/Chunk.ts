@@ -14,6 +14,7 @@ export interface ChunkWorld {
 export const CHUNK_SIZE_X = 16;
 export const CHUNK_SIZE_Y = 256;
 export const CHUNK_SIZE_Z = 16;
+const CHUNK_VOLUME = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z;
 
 export class Chunk {
   cx: number;
@@ -39,16 +40,18 @@ export class Chunk {
   private maxOccupiedY: number;
   private occupiedYBoundsDirty: boolean;
 
-  constructor(cx: number, cz: number, world: ChunkWorld | null) {
+  constructor(cx: number, cz: number, world: ChunkWorld | null, storage?: Pick<Chunk, 'blocks' | 'colors' | 'materials'>) {
     this.cx = cx;
     this.cz = cz;
     this.world = world;
 
-    // 1D Uint8Array for performance & compactness
-    this.blocks = new Uint8Array(CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z);
-    this.colors = new Uint32Array(CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z);
-    this.colors.fill(DEFAULT_BLOCK_COLOR);
-    this.materials = new Uint8Array(CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z);
+    // Adopt transferred arrays without allocating and immediately discarding
+    // another 384 KiB of backing storage on either side of the worker.
+    if (storage && (storage.blocks.length !== CHUNK_VOLUME || storage.colors.length !== CHUNK_VOLUME
+      || storage.materials.length !== CHUNK_VOLUME)) throw new RangeError('Invalid chunk storage');
+    this.blocks = storage?.blocks ?? new Uint8Array(CHUNK_VOLUME);
+    this.colors = storage?.colors ?? new Uint32Array(CHUNK_VOLUME).fill(DEFAULT_BLOCK_COLOR);
+    this.materials = storage?.materials ?? new Uint8Array(CHUNK_VOLUME);
     this.terrainDetails = new Uint32Array(0);
     this.mesh = null;
     this.isDirty = true;

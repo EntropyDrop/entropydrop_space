@@ -8,7 +8,7 @@ import type {
 } from './SpaceSurfaceSnapshot.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { selectSurfaceLevels } from './SurfaceRefinement.ts';
-import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
+import { SurfaceCacheWrites, readSurfaceBytes, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 import { parseSurfaceZoneSnapshot } from './SurfaceSnapshotCodec.ts';
 import { parseLocalSurfaceZone } from './SurfaceSnapshotWorkerClient.ts';
 import type {
@@ -150,11 +150,14 @@ export function createLocalDistantTerrainRemote(
   const manifestKey = JSON.stringify(generatorVersion === TERRAIN_GENERATOR_ASTRA
     ? ['local-distant-v7', seed, generatorVersion, ASTRA_LAYOUT_REVISION]
     : ['local-distant-v7', seed, generatorVersion]);
-  const cacheWrites = new SurfaceCacheWrites((digest, bytes) => byteCache.put(digest, bytes));
+  const cacheWrites = new SurfaceCacheWrites<SurfaceBytes>(async (digest, bytes) => {
+    if (!(bytes instanceof Uint8Array) && byteCache.putBlob) return byteCache.putBlob(digest, bytes);
+    return byteCache.put(digest, await readSurfaceBytes(bytes));
+  });
   const readyZones = new Map<string, LocalZoneIndexEntry>();
   const installed = new Map<string, { digest: string; sampleSize: number }>();
   const overviews = new Map<string, { digest: string; zone: SurfaceZoneSnapshot }>();
-  const recentRaw = new Map<string, Map<string, Uint8Array>>();
+  const recentRaw = new Map<string, Map<string, SurfaceBytes>>();
   // A cold survey needs four zones before the first draw. Hold those exact
   // buffers across worker completions even when IndexedDB writes are slow.
   const entryZones = new Set<string>();
@@ -206,7 +209,7 @@ export function createLocalDistantTerrainRemote(
     }
   }
 
-  function rememberRecentZone(key: string, levels: Map<string, Uint8Array>) {
+  function rememberRecentZone(key: string, levels: Map<string, SurfaceBytes>) {
     recentRaw.delete(key);
     recentRaw.set(key, levels);
     trimRecentZones();
@@ -320,11 +323,11 @@ export function createLocalDistantTerrainRemote(
           failures.delete(key);
           const sorted = [...data.levels].sort((a, b) => a.sampleSize - b.sampleSize);
           const finest = sorted[0];
-          const recentMap = new Map<string, Uint8Array>();
+          const recentMap = new Map<string, SurfaceBytes>();
           // Persist coarse-to-fine so the tiny 64m overview is durable first.
           const writePromises = [...sorted].reverse().map(level => {
             recentMap.set(level.digest, level.bytes);
-            if (level.sampleSize === 64) {
+            if (level.sampleSize === 64 && level.bytes instanceof Uint8Array) {
               try {
                 overviews.set(key, {
                   digest: level.digest,
@@ -400,7 +403,7 @@ export function createLocalDistantTerrainRemote(
     }
     const recentBytes = recentRaw.get(key)?.get(level.digest);
     const bytes = recentBytes ?? await byteCache.get(level.digest).catch(() => undefined);
-    if (!bytes || bytes.byteLength !== level.byte_length) return null;
+    if (!bytes || surfaceByteLength(bytes) !== level.byte_length) return null;
     try {
       const parsed = await parseLocalSurfaceZone(bytes);
       if (parsed.seed !== seed || parsed.terrainGeneratorVersion !== generatorVersion) return null;

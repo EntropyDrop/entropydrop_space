@@ -190,6 +190,7 @@ export class DistantVoxelLayer {
   private readonly synchronous: boolean;
   private readonly planner: VoxelLodPlanner | null;
   private port: VoxelLodPort | null = null;
+  private sourceScratch?: Uint8Array<ArrayBuffer>;
   private fallback = false;
   private halted = false;
   private active = true;
@@ -752,8 +753,8 @@ export class DistantVoxelLayer {
         const id = this.packet.id; this.packet = null; port.postMessage({ type: 'ack', id });
       }
     }
-    // Clone retained source bytes in small transferable pieces, never clone an
-    // entire dense snapshot in postMessage or detach another consumer's data.
+    // Keep both backing storage and the synchronous copy bounded. Posting a
+    // subarray would also clone the rest of its (possibly multi-MiB) buffer.
     while (this.uploads.size && performance.now() < deadline
       && sourceBytes < 512 * 1024 && sourceBytes + publicationBytes < VOXEL_PUBLICATION_BUDGET_BYTES) {
       const [key, upload] = this.uploads.entries().next().value!;
@@ -785,8 +786,17 @@ export class DistantVoxelLayer {
       const mip = mips[upload.level];
       const count = Math.min(SOURCE_PART_BYTES, mip.faces.length - upload.offset,
         VOXEL_PUBLICATION_BUDGET_BYTES - sourceBytes - publicationBytes);
-      const bytes = mip.faces.slice(upload.offset, upload.offset + count);
-      port.postMessage({ type: 'part', key, token, level: upload.level, offset: upload.offset, bytes }, [bytes.buffer]);
+      const offset = upload.offset;
+      if (port.copiesSourceParts && count === SOURCE_PART_BYTES) {
+        const bytes = this.sourceScratch ??= new Uint8Array(SOURCE_PART_BYTES);
+        bytes.set(mip.faces.subarray(offset, offset + count));
+        port.postMessage({ type: 'part', key, token, level: upload.level, offset, bytes });
+      } else if (port.copiesSourceParts && count === mip.faces.buffer.byteLength && mip.faces.buffer instanceof ArrayBuffer) {
+        port.postMessage({ type: 'part', key, token, level: upload.level, offset, bytes: mip.faces });
+      } else {
+        const bytes = mip.faces.slice(offset, offset + count);
+        port.postMessage({ type: 'part', key, token, level: upload.level, offset, bytes }, [bytes.buffer]);
+      }
       // A real worker detaches bytes during postMessage; retain the pre-transfer count.
       sourceBytes += count; upload.offset += count;
       if (upload.offset === mip.faces.length) { upload.level++; upload.offset = 0; }

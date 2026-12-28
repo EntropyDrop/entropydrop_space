@@ -11,8 +11,11 @@ export function orderVoxelPages<T>(sources: readonly T[], page: (source: T) => o
   tile: (source: T) => number | undefined): T[] {
   const total = sources.length, result: T[] = [];
   if (tiles.length < total) {
-    tiles = new Int32Array(total); dependencies = new Uint16Array(total);
-    parents = new Int32Array(total * 9); offsets = new Int32Array(total + 1); children = new Int32Array(total * 9);
+    // Source tiles often arrive one at a time during flight. Grow the scratch
+    // as a unit instead of replacing all five arrays on every new high-water mark.
+    const capacity = Math.max(total, tiles.length + Math.ceil(tiles.length / 2), 64);
+    tiles = new Int32Array(capacity); dependencies = new Uint16Array(capacity);
+    parents = new Int32Array(capacity * 9); offsets = new Int32Array(capacity + 1); children = new Int32Array(capacity * 9);
   }
   for (let i = 0; i < total; i++) tiles[i] = tile(sources[i]) ?? -1;
   let begin = 0;

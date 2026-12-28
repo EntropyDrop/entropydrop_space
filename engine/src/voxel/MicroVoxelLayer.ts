@@ -1,5 +1,5 @@
 import { createVoxelTranslucentMaterial } from '../render/VoxelTranslucency.ts';
-import { alignedVertexAttribute } from '../render/NodeMaterials.ts';
+import { MicroPartitionDraw, partitionMesh, type MicroBatchPart } from '../render/MicroPartitionDraw.ts';
 import { CollisionBoxIndex, mergeCollisionCells, type CollisionBounds } from '../physics/CollisionGeometry.ts';
 import * as THREE from 'three/webgpu';
 import { getTerrainKernels } from '../wasm/TerrainKernels.ts';
@@ -17,10 +17,9 @@ import {
 } from './VoxelMaterials.ts';
 import { createVoxelEmissiveMaterial } from '../render/VoxelEmission.ts';
 import { createVoxelSolidMaterial } from '../render/VoxelMetal.ts';
-import type { MicroMeshResult, MicroMeshSnapshot } from './MicroMeshSnapshot.ts';
+import type { MicroMeshRequest, MicroMeshResult } from './MicroMeshSnapshot.ts';
+import { MicroMeshCache, type MicroMeshCandidate } from './MicroMeshCache.ts';
 import {
-  computeChunkBentSphere,
-  getWorldProjectionRevision,
   TORUS_SIZE_X,
   TORUS_SIZE_Z,
   unwrapPeriodicNear,
@@ -28,16 +27,12 @@ import {
   wrapMicroZ
 } from '../torus/TorusWorld.ts';
 
-import { MICRO_DIVISIONS, MICRO_SIZE } from './MicroGrid.ts';
+import { MICRO_DIVISIONS, MICRO_MESH_CHUNK_SIZE, MICRO_SIZE } from './MicroGrid.ts';
 import { GeneratedMicroPartition, microPartitionOrigin } from './GeneratedMicroPartition.ts';
 import { EpochMap, EpochSet, type MutationEpoch } from './MutationEpoch.ts';
 import { NearTerrainBatches } from '../render/NearTerrainBatches.ts';
 export { MICRO_DIVISIONS, MICRO_SIZE } from './MicroGrid.ts';
 const STANDARD_CHUNK_MICRO_SIZE = 16 * MICRO_DIVISIONS;
-// Bound both meshing and cold collision builds in all three dimensions. A local
-// edit never scans an entire terrain column or restarts work at another height.
-// Each 2 m partition contains at most 4096 exact 0.125 m cells.
-const MICRO_MESH_CHUNK_SIZE = 2 * MICRO_DIVISIONS;
 const MICRO_MESH_CHUNKS_PER_STANDARD_AXIS = STANDARD_CHUNK_MICRO_SIZE / MICRO_MESH_CHUNK_SIZE;
 const MICRO_WORLD_SIZE_X = TORUS_SIZE_X * MICRO_DIVISIONS;
 const MICRO_WORLD_SIZE_Z = TORUS_SIZE_Z * MICRO_DIVISIONS;
@@ -52,6 +47,8 @@ const MESH_TIME_CHECK_INTERVAL = 256;
 const MAX_PENDING_MICRO_BUILDS = 16;
 // Empty-to-empty partitions allowed per counted build in one updateMesh call.
 const EMPTY_PARTITIONS_PER_COUNTED_BUILD = 16;
+// Bound a single post-fade disposal. Dense buildings use the normal queue.
+const MAX_IMMEDIATE_RETIRE_PARTITIONS = 128;
 /** Browser mesh workers: enough to overlap snapshot packing without starving
  * terrain generation, rendering or the page on small devices. */
 export function defaultMicroMeshWorkerCount(hardwareConcurrency = globalThis.navigator?.hardwareConcurrency ?? 1) {
@@ -83,7 +80,7 @@ type MicroMeshBuildJob = {
   originMx: number;
   originMz: number;
   phase: MeshBuildPhase;
-  cellIterator: Iterator<number>;
+  cellIterator: Iterator<number> | null;
   minMicroY: number;
   maxMicroY: number;
   dimensions: [number, number, number] | null;
@@ -110,6 +107,7 @@ type MicroMeshBuildJob = {
   snapshotStep: number;
   snapshotBuffer: Uint32Array | null;
   snapshotLength: number;
+  cacheCandidate?: MicroMeshCandidate;
   colorManagementEnabled: boolean;
 };
 
@@ -121,6 +119,8 @@ type DeferredMeshPublication = {
 
 export type MicroChunkClearCursor = {
   targetMeshChunks: string[];
+  /** Sources before detachment, indexed like targetMeshChunks for edge checks. */
+  removedGenerated?: GeneratedMicroPartition[];
   cellIterators: Iterator<number>[];
   /** The mesh chunk whose cells each iterator walks. */
   iteratorKeys?: string[];
@@ -280,8 +280,29 @@ export class MicroVoxelLayer {
   dirty: boolean;
   group: THREE.Group;
   /** Compatibility alias for callers that only need to know whether a mesh exists. */
-  mesh: THREE.Mesh | null;
-  meshChunks: Map<string, THREE.Mesh>;
+  get mesh() {
+    const first = this.publishedParts.values().next().value;
+    return first ? partitionMesh(first) : null;
+  }
+  private readonly publishedParts = new Map<string, MicroBatchPart>();
+  private inspectedMeshes?: WeakRef<Map<string, THREE.Mesh>>;
+  get meshChunkCount() { return this.publishedParts.size; }
+  getMeshChunk(key: string) {
+    const part = this.publishedParts.get(key);
+    return part && partitionMesh(part);
+  }
+
+  /** Keep the native live Map for existing inspectors. Only explicit access
+   * materializes every partition. Once the caller releases the Map, future
+   * publications can again stay as packed data until a draw needs them. */
+  get meshChunks(): Map<string, THREE.Mesh> {
+    const current = this.inspectedMeshes?.deref();
+    if (current) return current;
+    const meshes = new Map<string, THREE.Mesh>();
+    for (const [key, part] of this.publishedParts) meshes.set(key, partitionMesh(part));
+    this.inspectedMeshes = new WeakRef(meshes);
+    return meshes;
+  }
   private chunkCells: Map<string, Set<number> | GeneratedMicroPartition>;
   private readonly generated: GeneratedCells = { partitions: new Map(), cells: 0, materials: 0 };
   private packedColors: Map<number, number>;
@@ -291,6 +312,8 @@ export class MicroVoxelLayer {
   /** Old published values for cells changed while a partition is rebuilt. */
   private publishedCollisionSnapshots: Map<string, Map<number, number | null>>;
   private activeMeshBuild: MicroMeshBuildJob | null;
+  private snapshotScratch?: Uint32Array;
+  private readonly meshCache = new MicroMeshCache();
   private deferredPublicationChunkKeys: Set<string> | null;
   private publicationCompanionColumns: Set<number> | null = null;
   private deferredMeshPublications: Map<string, DeferredMeshPublication>;
@@ -328,6 +351,7 @@ export class MicroVoxelLayer {
   /** Pool workers that may receive new snapshots (primary first). */
   meshWorkerLimit = defaultMicroMeshWorkerCount();
   private readonly workerOutstanding = new Map<Worker, number>();
+  private readonly workerColorTables = new WeakMap<Worker, Float64Array>();
   private readonly workerChunkKeys = new Set<string>();
   private meshWorkerAttempted = false;
   private nextMeshRequestId = 1;
@@ -362,8 +386,6 @@ export class MicroVoxelLayer {
     this.dirty = false;
     this.group = new THREE.Group();
     this.group.name = 'MicroVoxelLayer';
-    this.mesh = null;
-    this.meshChunks = new Map();
     this.chunkCells = new Map();
     this.packedColors = new EpochMap(this.collisionReadEpoch);
     this.cellValues = new PackedCellMap(this.packedColors, this.generated);
@@ -427,7 +449,7 @@ export class MicroVoxelLayer {
    */
   private isSettledEmptyPartition(chunkKey: string) {
     return !this.chunkCells.has(chunkKey)
-      && !this.meshChunks.has(chunkKey)
+      && !this.publishedParts.has(chunkKey)
       && !this.deferredMeshPublications.has(chunkKey)
       && !this.dirtyMeshChunks.has(chunkKey)
       && !this.workerChunkKeys.has(chunkKey)
@@ -909,6 +931,31 @@ export class MicroVoxelLayer {
     return cursor.removed;
   }
 
+  /** After the last visible fade sample, an unedited chunk can drop all its
+   * draw and collision data together. Never pack partially emptied batches
+   * or make exposed neighbors wait behind the outgoing partitions. */
+  retireGeneratedChunk(cx: number, cz: number) {
+    const owner = `${cx},${cz}`;
+    const keys = this.standardChunkPartitions.get(owner);
+    if (!keys?.size || keys.size > MAX_IMMEDIATE_RETIRE_PARTITIONS || this.deferredPublicationChunkKeys?.size) return false;
+    for (const key of keys) {
+      if (!(this.chunkCells.get(key) instanceof GeneratedMicroPartition)
+        || this.workerChunkKeys.has(key) || this.activeMeshBuild?.chunkKey === key
+        || this.deferredMeshPublications.has(key) || this.interactiveMeshChunks.has(key)
+        || this.publishedCollisionSnapshots.has(key) || this.detachedCollisionCells.has(key)) return false;
+    }
+    const cursor = this.beginClearChunk(cx, cz);
+    this.invalidatePartitionHalos(cursor.targetMeshChunks, cursor.removedGenerated, true);
+    for (const key of cursor.targetMeshChunks) {
+      this.dirtyMeshChunks.delete(key);
+      this.publishEmptyPartition(key, owner);
+    }
+    this.renderBatches.flush();
+    this.pruneSettledPartitions();
+    this.dirty = this.dirtyMeshChunks.size > 0 || this.activeMeshBuild !== null || this.workerBuilds.size > 0;
+    return true;
+  }
+
   /** Detach indexed occupied partitions before incremental cell removal. */
   beginClearChunk(chunkX: number, chunkZ: number): MicroChunkClearCursor {
     const standardKey = `${Math.floor(wrapMicroX(chunkX * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE)},${Math.floor(wrapMicroZ(chunkZ * STANDARD_CHUNK_MICRO_SIZE) / STANDARD_CHUNK_MICRO_SIZE)}`;
@@ -919,7 +966,9 @@ export class MicroVoxelLayer {
     this.chunkRevisions.set(standardKey, (this.chunkRevisions.get(standardKey) ?? 0) + 1);
     const cellIterators: Iterator<number>[] = [], iteratorKeys: string[] = [];
     let removed = 0;
-    for (const targetKey of targetMeshChunks) {
+    let removedGenerated: GeneratedMicroPartition[] | undefined;
+    for (let i = 0; i < targetMeshChunks.length; i++) {
+      const targetKey = targetMeshChunks[i];
       const cellKeys = this.chunkCells.get(targetKey);
       if (!cellKeys?.size) continue;
       // Keep the detached membership for cold published queries while removal
@@ -929,6 +978,7 @@ export class MicroVoxelLayer {
       }
       this.invalidateCollisionPartition(targetKey);
       if (cellKeys instanceof GeneratedMicroPartition) {
+        (removedGenerated ??= [])[i] = cellKeys;
         this.detachGenerated(cellKeys);
         removed += cellKeys.size;
       } else {
@@ -938,6 +988,7 @@ export class MicroVoxelLayer {
     }
     return {
       targetMeshChunks,
+      removedGenerated,
       cellIterators,
       iteratorKeys,
       iteratorIndex: 0,
@@ -980,20 +1031,36 @@ export class MicroVoxelLayer {
 
     // Rebuild the cleared subchunks plus their immediate neighbours so faces
     // exposed along the 16 m snapshot boundary appear immediately.
-    this.invalidatePartitionHalos(cursor.targetMeshChunks);
+    this.invalidatePartitionHalos(cursor.targetMeshChunks, cursor.removedGenerated ?? null);
+    cursor.removedGenerated = undefined;
     cursor.complete = true;
     return true;
   }
 
-  private invalidatePartitionHalos(keys: string[]) {
-    const dirty = new Set<string>(keys);
-    for (const targetKey of keys) {
+  private invalidatePartitionHalos(keys: string[], removed?: GeneratedMicroPartition[] | null, retiring = false) {
+    const dirty = new Set<string>(retiring ? undefined : keys);
+    for (let j = 0; j < keys.length; j++) {
+      const targetKey = keys[j];
+      const source = removed === undefined ? this.chunkCells.get(targetKey) : removed?.[j];
       const column = meshChunkColumn(targetKey);
       const x = Math.floor(column / MESH_COLUMNS_Z), z = column % MESH_COLUMNS_Z, y = meshChunkHeight(targetKey);
       for (let i = 1; i < PARTITION_OFFSETS.length; i++) {
         const [dx, dy, dz] = PARTITION_OFFSETS[i];
+        if (retiring) {
+          // Every height of this standard chunk leaves together. Only its
+          // four outside edges can expose faces on surviving partitions.
+          const span = MICRO_MESH_CHUNKS_PER_STANDARD_AXIS;
+          if (dy || (dx && x % span !== (dx > 0 ? span - 1 : 0))
+            || (dz && z % span !== (dz > 0 ? span - 1 : 0))) continue;
+        }
         const key = this.horizontalColumnPartitions.get(wrappedMeshColumn(x + dx, z + dz))?.get(y + dy);
-        if (key) dirty.add(key);
+        if (!key || dirty.has(key)) continue;
+        // Mutable edits and publications in flight keep the conservative path.
+        // Use the actual removed cells, which can differ from published collision.
+        const neighbor = this.chunkCells.get(key);
+        if (source instanceof GeneratedMicroPartition && neighbor instanceof GeneratedMicroPartition
+          && !source.occludesNeighbor(neighbor, dx, dy, dz)) continue;
+        dirty.add(key);
       }
     }
     for (const key of dirty) this.invalidateMeshChunk(key);
@@ -1402,6 +1469,7 @@ export class MicroVoxelLayer {
     if (!job) return;
     this.workerBuilds.delete(requestId);
     this.workerChunkKeys.delete(job.chunkKey);
+    if (!this.chunkCells.has(job.chunkKey)) this.pruneCandidates.add(job.chunkKey);
     if (job.worker) this.workerOutstanding.set(job.worker, Math.max(0, (this.workerOutstanding.get(job.worker) ?? 1) - 1));
   }
 
@@ -1527,6 +1595,7 @@ export class MicroVoxelLayer {
           this.dirtyMeshChunks.add(job.chunkKey);
           this.meshQueueNeedsSort = true;
         } else {
+          if (job.cacheCandidate && !job.cacheCandidate.mesh) this.meshCache.remember(job.cacheCandidate, result.mesh!);
           Object.assign(job, result.mesh);
           if (job.indices!.length) this.finishMeshBuild(job);
           else this.replaceMeshChunk(job, null);
@@ -1558,6 +1627,15 @@ export class MicroVoxelLayer {
         const nextChunkKey = this.nextBuildableMeshChunk(activeChunkKeys, blockedChunkKeys);
         if (!nextChunkKey) break;
         this.dirtyMeshChunks.delete(nextChunkKey);
+        // A detached partition needs publication and collision retirement,
+        // but no mesher state. Keep per-call limits and barriers intact.
+        if (!this.chunkCells.has(nextChunkKey) && !this.findPublicationBarrier(nextChunkKey)) {
+          if (this.publishedParts.has(nextChunkKey)) completed++;
+          else emptied++;
+          this.interactiveMeshChunks.delete(nextChunkKey);
+          this.publishEmptyPartition(nextChunkKey, standardChunkKeyForMeshChunk(nextChunkKey));
+          continue;
+        }
         this.activeMeshBuild = this.beginMeshBuild(nextChunkKey);
       }
 
@@ -1572,10 +1650,7 @@ export class MicroVoxelLayer {
     }
 
     this.dirty = this.dirtyMeshChunks.size > 0 || this.activeMeshBuild !== null || this.workerBuilds.size > 0;
-    this.mesh = this.meshChunks.values().next().value || null;
-    for (const mesh of this.renderBatches.flush()) {
-      if (mesh.userData.microRenderBatch) this.recentlyRebuiltMeshes.push(mesh);
-    }
+    for (const mesh of this.renderBatches.flush()) this.recentlyRebuiltMeshes.push(mesh);
     this.pruneSettledPartitions();
     return completed > 0 || emptied > 0;
   }
@@ -1619,7 +1694,7 @@ export class MicroVoxelLayer {
       originMx: chunkCx * MICRO_MESH_CHUNK_SIZE,
       originMz: chunkCz * MICRO_MESH_CHUNK_SIZE,
       phase: 'scan',
-      cellIterator: cellKeys instanceof Set ? cellKeys.values() : [][Symbol.iterator](),
+      cellIterator: cellKeys instanceof Set ? cellKeys.values() : null,
       minMicroY: cellKeys instanceof GeneratedMicroPartition ? cellKeys.minY : Infinity,
       maxMicroY: cellKeys instanceof GeneratedMicroPartition ? cellKeys.maxY : -Infinity,
       dimensions: null,
@@ -1658,7 +1733,7 @@ export class MicroVoxelLayer {
 
     if (job.phase === 'scan') {
       let scanned = 0;
-      while (true) {
+      while (job.cellIterator) {
         const next = job.cellIterator.next();
         if (next.done) break;
         if (this.packedColors.has(next.value)) {
@@ -1674,7 +1749,7 @@ export class MicroVoxelLayer {
 
       if (!Number.isFinite(job.minMicroY) || !Number.isFinite(job.maxMicroY)) {
         // Removing a previously published mesh is real publication work.
-        const unchangedEmpty = !this.meshChunks.has(job.chunkKey)
+        const unchangedEmpty = !this.publishedParts.has(job.chunkKey)
           && !this.deferredMeshPublications.get(job.chunkKey)?.mesh;
         this.replaceMeshChunk(job, null);
         return unchangedEmpty ? 'empty' : 'complete';
@@ -1686,7 +1761,9 @@ export class MicroVoxelLayer {
       ];
       if (getTerrainKernels() && THREE.ColorManagement.workingColorSpace === THREE.LinearSRGBColorSpace) {
         if (this.meshWorker && !job.interactive) {
-          job.snapshotBuffer = new Uint32Array(18 * 18 * (job.dimensions[1] + 2) * 2);
+          // Only the active job packs a snapshot. Its compact, independent
+          // slice is sent before another job can use this scratch.
+          job.snapshotBuffer = this.snapshotScratch ??= new Uint32Array(18 * 18 * 18 * 2);
           job.snapshotStep = 0;
           job.snapshotLength = 0;
           job.phase = 'worker-pack';
@@ -1708,19 +1785,49 @@ export class MicroVoxelLayer {
           this.packMeshSnapshotStep(job, job.snapshotStep++);
           if (job.snapshotStep < PARTITION_OFFSETS.length && performance.now() >= deadline) return 'pending';
         }
-        const cells = job.snapshotBuffer!.slice(0, job.snapshotLength);
+        const height = job.dimensions![1], linear = linearSrgbLookup();
+        if (!linear || job.colorManagementEnabled !== THREE.ColorManagement.enabled) {
+          this.dirtyMeshChunks.add(job.chunkKey);
+          return 'stale';
+        }
+        // Custom shading depends on world coordinates and writes into the
+        // arrays. Restrict reuse to immutable, location-independent terrain.
+        if (!this.shadeFaces && this.chunkCells.get(job.chunkKey) instanceof GeneratedMicroPartition) {
+          job.cacheCandidate = this.meshCache.probe(job.snapshotBuffer!, job.snapshotLength, job.minMicroY, height, linear);
+        }
+        const cached = job.cacheCandidate?.mesh;
+        if (cached) {
+          job.snapshotBuffer = null;
+          // Publish a strip's cached details alongside the worker replies
+          // instead of uploading a second partial batch in the same frame.
+          // They occupy no worker capacity and still obey the publication bound.
+          if (this.workerBuilds.size && this.workerResults.size < MAX_PENDING_MICRO_BUILDS * MAX_MICRO_MESH_WORKERS) {
+            const requestId = this.nextMeshRequestId++;
+            this.workerBuilds.set(requestId, job);
+            this.workerChunkKeys.add(job.chunkKey);
+            this.workerResults.set(requestId, { requestId, mesh: cached });
+            return 'submitted';
+          }
+          Object.assign(job, cached);
+          if (cached.indices.length) this.finishMeshBuild(job);
+          else this.replaceMeshChunk(job, null);
+          return 'complete';
+        }
+        const cells = job.cacheCandidate?.cells ?? job.snapshotBuffer!.slice(0, job.snapshotLength);
         job.snapshotBuffer = null;
         job.snapshotLength = 0;
         const requestId = this.nextMeshRequestId++;
-        const request: MicroMeshSnapshot = { requestId, height: job.dimensions![1], minY: job.minMicroY,
-          cells, linear: linearSrgbLookup()! };
         const worker = this.nextMeshWorker() ?? this.meshWorker;
+        const request: MicroMeshRequest = { requestId, height, minY: job.minMicroY, cells };
+        if (this.workerColorTables.get(worker) !== linear) request.linear = linear;
         job.worker = worker;
         this.workerBuilds.set(requestId, job);
         this.workerChunkKeys.add(job.chunkKey);
         this.workerOutstanding.set(worker, (this.workerOutstanding.get(worker) ?? 0) + 1);
         try {
-          worker.postMessage(request, [request.cells.buffer]);
+          // Keep the bounded lookup key intact. Larger snapshots still transfer.
+          worker.postMessage(request, job.cacheCandidate ? [] : [request.cells.buffer]);
+          if (request.linear) this.workerColorTables.set(worker, linear);
         } catch (error) {
           this.disableMeshWorker(String(error));
         }
@@ -2007,41 +2114,17 @@ export class MicroVoxelLayer {
       return;
     }
     this.shadeFaces?.(job.originMx, job.originMz, job.positions, job.normals, job.colors);
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', alignedVertexAttribute(job.positions, 3));
-    geometry.setAttribute('normal', alignedVertexAttribute(job.normals, 3, true));
-    geometry.setAttribute('color', alignedVertexAttribute(job.colors, 4, true));
-    geometry.setIndex(new THREE.BufferAttribute(job.indices, 1));
-    const [defaultCount, emissiveCount, translucentCount] = job.materialIndexCounts;
-    if (defaultCount > 0) geometry.addGroup(0, defaultCount, 0);
-    if (emissiveCount > 0) geometry.addGroup(defaultCount, emissiveCount, 1);
-    if (translucentCount > 0) geometry.addGroup(defaultCount + emissiveCount, translucentCount, 2);
-    const mesh = new THREE.Mesh(geometry, this.renderMaterials);
-    mesh.name = `MicroVoxelChunk:${job.chunkKey}`;
-    mesh.userData.microChunkKey = job.chunkKey;
-    mesh.userData.standardChunkKey = job.standardChunkKey;
-    mesh.userData.projectionChunkCx = job.chunkCx / MICRO_MESH_CHUNKS_PER_STANDARD_AXIS;
-    mesh.userData.projectionChunkCz = job.chunkCz / MICRO_MESH_CHUNKS_PER_STANDARD_AXIS;
-    mesh.userData.bentSpan = MICRO_MESH_CHUNK_SIZE * MICRO_SIZE;
-    mesh.userData.occupiedMinY = job.minMicroY * MICRO_SIZE;
-    mesh.userData.occupiedMaxY = (job.maxMicroY + 1) * MICRO_SIZE;
-    mesh.userData.bentSphere = computeChunkBentSphere(
-      mesh.userData.projectionChunkCx,
-      mesh.userData.projectionChunkCz,
-      null,
-      mesh.userData.occupiedMinY,
-      mesh.userData.occupiedMaxY,
-      mesh.userData.bentSpan,
-    );
-    mesh.userData.bentSphereRevision = getWorldProjectionRevision();
-    mesh.position.set(job.originMx * MICRO_SIZE, 0, job.originMz * MICRO_SIZE);
-    mesh.scale.setScalar(MICRO_SIZE);
-    mesh.matrixAutoUpdate = false;
-    mesh.updateMatrix();
-    mesh.frustumCulled = false;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    this.replaceMeshChunk(job, mesh);
+    const part = new MicroPartitionDraw(job, {
+      positions: job.positions, normals: job.normals, colors: job.colors,
+      indices: job.indices, materialIndexCounts: job.materialIndexCounts,
+    }, this.renderMaterials, !!job.cacheCandidate?.mesh);
+    if (job.materialIndexCounts[0] === job.indices.length
+      && this.chunkCells.get(job.chunkKey) instanceof GeneratedMicroPartition
+      && !this.deferredPublicationChunkKeys?.has(job.standardChunkKey)) {
+      // Merge directly from immutable worker arrays. A barrier still stages
+      // an actual mesh so the standard and micro draws can publish together.
+      this.publishMeshChunk(job, part);
+    } else this.replaceMeshChunk(job, part.draw());
   }
 
   private replaceMeshChunk(job: MicroMeshBuildJob, mesh: THREE.Mesh | null) {
@@ -2097,14 +2180,26 @@ export class MicroVoxelLayer {
     return columns;
   }
 
-  private publishMeshChunk(job: MicroMeshBuildJob, mesh: THREE.Mesh | null) {
-    const previous = this.meshChunks.get(job.chunkKey);
-    if (!mesh) this.pruneCandidates.add(job.chunkKey);
+  private publishEmptyPartition(chunkKey: string, standardChunkKey: string) {
+    this.publishMeshChunk({
+      chunkKey, standardChunkKey, collisionRevision: this.collisionRevisions.get(chunkKey) ?? 0, minMicroY: Infinity,
+    }, null);
+  }
+
+  private publishMeshChunk(
+    job: Pick<MicroMeshBuildJob, 'chunkKey' | 'standardChunkKey' | 'collisionRevision' | 'minMicroY'>,
+    mesh: MicroBatchPart | null,
+  ) {
+    const prior = this.publishedParts.get(job.chunkKey);
+    const previous = prior instanceof MicroPartitionDraw ? prior.mesh : prior;
+    const inspected = this.inspectedMeshes?.deref();
     if (mesh) {
-      this.meshChunks.set(job.chunkKey, mesh);
-      this.recentlyRebuiltMeshes.push(mesh);
+      this.publishedParts.set(job.chunkKey, mesh);
+      inspected?.set(job.chunkKey, partitionMesh(mesh));
     } else {
-      this.meshChunks.delete(job.chunkKey);
+      this.pruneCandidates.add(job.chunkKey);
+      this.publishedParts.delete(job.chunkKey);
+      inspected?.delete(job.chunkKey);
     }
     this.renderBatches.replace(job.chunkKey, job.standardChunkKey, mesh);
     // Mesh publication and collision publication share the same synchronous
@@ -2195,7 +2290,6 @@ export class MicroVoxelLayer {
       published++;
     }
     this.pruneSettledPartitions();
-    this.mesh = this.meshChunks.values().next().value || null;
     for (const mesh of this.renderBatches.flush()) {
       if (mesh.userData.microRenderBatch) {
         prepareMesh(mesh);

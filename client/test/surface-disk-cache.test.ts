@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomFillSync } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { SurfaceCacheWrites, type SurfaceBytes } from '../src/bootstrap/SurfaceCacheWrites.ts';
 import {
   createSurfaceDiskCache, surfaceDiskBudget, encodeSurfaceCacheRecord, decodeSurfaceCacheRecord,
   MAX_SURFACE_MANIFEST_BYTES,
@@ -63,6 +64,20 @@ test('large terrain cache records shrink without changing authenticated bytes', 
   assert.deepEqual(await decodeSurfaceCacheRecord(row), source);
 });
 
+test('the local Blob writer persists bytes readable through the normal cache path', async t => {
+  const { IDBFactory } = await import('fake-indexeddb');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  });
+  const payload = new Uint8Array(128 * 1024).fill(42);
+  const cache = createSurfaceDiskCache();
+  await cache.putBlob!('fresh-zone', new Blob([payload]));
+  assert.deepEqual(await createSurfaceDiskCache().get('fresh-zone'), payload);
+});
+
 test('legacy, tiny and incompressible cache entries remain usable', async () => {
   const tiny = new Uint8Array([1, 2, 3]);
   const random = randomFillSync(new Uint8Array(8192));
@@ -72,6 +87,28 @@ test('legacy, tiny and incompressible cache entries remain usable', async () => 
     assert.deepEqual(await decodeSurfaceCacheRecord(row), source);
   }
   assert.deepEqual(await decodeSurfaceCacheRecord({ digest: '', bytes: new Uint8Array(8192) }), new Uint8Array(8192));
+});
+
+test('immutable local bakes share the write budget and keep the on-disk format', async () => {
+  const raw = new Uint8Array(128 * 1024).fill(7);
+  const blob = new Blob([raw]);
+  const written: string[] = [];
+  const queue = new SurfaceCacheWrites<SurfaceBytes>(async (digest, bytes) => {
+    const row = await encodeSurfaceCacheRecord(digest, bytes);
+    assert.equal(row.codec, 'gzip');
+    assert.deepEqual(await decodeSurfaceCacheRecord(row), raw);
+    written.push(digest);
+  }, blob.size);
+  const write = queue.enqueue('large', blob);
+  assert.equal(queue.pendingBytes, raw.length);
+  assert.equal(queue.enqueue('large', raw), write);
+  await queue.enqueue('overflow', new Uint8Array(1));
+  await queue.drain();
+  assert.equal(queue.pendingBytes, 0);
+  assert.deepEqual(written, ['large']);
+  const tiny = await encodeSurfaceCacheRecord('tiny', new Blob([raw.subarray(0, 3)]));
+  assert.ok(tiny.bytes instanceof Uint8Array);
+  assert.deepEqual(tiny.bytes, raw.subarray(0, 3));
 });
 
 test('missing native compression falls back to raw caching', async t => {
@@ -93,7 +130,6 @@ test('corrupt compressed caches are misses and decompression respects the declar
 });
 
 test('background cache writes are bounded, deduplicated and recover after failures', async () => {
-  const { SurfaceCacheWrites } = await import('../src/bootstrap/SurfaceCacheWrites.ts');
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const written: string[] = [];

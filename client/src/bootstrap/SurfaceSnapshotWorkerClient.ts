@@ -1,5 +1,6 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { sha256Hex } from './NetworkSafety.ts';
+import { readSurfaceBytes, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 import {
   assembleSurfaceBytes,
   decodeSurfaceCacheRecord,
@@ -84,11 +85,11 @@ function transferableBuffer(bytes: Uint8Array): Transferable[] {
 /** Encode a cache row in the worker when available (no caller buffer detachment). */
 export async function encodeSurfaceCacheRecordOffThread(
   digest: string,
-  bytes: Uint8Array,
+  bytes: SurfaceBytes,
 ): Promise<SurfaceCacheRecord> {
-  if (bytes.byteLength < 1024 || typeof CompressionStream !== 'function'
+  if (surfaceByteLength(bytes) < 1024 || typeof CompressionStream !== 'function'
     || typeof DecompressionStream !== 'function') {
-    return { digest, bytes, encodingVersion: 1 };
+    return { digest, bytes: await readSurfaceBytes(bytes), encodingVersion: 1 };
   }
   const request = callWorker<{ row: SurfaceCacheRecord }>({ op: 'encodeCache', digest, bytes });
   if (!request) return encodeSurfaceCacheRecord(digest, bytes);
@@ -120,11 +121,10 @@ export interface VerifiedSurfaceZoneResult {
   rawBytes?: Uint8Array;
 }
 
-/** Keep large local face validation and height scans off the render thread.
- * Recent bakes and pending IndexedDB writes still own the input. Let the
- * worker clone it, and transfer the parsed arrays back without copying. */
-export async function parseLocalSurfaceZone(bytes: Uint8Array): Promise<SurfaceZoneSnapshot> {
-  if (bytes.byteLength >= 128 * 1024) {
+/** Share a fresh bake's Blob with the cache writer and expand it only inside
+ * the parser. Existing disk reads still own their Uint8Array until validated. */
+export async function parseLocalSurfaceZone(bytes: SurfaceBytes): Promise<SurfaceZoneSnapshot> {
+  if (surfaceByteLength(bytes) >= 128 * 1024) {
     const request = callWorker<{ zone: SurfaceZoneSnapshot }>({ op: 'parseLocal', bytes });
     if (request) {
       try {
@@ -136,7 +136,7 @@ export async function parseLocalSurfaceZone(bytes: Uint8Array): Promise<SurfaceZ
       }
     }
   }
-  return parseSurfaceZoneSnapshot(bytes);
+  return parseSurfaceZoneSnapshot(await readSurfaceBytes(bytes));
 }
 
 /** Verify SHA-256 digest and parse EDSZ binary snapshot off the main thread. */

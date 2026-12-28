@@ -9,6 +9,10 @@ export type MicroMeshSnapshot = {
   linear: Float64Array;
 };
 
+/** A dedicated worker receives messages in order. Only the first request
+ * and color mode changes need to carry the 2 KiB conversion table. */
+export type MicroMeshRequest = Omit<MicroMeshSnapshot, 'linear'> & { linear?: Float64Array };
+
 export type MicroMeshData = {
   positions: Uint16Array;
   normals: Int8Array;
@@ -23,15 +27,11 @@ export type MicroMeshResult = {
   error?: string;
 };
 
-/** Pure worker input: no live world, Three objects or shared WASM arena views. */
+/** The four returned attribute views share one transferable ArrayBuffer.
+ * No live world, Three objects or WASM arena views cross the worker boundary. */
 export function buildMicroMeshSnapshot(snapshot: MicroMeshSnapshot): MicroMeshData {
   const kernels = getTerrainKernels();
   if (!kernels) throw new Error('Micro mesh WASM is unavailable');
   const { height, minY, cells, linear } = snapshot;
-  if (!Number.isInteger(height) || height < 1 || height > 16 || cells.length % 2) {
-    throw new RangeError('Invalid micro mesh snapshot');
-  }
-  const halo = new Uint32Array(18 * 18 * (height + 2));
-  for (let i = 0; i < cells.length; i += 2) halo[cells[i]] = cells[i + 1];
-  return kernels.meshMicroPartition(halo, height, minY, linear);
+  return kernels.meshMicroPartition(cells, height, minY, linear, 'sparse');
 }

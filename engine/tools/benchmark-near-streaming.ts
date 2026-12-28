@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MicroVoxelLayer } from '../src/voxel/MicroVoxelLayer.ts';
 import { TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
-import type { MicroMeshSnapshot } from '../src/voxel/MicroMeshSnapshot.ts';
+import type { MicroMeshRequest } from '../src/voxel/MicroMeshSnapshot.ts';
 
 class MeshWorker {
   onmessage: ((event: { data: any }) => void) | null = null;
@@ -30,7 +30,7 @@ class MeshWorker {
       this.worker.on('error', error => { reject(error); this.onerror?.({ message: error.message }); });
     });
   }
-  postMessage(request: MicroMeshSnapshot, transfer: ArrayBuffer[]) { this.worker.postMessage(request, transfer); }
+  postMessage(request: MicroMeshRequest, transfer: ArrayBuffer[]) { this.worker.postMessage(request, transfer); }
   terminate() { return this.worker.terminate(); }
 }
 

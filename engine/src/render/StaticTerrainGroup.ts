@@ -54,26 +54,35 @@ export class StaticTerrainGroup extends THREE.BundleGroup {
     const parentChanged = !this.worldValid || !this.previousWorld.equals(this.matrixWorld);
     this.worldValid = true;
     if (parentChanged) this.previousWorld.copy(this.matrixWorld);
-    for (const child of parentChanged ? this.children : this.mutableChildren ?? this.children) {
-      if (parentChanged && this.fixedLeaves.has(child)) { child.updateMatrixWorld(true); continue; }
-      if (this.ownedLeaves.has(child) && !child.matrixAutoUpdate && child.matrixWorldAutoUpdate
-        && child.updateMatrixWorld === THREE.Object3D.prototype.updateMatrixWorld) {
-        if (parentChanged || child.matrixWorldNeedsUpdate) child.updateMatrixWorld(true);
-        continue;
-      }
-      if (child.matrixAutoUpdate || !child.matrixWorldAutoUpdate || child.children.length
-        || child.updateMatrixWorld !== THREE.Object3D.prototype.updateMatrixWorld) {
-        this.leaves.delete(child);
-        child.updateMatrixWorld(force);
-        continue;
-      }
-      const previous = this.leaves.get(child);
-      if (!previous || child.matrixWorldNeedsUpdate || (force && (parentChanged
-        || !previous.local.equals(child.matrix) || !previous.world.equals(child.matrixWorld)))) {
-        child.updateMatrixWorld(force);
-        if (previous) { previous.local.copy(child.matrix); previous.world.copy(child.matrixWorld); }
-        else this.leaves.set(child, { local: child.matrix.clone(), world: child.matrixWorld.clone() });
-      }
+    // Keep the large array traversal separate from the sparse Set iterator.
+    // A polymorphic for-of allocated an iterator result for every static leaf.
+    if (!parentChanged && this.mutableChildren) {
+      for (const child of this.mutableChildren) this.updateChild(child, false, force);
+    } else {
+      const children = this.children;
+      for (let i = 0; i < children.length; i++) this.updateChild(children[i], parentChanged, force);
+    }
+  }
+
+  private updateChild(child: THREE.Object3D, parentChanged: boolean, force?: boolean) {
+    if (parentChanged && this.fixedLeaves.has(child)) { child.updateMatrixWorld(true); return; }
+    if (this.ownedLeaves.has(child) && !child.matrixAutoUpdate && child.matrixWorldAutoUpdate
+      && child.updateMatrixWorld === THREE.Object3D.prototype.updateMatrixWorld) {
+      if (parentChanged || child.matrixWorldNeedsUpdate) child.updateMatrixWorld(true);
+      return;
+    }
+    if (child.matrixAutoUpdate || !child.matrixWorldAutoUpdate || child.children.length
+      || child.updateMatrixWorld !== THREE.Object3D.prototype.updateMatrixWorld) {
+      this.leaves.delete(child);
+      child.updateMatrixWorld(force);
+      return;
+    }
+    const previous = this.leaves.get(child);
+    if (!previous || child.matrixWorldNeedsUpdate || (force && (parentChanged
+      || !previous.local.equals(child.matrix) || !previous.world.equals(child.matrixWorld)))) {
+      child.updateMatrixWorld(force);
+      if (previous) { previous.local.copy(child.matrix); previous.world.copy(child.matrixWorld); }
+      else this.leaves.set(child, { local: child.matrix.clone(), world: child.matrixWorld.clone() });
     }
   }
 }

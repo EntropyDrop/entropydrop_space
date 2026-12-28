@@ -128,27 +128,51 @@ export class TerrainKernels {
     return new Int32Array(buffer, output, count * 3).slice();
   }
 
-  meshMicroPartition(halo: Uint32Array, height: number, minY: number, linear: Float64Array) {
+  meshMicroPartition(cells: Uint32Array, height: number, minY: number, linear: Float64Array,
+    layout: 'dense' | 'sparse' = 'dense') {
+    const length = 18 * 18 * (height + 2);
     if (!Number.isInteger(height) || height < 1 || height > 16
-      || halo.length !== 18 * 18 * (height + 2) || linear.length !== 256) {
+      || (layout === 'dense' ? cells.length !== length : cells.length % 2 !== 0) || linear.length !== 256) {
       throw new RangeError('Invalid micro mesh partition');
     }
     this.cursor = 65536;
-    const input = this.copy(halo), lookup = this.copy(linear);
+    // Expand sparse worker snapshots in the reusable kernel arena. A dense
+    // JS halo would be copied here and discarded on every single request.
+    const input = this.alloc(length * 4), lookup = this.copy(linear);
+    const halo = new Uint32Array(this.exports.memory.buffer, input, length);
+    if (layout === 'sparse') {
+      halo.fill(0);
+      for (let i = 0; i < cells.length; i += 2) halo[cells[i]] = cells[i + 1];
+    } else halo.set(cells);
     const capacity = 6 * 16 * 16 * height;
     const mask = this.alloc(16 * 16 * 5), quads = this.alloc(capacity * 32);
     const positions = this.alloc(capacity * 24), normals = this.alloc(capacity * 12);
     const colors = this.alloc(capacity * 16), indices = this.alloc(capacity * 24), counts = this.alloc(12);
     const count = this.exports.microMesh(input, height, minY, mask, quads, positions, normals, colors, indices, lookup, counts);
     const buffer = this.exports.memory.buffer;
-    return {
-      positions: new Uint16Array(buffer, positions, count * 12).slice(),
-      normals: new Int8Array(buffer, normals, count * 12).slice(),
-      colors: new Uint8Array(buffer, colors, count * 16).slice(),
-      indices: count * 4 <= 65535 ? new Uint16Array(buffer, indices, count * 6).slice()
-        : new Uint32Array(buffer, indices, count * 6).slice(),
+    // All four ranges are quad-aligned. Copy the live prefix of each into
+    // one transferable buffer without retaining any view of WASM memory.
+    const srcPosition = new Uint16Array(buffer, positions, count * 12);
+    const srcNormal = new Int8Array(buffer, normals, count * 12);
+    const srcColor = new Uint8Array(buffer, colors, count * 16);
+    const Index = count * 4 <= 65535 ? Uint16Array : Uint32Array;
+    const srcIndex = new Index(buffer, indices, count * 6);
+    const normalOffset = srcPosition.byteLength;
+    const colorOffset = normalOffset + srcNormal.byteLength;
+    const indexOffset = colorOffset + srcColor.byteLength;
+    const packed = new ArrayBuffer(indexOffset + srcIndex.byteLength);
+    const mesh = {
+      positions: new Uint16Array(packed, 0, srcPosition.length),
+      normals: new Int8Array(packed, normalOffset, srcNormal.length),
+      colors: new Uint8Array(packed, colorOffset, srcColor.length),
+      indices: new Index(packed, indexOffset, srcIndex.length),
       materialIndexCounts: Array.from(new Uint32Array(buffer, counts, 3)) as [number, number, number],
     };
+    mesh.positions.set(srcPosition);
+    mesh.normals.set(srcNormal);
+    mesh.colors.set(srcColor);
+    mesh.indices.set(srcIndex);
+    return mesh;
   }
 
   meshStandardChunk(chunk: Chunk, neighbors: Uint16Array, minY: number, maxY: number, linear: Float64Array) {

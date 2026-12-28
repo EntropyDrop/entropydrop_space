@@ -6,6 +6,7 @@ import {
   generateVoxelSurfaceZone,
 } from '@entropydrop/space-engine/worldgen/VoxelSurfaceGenerator.ts';
 import { getTerrainKernels } from '@entropydrop/space-engine/wasm/TerrainKernels.ts';
+import type { SurfaceBytes } from './SurfaceCacheWrites.ts';
 
 export const LOCAL_DISTANT_LOD_SIZES = [2, 4, 8, 16, 32, 64] as const;
 
@@ -21,7 +22,7 @@ export interface LocalSurfaceWorkerLevel {
   sampleSize: number;
   digest: string;
   byteLength: number;
-  bytes: Uint8Array;
+  bytes: SurfaceBytes;
 }
 
 export interface LocalSurfaceWorkerResponse {
@@ -146,7 +147,13 @@ self.onmessage = async (event: MessageEvent<LocalSurfaceWorkerRequest>) => {
         bytes.set(records, 32);
         view.setUint32(32 + records.length, 0, true);
         const digest = await digestHex(bytes);
-        levels.push({ sampleSize: size, digest, byteLength: bytes.byteLength, bytes });
+        // Both parsing and cache compression need the same immutable payload.
+        // Construct the Blob once here so neither message has to clone the
+        // multi-MiB array on the render thread. Overviews are read immediately.
+        const shared = size < 64 && bytes.byteLength >= 128 * 1024 && typeof Blob === 'function'
+          && typeof Blob.prototype.arrayBuffer === 'function';
+        levels.push({ sampleSize: size, digest, byteLength: bytes.byteLength,
+          bytes: shared ? new Blob([bytes]) : bytes });
       }
       if (size < 64) {
         records = kernels
@@ -156,7 +163,8 @@ self.onmessage = async (event: MessageEvent<LocalSurfaceWorkerRequest>) => {
     }
 
     const response: LocalSurfaceWorkerResponse = { requestId, zoneX, zoneZ, levels };
-    self.postMessage(response, { transfer: levels.map(level => level.bytes.buffer) });
+    self.postMessage(response, { transfer: levels.flatMap(level =>
+      level.bytes instanceof Uint8Array ? [level.bytes.buffer] : []) });
   } catch (error) {
     const response: LocalSurfaceWorkerResponse = {
       requestId,

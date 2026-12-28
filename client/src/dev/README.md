@@ -274,6 +274,7 @@ npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 -
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion cruise --cpu-rate 2 --out /tmp/ultra-cruise.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion turns --out /tmp/ultra-turns.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --out /tmp/ultra-crossings.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --cpu-rate 2 --gc --out /tmp/ultra-crossings-gc.json
 ```
 
 The offline world and terrain worker settle for three seconds before measurement.
@@ -310,11 +311,29 @@ the compositor presented a frame. `run.samples` records the underlying frames,
 including LOD queries, pending work, map uploads and terrain publication.
 Omit `--motion` for offscreen queue-completion throughput and three PNGs.
 
+Check `run.cadence.blockMedianMs` before comparing motion runs. Each value
+is the median callback interval for a block of roughly 80 intervals.
+`longGaps` counts intervals above 1.5 times their block's median. A sustained
+change in callback rate will shift the medians even if there are no spikes.
+
+Use `--gc` on a separate motion run to diagnose garbage collection. Chrome
+tracing adds overhead, so repeat the same route without it for frame timing.
+`run.gc` reports the count, total, p95 and maximum duration in milliseconds of
+main-thread minor and major collections between the first and last measured
+callback starts. Worker events, warm-up and teardown are excluded. There are
+N − 1 complete intervals for N samples. Starting with the second sample,
+`gcMs` covers the same interval as `gap`, including idle work between draws.
+`run.gc.over25msWithGC` uses a fixed 25 ms threshold, while
+`run.cadence.longGapsWithGC` counts overlaps with the relative threshold.
+Overlap alone cannot establish which work delayed a frame.
+
 The [Ultra motion report](../../docs/reports/performance-ultra-motion-2026-12-28.md)
 compares these routes on three worlds and includes an independent check
 of GPU throughput.
 The [chunk crossing report](../../docs/reports/performance-chunk-crossings-2026-12-28.md)
 also covers runs with controller input and cold offline saves.
+The [GC and neighbor mesh report](../../docs/reports/performance-chunk-gc-2026-12-28.md)
+compares the same terrain before and after the streaming changes.
 
 ## WebGPU bottleneck investigation (2026-10-03)
 

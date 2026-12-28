@@ -68,6 +68,7 @@ export function idleStreamingBudgetMs(deadline: Pick<IdleDeadline, 'didTimeout' 
 // Detailed terrain must progress even when a fully drawn torus leaves no idle
 // time. Generation stays in the worker; timeout slices only service its queue.
 const STREAM_MAX_WAIT_MS = 50;
+const CACHED_DETAIL_RETRY_MS = 24;
 // Keep generation busy while the page publishes earlier results. Bound the
 // lookahead so paused rendering cannot accumulate a whole AOI of mesh buffers.
 const MAX_COMPLETED_TERRAIN_JOBS = 4;
@@ -217,6 +218,9 @@ export class World {
   /** Chunks whose deterministic detail cells are currently installed in microVoxels. */
   private proceduralMicroChunks: Set<string>;
   private readonly pendingProceduralMicroChunks = new Map<string, Chunk>();
+  private readonly pendingProceduralMicroRings: string[][] = [];
+  private nextProceduralMicroRing = -1;
+  private lastTerrainSliceTimedOut = false;
   /** Generated parent cells currently contributing at least one live detail cell. */
   private proceduralMicroParentsByChunk: Map<string, Set<string>>;
   /** Session-local suppression; persistence stores the same intent as an AIR edit. */
@@ -638,16 +642,32 @@ export class World {
 
   /** Re-entered cached chunks, nearest first; at least one per frame. */
   private processPendingProceduralMicroChunks(frameWorkStartedAt: number, workBudgetMs: number) {
-    if (!this.pendingProceduralMicroChunks.size) return;
-    const [centerCx, centerCz] = (this.lastStreamCenterKey || '0,0').split(',').map(Number);
-    const distance = (chunk: Chunk) => Math.max(
-      Math.abs(World._wrappedDelta(centerCx, chunk.cx, TORUS_SIZE_X / CHUNK_SIZE_X)),
-      Math.abs(World._wrappedDelta(centerCz, chunk.cz, TORUS_SIZE_Z / CHUNK_SIZE_Z)));
-    const queue = [...this.pendingProceduralMicroChunks].sort((a, b) => distance(a[1]) - distance(b[1]));
+    const pending = this.pendingProceduralMicroChunks;
+    if (!pending.size) return;
+    // Only a window change enqueues cached details. Group their keys once
+    // by wrapped chunk distance, then resume the same order on short slices.
+    const rings = this.pendingProceduralMicroRings;
+    if (this.nextProceduralMicroRing < 0) {
+      const [cx, cz] = (this.lastStreamCenterKey || '0,0').split(',').map(Number);
+      for (const ring of rings) if (ring) ring.length = 0;
+      for (const key of pending.keys()) {
+        const chunk = pending.get(key)!;
+        const distance = Math.max(
+          Math.abs(World._wrappedDelta(cx, chunk.cx, TORUS_SIZE_X / CHUNK_SIZE_X)),
+          Math.abs(World._wrappedDelta(cz, chunk.cz, TORUS_SIZE_Z / CHUNK_SIZE_Z)));
+        (rings[distance] ??= []).push(key);
+      }
+      for (const ring of rings) ring?.reverse(); // Pop ties in insertion order.
+      this.nextProceduralMicroRing = 0;
+    }
     let rebuilt = 0;
-    for (const [key, chunk] of queue) {
+    while (this.nextProceduralMicroRing < rings.length) {
+      const ring = rings[this.nextProceduralMicroRing];
+      if (!ring?.length) { this.nextProceduralMicroRing++; continue; }
       if (rebuilt > 0 && performance.now() - frameWorkStartedAt >= workBudgetMs) break;
-      this.pendingProceduralMicroChunks.delete(key);
+      const key = ring.pop()!;
+      const chunk = pending.get(key)!;
+      pending.delete(key);
       // Left again, evicted or replaced: its next activation queues it anew.
       if (!this.activeChunkKeys.has(key) || this.chunks.get(key) !== chunk || this.proceduralMicroChunks.has(key)) continue;
       this.ensureProceduralMicroChunk(chunk);
@@ -664,7 +684,13 @@ export class World {
     const key = World.getChunkKey(chunk.cx, chunk.cz);
     if (!this.proceduralMicroChunks.delete(key)) return;
     this.proceduralMicroParentsByChunk.delete(key);
-    this.microVoxels.clearChunk(chunk.cx, chunk.cz);
+    const retired = !chunk.hasUserEdits && !this.activeChunkKeys.has(key)
+      && !this.microMeshBuildBlockedChunks.has(key) && !this.crossLayerPublicationChunks.size
+      && !this.suspendedCrossLayerPublicationChunks.has(key)
+      && !this.pendingTerrainSnapshots.has(key) && !this.pendingRemoteChunkUpdates.has(key)
+      && this.pendingRemoteChunkApply?.key !== key
+      && this.microVoxels.retireGeneratedChunk(chunk.cx, chunk.cz);
+    if (!retired) this.microVoxels.clearChunk(chunk.cx, chunk.cz);
     for (const edit of this.editPersistence?.getMicroEditsForChunk(chunk.cx, chunk.cz) ?? []) {
       this.microVoxels.set(edit.mx, edit.my, edit.mz, edit.color, edit.part, edit.material);
     }
@@ -1797,6 +1823,7 @@ export class World {
     // kept every visited mesh resident forever.
     const streamCenterKey = `${centerCx},${centerCz}`;
     if (streamCenterKey !== this.lastStreamCenterKey) {
+      this.nextProceduralMicroRing = -1;
       this.microVoxels.setMeshFocus(
         centerCx * CHUNK_SIZE_X + CHUNK_SIZE_X / 2,
         centerCz * CHUNK_SIZE_Z + CHUNK_SIZE_Z / 2,
@@ -2296,7 +2323,9 @@ export class World {
 
       const chunk = replacingChunk
         ?? job.recycledChunk
-        ?? new Chunk(job.cx, job.cz, this);
+        ?? new Chunk(job.cx, job.cz, this, {
+          blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials,
+        });
       if (!replacingChunk) chunk.reuseAt(job.cx, job.cz, this);
       this.prepareProceduralMicroWorkerResult(job, result);
       chunk.installGeneratedData(
@@ -2336,7 +2365,9 @@ export class World {
       return false;
     }
 
-    const chunk = job.recycledChunk ?? new Chunk(job.cx, job.cz, this);
+    const chunk = job.recycledChunk ?? new Chunk(job.cx, job.cz, this, {
+      blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials,
+    });
     chunk.reuseAt(job.cx, job.cz, this);
     chunk.installGeneratedData(
       result.blocks,
@@ -2666,7 +2697,15 @@ export class World {
       // Timeout callbacks normally have no idle budget. Some browsers also
       // exhaust a normal callback's budget before dispatch. Both must still
       // publish completed chunks and launch the next nearest worker job.
-      requestIdle(deadline => run(idleStreamingBudgetMs(deadline)), { timeout: STREAM_MAX_WAIT_MS });
+      // If idle time never comes, cached detail would otherwise get only
+      // one slice every three or four frames at 60 Hz. Resume the ordinary timeout
+      // when the queue drains or the browser supplies a real idle slice.
+      const timeout = this.lastTerrainSliceTimedOut && this.pendingProceduralMicroChunks.size
+        ? CACHED_DETAIL_RETRY_MS : STREAM_MAX_WAIT_MS;
+      requestIdle(deadline => {
+        this.lastTerrainSliceTimedOut = deadline?.didTimeout === true;
+        run(idleStreamingBudgetMs(deadline));
+      }, { timeout });
       return;
     }
     // Older browsers still run the work after the submitted render, using a
@@ -2778,11 +2817,15 @@ export class World {
   }
 
   private processPendingChunkEvictions(frameWorkStartedAt: number, workBudgetMs: number) {
+    if (!this.pendingChunkEvictions.size) return;
     let processed = 0;
     const [cx, cz] = (this.lastStreamCenterKey || '0,0').split(',').map(Number);
-    for (const [key, chunk] of this.pendingChunkEvictions) {
+    // The reversal strip stays resident for many frames. Do not allocate
+    // an entry tuple for every cached chunk on every idle slice.
+    for (const key of this.pendingChunkEvictions.keys()) {
       if (processed >= MAX_CHUNK_EVICTIONS_PER_FRAME) break;
       if (performance.now() - frameWorkStartedAt >= workBudgetMs) break;
+      const chunk = this.pendingChunkEvictions.get(key)!;
       if (this.distantSurface.retainsDetailChunk(chunk.cx, chunk.cz)) continue;
       if (this.activeChunkKeys.has(key)) { this.pendingChunkEvictions.delete(key); this.releaseNearCacheKey(key); continue; }
       // Keep a one-chunk margin for reversals, plus the forward flight strip.

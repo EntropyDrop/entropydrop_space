@@ -9,22 +9,29 @@ import { World } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
 import { indexTerrainDetails } from '../src/voxel/TerrainDetailBricks.ts';
 import { MicroVoxelLayer, MESH_QUEUE_RESORT_INTERVAL_MS, defaultMicroMeshWorkerCount } from '../src/voxel/MicroVoxelLayer.ts';
-import { buildMicroMeshSnapshot, type MicroMeshSnapshot } from '../src/voxel/MicroMeshSnapshot.ts';
+import { buildMicroMeshSnapshot, type MicroMeshRequest, type MicroMeshSnapshot } from '../src/voxel/MicroMeshSnapshot.ts';
+import { MicroMeshCache } from '../src/voxel/MicroMeshCache.ts';
+import { getTerrainKernels } from '../src/wasm/TerrainKernels.ts';
 
 class MicroWorker {
   onmessage: ((event: any) => void) | null = null;
   onerror: ((event: any) => void) | null = null;
   requests: MicroMeshSnapshot[] = [];
   terminated = false;
-  postMessage(request: MicroMeshSnapshot, transfer: Transferable[]) {
-    this.requests.push(structuredClone(request, { transfer }));
+  private table?: Float64Array;
+  tablesSent = 0;
+  postMessage(request: MicroMeshRequest, transfer: Transferable[]) {
+    const cloned = structuredClone(request, { transfer });
+    if (cloned.linear) { this.table = cloned.linear; this.tablesSent++; }
+    assert.ok(this.table);
+    this.requests.push({ ...cloned, linear: this.table });
   }
   terminate() { this.terminated = true; }
   complete(index = 0) {
     const request = this.requests.splice(index, 1)[0];
     const mesh = buildMicroMeshSnapshot(request);
     this.onmessage!({ data: structuredClone({ requestId: request.requestId, mesh }, {
-      transfer: [mesh.positions.buffer, mesh.normals.buffer, mesh.colors.buffer, mesh.indices.buffer],
+      transfer: [mesh.positions.buffer],
     }) });
   }
 }
@@ -73,6 +80,25 @@ test('worker micro meshes match local geometry, materials, vertical boundaries a
   assert.equal(remote.getPublishedCollisionColor(15, 15, 15), local.getPublishedCollisionColor(15, 15, 15));
 });
 
+test('packed mesh results transfer once and sparse requests clear the previous WASM halo', () => {
+  const linear = Float64Array.from({ length: 256 }, (_, i) => i / 255);
+  const cells = new Uint32Array([343, 0xaabbcd, 344, 0x111112, 342, 1]);
+  const dense = new Uint32Array(18 * 18 * 3);
+  for (let i = 0; i < cells.length; i += 2) dense[cells[i]] = cells[i + 1];
+  const request = { cells, height: 1, minY: 7, requestId: 1, linear };
+  const result = buildMicroMeshSnapshot(request);
+  const arrays = [result.positions, result.normals, result.colors, result.indices];
+  const packed = result.positions.buffer;
+  assert.ok(packed.byteLength > 0 && arrays.every(view => view.buffer === packed));
+  assert.equal(packed.byteLength, arrays.reduce((sum, view) => sum + view.byteLength, 0));
+  const received = structuredClone(result, { transfer: [packed] });
+  assert.ok(arrays.every(view => view.byteLength === 0));
+  assert.deepEqual(received, getTerrainKernels()!.meshMicroPartition(dense, 1, 7, linear));
+  const empty = buildMicroMeshSnapshot({ ...request, cells: new Uint32Array() });
+  assert.equal(empty.indices.length, 0);
+  assert.throws(() => buildMicroMeshSnapshot({ ...request, cells: new Uint32Array([343]) }), RangeError);
+});
+
 test('worker indexing preserves the last write, full-brick lookup and invalid-input fallback', () => {
   const packed = [127, 2047, 127, 0xff123456, 0, 0, 0, 0x01998877];
   for (let i = 511; i >= 0; i--) packed.push(i & 7, i >> 6, (i >> 3) & 7, i);
@@ -114,6 +140,258 @@ test('loading and clearing a corner updates both wrapped halos at the matching h
   drain(layer, worker);
   assert.deepEqual(neighborFaces(), [6, 6, 6]);
   assert.equal(layer.getCollisionBoxesInAABB(bounds, true).length, 2);
+});
+
+function installBricks(layer: MicroVoxelLayer, x: number, z: number, packed: number[]) {
+  const { records, bricks } = indexTerrainDetails(new Uint32Array(packed))!;
+  layer.setPackedTerrainCells(x, z, records, () => true, bricks);
+}
+
+test('streamed neighbors only remesh for aligned faces, including glass and wrapped seams', () => {
+  for (const axis of [0, 2]) for (const sign of [-1, 1]) {
+    const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+    const offset = sign < 0 ? (axis === 0 ? 131072 : 16384) - 128 : 128;
+    const x = axis === 0 ? offset : 0, z = axis === 2 ? offset : 0;
+    const cells = (side: number, incoming: boolean) => {
+      const values: number[] = [];
+      // Same edge with different lanes, different heights in the same brick,
+      // solid behind glass, then three kinds of actual occlusion.
+      for (let i = 0; i < 6; i++) {
+        const lane = i * 16 + 9 + Number(incoming && i === 0);
+        const y = 26 + Number(incoming && i === 1);
+        const glass = incoming ? i === 2 || i === 4 : i === 4 || i === 5;
+        values.push(axis === 0 ? side : lane, y, axis === 2 ? side : lane, (glass ? 0x3d000000 : 0) + i);
+      }
+      return values;
+    };
+    installBricks(layer, x, z, cells(sign < 0 ? 127 : 0, false));
+    drain(layer, worker);
+    // Workers can return in any order. Sort along the edge before comparing.
+    const along = axis === 0 ? 'z' : 'x';
+    const original = [...layer.meshChunks].sort((a, b) => a[1].position[along] - b[1].position[along]);
+    const faces = () => original.map(([key]) => layer.meshChunks.get(key)!.geometry.index!.count / 6);
+    installBricks(layer, 0, 0, cells(sign < 0 ? 0 : 127, true));
+    drain(layer, worker);
+    assert.deepEqual(faces(), [6, 6, 6, 5, 5, 5]);
+    for (const [key, mesh] of original.slice(0, 3)) assert.equal(layer.meshChunks.get(key), mesh);
+    layer.clearChunk(0, 0);
+    drain(layer, worker);
+    assert.deepEqual(faces(), [6, 6, 6, 6, 6, 6]);
+    for (const [key, mesh] of original.slice(0, 3)) assert.equal(layer.meshChunks.get(key), mesh);
+  }
+});
+
+test('unloading uses the last attached cells even across multiple changes before publication', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  installBricks(layer, 128, 0, [0, 0, 0, 2]);
+  installBricks(layer, 0, 0, [127, 0, 1, 1]);
+  drain(layer, worker);
+  layer.clearChunk(0, 0);
+  installBricks(layer, 0, 0, [127, 0, 0, 1]);
+  layer.updateMesh();
+  assert.ok(worker.requests.length);
+  layer.clearChunk(0, 0);
+  drain(layer, worker);
+  assert.equal(layer.meshChunks.get('8,0,0')!.geometry.index!.count, 36);
+  assert.equal(layer.getPublishedCollisionColor(127, 0, 1), null);
+});
+
+test('generated vertical neighbors respond only to aligned cells on the touching layers', () => {
+  for (const y of [15, 16]) {
+    const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+    installBricks(layer, 0, 0, [9, y, 9, 0x123, 25, y, 9, 0x456]);
+    drain(layer, worker);
+    const key = (x: number) => `${x},0,${y >> 4}`;
+    const unchanged = layer.meshChunks.get(key(1));
+    installBricks(layer, 0, 0, [9, 31 - y, 9, 0x333, 25, 31 - y, 8, 0x444]);
+    drain(layer, worker);
+    assert.equal(layer.meshChunks.get(key(0))!.geometry.index!.count, 30);
+    assert.equal(layer.meshChunks.get(key(1)), unchanged);
+  }
+});
+
+test('identical generated snapshots skip the worker but keep independent geometry and collision', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  const cells = [1, 3, 1, 0xabcdef];
+  installBricks(layer, 0, 0, cells);
+  drain(layer, worker);
+  const original = layer.meshChunks.get('0,0,0')!;
+  const positions = original.geometry.getAttribute('position').array.slice();
+  const colors = original.geometry.getAttribute('color').array.slice();
+  const indices = original.geometry.index!.array.slice();
+  original.geometry.getAttribute('color').array.fill(0);
+  original.geometry.index!.array.fill(0);
+  installBricks(layer, 128, 0, cells);
+  assert.equal(layer.getPublishedCollisionColor(129, 3, 1), null);
+  assert.equal(layer.updateMesh(1), true);
+  assert.equal(worker.requests.length, 0);
+  const copy = layer.meshChunks.get('8,0,0')!;
+  assert.notEqual(copy, original);
+  assert.equal(copy.position.x, 16);
+  assert.deepEqual(copy.geometry.getAttribute('position').array, positions);
+  assert.deepEqual(copy.geometry.getAttribute('color').array, colors);
+  assert.deepEqual(copy.geometry.index!.array, indices);
+  assert.equal(layer.getPublishedCollisionColor(129, 3, 1), cells[3]);
+
+  // A cached hit still belongs to its standard chunk's atomic publication.
+  installBricks(layer, 256, 0, cells);
+  layer.updateMesh(1, null, null, Infinity, new Set(['2,0']));
+  assert.equal(worker.requests.length, 0);
+  assert.equal(layer.meshChunks.has('16,0,0'), false);
+  assert.equal(layer.getPublishedCollisionColor(257, 3, 1), null);
+  assert.equal(layer.publishDeferredForStandardChunk('2,0', () => {}), 1);
+  assert.equal(layer.getPublishedCollisionColor(257, 3, 1), cells[3]);
+
+  installBricks(layer, 384, 0, [1, 4, 1, 0xabcdef]);
+  installBricks(layer, 512, 0, [1, 3, 1, 0x123456]);
+  layer.updateMesh();
+  assert.equal(worker.requests.length, 2, 'height and color are part of the snapshot');
+  drain(layer, worker);
+});
+
+test('micro cache compares the entire input even on a slot collision and skips oversized arrays', () => {
+  const cache = new MicroMeshCache(), linear = new Float64Array(256);
+  const cells = new Uint32Array([343, 1, 342, 0xabcd]);
+  const first = cache.probe(cells, cells.length, 0, 1, linear)!;
+  const mesh = buildMicroMeshSnapshot({ cells, height: 1, minY: 0, requestId: 1, linear });
+  cache.remember(first, mesh);
+  assert.equal(cache.probe(cells, cells.length, 0, 1, linear)?.mesh, mesh);
+  assert.equal(cache.probe(cells, cells.length, 0, 1, linear.slice())?.mesh, undefined);
+  let collision = false;
+  for (let i = 1; i < 65536; i++) {
+    if (i === 0xabcd) continue;
+    cells[3] = i;
+    const probe = cache.probe(cells, cells.length, 0, 1, linear)!;
+    if (probe.slot !== first.slot) continue;
+    collision = true;
+    assert.equal(probe.mesh, undefined, 'a different boundary token must miss');
+    break;
+  }
+  assert.equal(collision, true);
+  assert.equal(cache.probe(new Uint32Array(514), 514, 0, 1, linear), undefined);
+  const large = cache.probe(cells, cells.length, 0, 1, linear)!;
+  cache.remember(large, { ...mesh, positions: new Uint16Array(2048) });
+  assert.equal(cache.probe(cells, cells.length, 0, 1, linear)?.mesh, undefined);
+});
+
+test('overlapping worker replies share a cache slot without exceeding its byte or entry limit', () => {
+  const cache = new MicroMeshCache(), linear = new Float64Array(256);
+  const cells = new Uint32Array([343, 1, 342, 1]);
+  const lookup = (input: Uint32Array) => cache.probe(input, input.length, 0, 1, linear)!;
+  const entries = [lookup(cells)];
+  for (let i = 2; i < 65536 && entries.length < 6; i++) {
+    cells[3] = i;
+    const probe = lookup(cells);
+    if (probe.slot === entries[0].slot) entries.push(probe);
+  }
+  assert.equal(entries.length, 6);
+  const mesh = buildMicroMeshSnapshot({ cells, height: 1, minY: 0, requestId: 1, linear });
+  const duplicate = lookup(entries[2].cells);
+  for (const entry of entries.slice(0, 4)) cache.remember(entry, mesh);
+  cache.remember(duplicate, mesh);
+  assert.equal(lookup(entries[0].cells), entries[0], 'a duplicate must not evict a unique result');
+  cache.remember(entries[4], mesh);
+  assert.equal(lookup(entries[1].cells).mesh, undefined, 'evict the least recently used result');
+  assert.equal(lookup(entries[0].cells), entries[0]);
+  cache.remember(entries[5], { ...mesh, positions: new Uint16Array(1900) });
+  assert.ok(lookup(entries[5].cells).mesh);
+  assert.equal(lookup(entries[0].cells).mesh, undefined, 'the byte cap also applies with fewer than four entries');
+});
+
+test('merged generated terrain materializes individual partitions only on demand', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  installBricks(layer, 0, 0, [1, 3, 1, 0xabcdef, 17, 3, 1, 0xff8800, 33, 5, 1, 0x224466]);
+  drain(layer, worker);
+  const parts = (layer as any).publishedParts;
+  assert.equal(layer.meshChunkCount, 3);
+  assert.equal(layer.renderMeshes.size, 1);
+  assert.ok([...parts.values()].every(part => !part.mesh), 'no Three leaves for the merged source');
+  const mesh = layer.getMeshChunk('1,0,0')!;
+  assert.equal([...parts.values()].filter(part => part.mesh).length, 1);
+  assert.equal(layer.getMeshChunk('1,0,0'), mesh);
+  const inspected = layer.meshChunks;
+  assert.equal(inspected.constructor, Map);
+  assert.equal(inspected.get('1,0,0'), mesh);
+  layer.setRenderBatchingEnabled(false);
+  assert.equal(layer.renderMeshes.get('1,0,0'), mesh);
+  assert.equal(layer.renderMeshes.size, 3);
+  layer.setRenderBatchingEnabled(true);
+  assert.equal(layer.renderMeshes.size, 1);
+  layer.clearChunk(0, 0);
+  drain(layer, worker);
+  assert.equal(layer.meshChunks, inspected);
+  assert.equal(inspected.size, 0);
+  installBricks(layer, 128, 0, [1, 3, 1, 0x123456]);
+  drain(layer, worker);
+  assert.equal(inspected.get('8,0,0'), layer.getMeshChunk('8,0,0'));
+  layer.clearChunk(1, 0);
+  drain(layer, worker);
+  assert.equal(layer.renderMeshes.size, 0);
+});
+
+test('post-fade retirement clears the complete batch and only queues occluded neighbors', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  installBricks(layer, 0, 0, [0, 5, 0, 1, 127, 5, 0, 1, 127, 5, 26, 1]);
+  installBricks(layer, 128, 0, [0, 5, 0, 2, 0, 5, 27, 2]);
+  installBricks(layer, 131072 - 128, 0, [127, 5, 0, 3]);
+  drain(layer, worker);
+  const unaffected = layer.meshChunks.get('8,1,0')!;
+  let disposed = 0;
+  layer.renderMeshes.get('0,0')!.geometry.addEventListener('dispose', () => disposed++);
+  assert.equal(layer.getPublishedCollisionColor(0, 5, 0), 1);
+  assert.equal(layer.meshChunks.get('8,0,0')!.geometry.index!.count, 30);
+  assert.equal(layer.retireGeneratedChunk(0, 0), true);
+  assert.equal(disposed, 1);
+  assert.equal(layer.renderMeshes.has('0,0'), false);
+  assert.equal(layer.meshChunks.size, 3);
+  assert.equal(layer.getPublishedCollisionColor(0, 5, 0), null);
+  assert.equal(layer.get(127, 5, 0), null);
+  assert.equal((layer as any).standardChunkPartitions.has('0,0'), false);
+  assert.deepEqual((layer as any).dirtyMeshChunks, new Set(['8,0,0', '8191,0,0']));
+  drain(layer, worker);
+  assert.equal(layer.meshChunks.get('8,0,0')!.geometry.index!.count, 36);
+  assert.equal(layer.meshChunks.get('8191,0,0')!.geometry.index!.count, 36);
+  assert.equal(layer.meshChunks.get('8,1,0'), unaffected);
+  // Immediately reverse and re-enter through the same face.
+  installBricks(layer, 0, 0, [0, 5, 0, 1, 127, 5, 0, 1]);
+  drain(layer, worker);
+  assert.equal(layer.meshChunks.get('8,0,0')!.geometry.index!.count, 30);
+  assert.equal(layer.getPublishedCollisionColor(0, 5, 0), 1);
+});
+
+test('retirement falls back without mutating active jobs, authored edits or dense chunks', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  installBricks(layer, 0, 0, [1, 1, 1, 1, 17, 1, 1, 2]);
+  layer.updateMesh();
+  assert.equal(layer.retireGeneratedChunk(0, 0), false);
+  drain(layer, worker);
+  layer.set(17, 1, 1, 3);
+  assert.equal(layer.retireGeneratedChunk(0, 0), false);
+  assert.equal(layer.get(1, 1, 1), 1);
+  assert.equal(layer.get(17, 1, 1), 3);
+  assert.equal(layer.getPublishedCollisionColor(17, 1, 1), 2);
+  drain(layer, worker);
+  const dense: number[] = [];
+  for (let i = 0; i < 129; i++) dense.push((i % 8) * 16, Math.floor(i / 8) * 16, 1, 3);
+  installBricks(layer, 128, 0, dense);
+  assert.equal(layer.retireGeneratedChunk(1, 0), false);
+  assert.equal(layer.get(128, 0, 1), 3);
+});
+
+test('transferred chunk arrays are adopted intact and recycled generation starts clean', () => {
+  const source = new Chunk(1, 2, null);
+  source.setLocalBlock(15, 255, 1, 1, 0x123456, 61);
+  const chunk = new Chunk(1, 2, null, source);
+  assert.equal(chunk.blocks, source.blocks);
+  assert.equal(chunk.colors, source.colors);
+  assert.equal(chunk.materials, source.materials);
+  assert.equal(chunk.colors[Chunk.getIndex(15, 255, 1)], 0x123456);
+  assert.throws(() => new Chunk(0, 0, null, { ...source, blocks: new Uint8Array(0) }), RangeError);
+  chunk.resetForTerrainGeneration();
+  const empty = new Chunk(1, 2, null);
+  assert.deepEqual(chunk.blocks, empty.blocks);
+  assert.deepEqual(chunk.colors, empty.colors);
+  assert.deepEqual(chunk.materials, empty.materials);
 });
 
 test('the world prepares handoff materials only for published micro draws, including unbatching', () => {
@@ -305,7 +583,30 @@ test('a micro mesh pool balances snapshots and matches local meshing', () => {
     pooled.updateMesh();
   }
   assert.equal(pooled.dirty, false);
+  assert.deepEqual([primary.tablesSent, extra.tablesSent], [1, 1]);
   assert.deepEqual(meshData(pooled), meshData(local), 'results arriving from either worker publish identically');
+});
+
+test('a color mode change invalidates in-flight mesh colors and refreshes the worker table', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  const enabled = THREE.ColorManagement.enabled;
+  try {
+    layer.set(8, 1, 8, 0x336699);
+    layer.updateMesh();
+    assert.equal(worker.tablesSent, 1);
+    THREE.ColorManagement.enabled = !enabled;
+    worker.complete();
+    layer.updateMesh();
+    assert.equal(layer.meshChunks.size, 0);
+    assert.equal(worker.tablesSent, 2);
+    drain(layer, worker);
+    const local = new MicroVoxelLayer();
+    local.set(8, 1, 8, 0x336699);
+    local.updateMesh();
+    assert.deepEqual(meshData(layer), meshData(local));
+  } finally {
+    THREE.ColorManagement.enabled = enabled;
+  }
 });
 
 test('a failing pool worker disables the whole pool without losing partitions', () => {
@@ -479,6 +780,66 @@ function emptyTerrainResult(world: any, job: any) {
     blocks: chunk.blocks, terrainColors: chunk.colors, terrainMaterials: chunk.materials,
     terrainDetails: chunk.terrainDetails, mesh: world.mesher.buildChunkMeshData(chunk) };
 }
+
+test('cached detail resumes by wrapped distance, preserves ties and refocuses a partially restored window', () => {
+  const world = new World(new THREE.Scene()) as any;
+  world.setRenderDistance(4);
+  const restored: string[] = [];
+  world.ensureProceduralMicroChunk = (chunk: Chunk) => {
+    const key = World.getChunkKey(chunk.cx, chunk.cz);
+    restored.push(key);
+    world.proceduralMicroChunks.add(key);
+  };
+  for (const [x, z] of [[1020, 0], [1022, 0], [0, 126], [3, 0]]) {
+    world.chunks.set(World.getChunkKey(x, z), new Chunk(x, z, world));
+  }
+  const step = () => world.processPendingProceduralMicroChunks(performance.now(), 0);
+  world.updateChunksAround(0, 0, false);
+  step();
+  // Both wrapped neighbors are two chunks away. Keep insertion order.
+  assert.deepEqual(restored, ['1022,0']);
+  world.updateChunksAround(16, 16, false);
+  step();
+  assert.deepEqual(restored, ['1022,0', '3,0']);
+  step();
+  step();
+  assert.deepEqual(restored, ['1022,0', '3,0', '0,126']);
+  assert.equal(world.pendingProceduralMicroChunks.size, 0, 'discard departed keys without restoring their detail');
+});
+
+test('only a timed-out idle slice with cached details waiting requests a shorter retry', t => {
+  const world = new World(new THREE.Scene()) as any;
+  world.lastStreamCenterKey = '0,0';
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'requestIdleCallback', previous);
+    else Reflect.deleteProperty(globalThis, 'requestIdleCallback');
+  });
+  const waits: number[] = [], budgets: number[] = [];
+  let callback: IdleRequestCallback;
+  Object.defineProperty(globalThis, 'requestIdleCallback', { configurable: true,
+    value(fn: IdleRequestCallback, options: IdleRequestOptions) {
+      callback = fn;
+      waits.push(options.timeout!);
+      return waits.length;
+    },
+  });
+  world.updateChunksAround = (_x: number, _z: number, _work: boolean, ms: number) => budgets.push(ms);
+  const run = (didTimeout: boolean) => {
+    world.scheduleStreamingWork();
+    world.scheduleStreamingWork();
+    callback({ didTimeout, timeRemaining: () => didTimeout ? 0 : 6 });
+  };
+  run(true);
+  run(true);
+  world.pendingProceduralMicroChunks.set('2,0', new Chunk(2, 0, world));
+  run(false);
+  run(true);
+  world.pendingProceduralMicroChunks.clear();
+  run(true);
+  assert.deepEqual(waits, [50, 50, 24, 50, 50]);
+  assert.deepEqual(budgets, [1, 1, 3, 1, 1]);
+});
 
 test('terrain worker completion starts bounded lookahead without waiting for an idle callback', t => {
   const world = new World(new THREE.Scene()) as any;

@@ -2,6 +2,7 @@ import { TERRAIN_GENERATOR_ASTRA, ASTRA_CITY_ZONE, ASTRA_REFINEMENT, isAstraLand
 import { monumentWindows, withinMonument } from '@entropydrop/space-engine/worldgen/astra63/AstraSites.ts';
 import type { SurfaceZoneSnapshot, DistantChunkSnapshot, VoxelSurfaceMip } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { isEmissiveVoxelMaterial, isMetalVoxelMaterial } from '@entropydrop/space-engine/voxel/VoxelMaterials.ts';
+import { readSurfaceBytes, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 
 export const SURFACE_ZONE_SCHEMA_VERSION = 7;
 export const SURFACE_ZONE_SAMPLES_PER_CHUNK_AXIS = 16;
@@ -39,18 +40,19 @@ export interface SurfaceCacheRecord {
 }
 
 /** Compress a surface snapshot record with gzip when it reduces stored size. */
-export async function encodeSurfaceCacheRecord(digest: string, bytes: Uint8Array): Promise<SurfaceCacheRecord> {
-  const raw: SurfaceCacheRecord = { digest, bytes, encodingVersion: 1 };
-  if (bytes.byteLength < 1024 || typeof CompressionStream !== 'function'
-    || typeof DecompressionStream !== 'function') return raw;
-  try {
-    const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream('gzip'));
-    const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
-    if (compressed.byteLength < bytes.byteLength) {
-      return { digest, bytes: compressed, codec: 'gzip', rawSize: bytes.byteLength, encodingVersion: 1 };
-    }
-  } catch { /* Compression is optional, just like the disk cache. */ }
-  return raw;
+export async function encodeSurfaceCacheRecord(digest: string, bytes: SurfaceBytes): Promise<SurfaceCacheRecord> {
+  const size = surfaceByteLength(bytes);
+  if (size >= 1024 && typeof CompressionStream === 'function' && typeof DecompressionStream === 'function') {
+    try {
+      const source = bytes instanceof Uint8Array ? new Blob([bytes as Uint8Array<ArrayBuffer>]) : bytes;
+      const stream = source.stream().pipeThrough(new CompressionStream('gzip'));
+      const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+      if (compressed.byteLength < size) {
+        return { digest, bytes: compressed, codec: 'gzip', rawSize: size, encodingVersion: 1 };
+      }
+    } catch { /* Compression is optional, just like the disk cache. */ }
+  }
+  return { digest, bytes: await readSurfaceBytes(bytes), encodingVersion: 1 };
 }
 
 /** Decode a surface snapshot record from IndexedDB while enforcing declared bounds. */

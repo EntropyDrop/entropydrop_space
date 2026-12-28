@@ -23,6 +23,17 @@ test('streamed bounds match first-draw sorting for empty, sparse and remeshed te
     const local = meshGeometry(chunk);
     local.computeBoundingSphere();
     assert.ok(streamed.geometry.boundingSphere?.equals(local.boundingSphere!));
+    for (const name of ['position', 'normal', 'color'] as const) {
+      const actual = streamed.geometry.getAttribute(name), expected = local.getAttribute(name);
+      assert.equal(actual.itemSize, expected.itemSize);
+      assert.equal(actual.normalized, expected.normalized);
+      assert.deepEqual(actual.array, expected.array);
+    }
+    assert.equal(streamed.geometry.getAttribute('normal').array, data.normals);
+    assert.equal(streamed.geometry.getAttribute('position').array, data.positions);
+    assert.ok(streamed.geometry.index!.array instanceof Uint32Array);
+    assert.deepEqual([...streamed.geometry.index!.array], [...local.index!.array]);
+    assert.deepEqual(streamed.geometry.groups, local.groups);
   }
 });
 

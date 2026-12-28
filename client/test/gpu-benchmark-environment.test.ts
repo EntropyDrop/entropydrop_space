@@ -3,6 +3,39 @@ import assert from 'node:assert/strict';
 import { benchmarkElementVisible, assertGpuBenchmarkEnvironment } from '../src/dev/GpuBenchmarkEnvironment.ts';
 import { sceneReplayRoles } from '../src/dev/GpuSceneReplay.ts';
 import { routePose, summarizeCrossings } from '../src/dev/TurnPerformanceBenchmark.ts';
+import { summarizeCadence, summarizeGC } from '../tools/benchmark-gc.ts';
+
+test('motion diagnostics distinguish a cadence change from isolated long gaps at either rate', () => {
+  const samples = Array.from({ length: 161 }, (_, i) => ({ gap: i <= 80 ? 16.6 : 33.3, gcMs: 0 }));
+  samples[0].gap = 200; // The first callback has no measured predecessor.
+  samples[30] = { gap: 33.3, gcMs: 4 };
+  samples[94] = { gap: 33.3, gcMs: 3 };
+  samples[160].gap = 55;
+  assert.deepEqual(summarizeCadence(samples), {
+    intervals: 160, blockMedianMs: [16.6, 33.3], longGaps: 2, longGapsWithGC: 1,
+  });
+  const plain = Array.from({ length: 82 }, () => ({ gap: 8.3 }));
+  plain[81].gap = 16.6;
+  assert.deepEqual(summarizeCadence(plain), { intervals: 81, blockMedianMs: [8.3], longGaps: 1 });
+});
+
+test('motion GC diagnostics match pauses to the next gap and exclude workers, warmup and teardown', () => {
+  const mark = (ts: number) => ({ ts, pid: 4, tid: 7, name: 'space-benchmark-frame' });
+  const pause = (ts: number, dur: number, name = 'MinorGC') => ({ ...mark(ts), name, ph: 'X', dur });
+  const events = [mark(0), pause(-1000, 500), pause(2000, 1500),
+    { ...pause(2100, 500), tid: 9 }, { ...pause(3000, 120), pid: 2 },
+    pause(6000, 8250, 'MajorGC'), mark(30000), pause(33000, 600), mark(46000), pause(46000, 750)];
+  const samples = [{ gap: 17 }, { gap: 30 }, { gap: 16 }];
+  const result = summarizeGC(events.reverse(), samples);
+  assert.deepEqual(samples, [{ gap: 17 }, { gap: 30, gcMs: 9.75 }, { gap: 16, gcMs: .6 }]);
+  assert.deepEqual(result.minor, { count: 2, totalMs: 2.1, p95Ms: 1.5, maxMs: 1.5 });
+  assert.equal(result.major.count, 1);
+  assert.equal(result.gapsWithGC, 2);
+  assert.equal(result.over25msWithGC, 1);
+  assert.throws(() => summarizeGC(events.filter(e => e.ts !== 0), samples), /markers/);
+  assert.deepEqual(summarizeGC([mark(0), mark(10)], samples.slice(0, 2)).major,
+    { count: 0, totalMs: 0, p95Ms: 0, maxMs: 0 });
+});
 
 test('the turn route alternates rapid yaw with 45 frames of exact stillness', () => {
   const pose = (i: number) => routePose(i, { frames: 720, kind: 'turns' }, .25, -.5);

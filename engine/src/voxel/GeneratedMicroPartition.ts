@@ -1,5 +1,6 @@
 import { TORUS_SIZE_X, TORUS_SIZE_Z } from '../torus/TorusWorld.ts';
 import { MICRO_DIVISIONS } from './MicroGrid.ts';
+import { isTranslucentVoxelMaterial } from './VoxelMaterials.ts';
 
 const ROW = TORUS_SIZE_X * MICRO_DIVISIONS;
 const PLANE = ROW * TORUS_SIZE_Z * MICRO_DIVISIONS;
@@ -40,7 +41,10 @@ export class GeneratedMicroPartition {
   }
 
   valueAt(packed: number): number | undefined {
-    const x = packed & 15, z = Math.floor(packed / ROW) & 15, y = Math.floor(packed / PLANE) & 15;
+    return this.localValue(packed & 15, Math.floor(packed / PLANE) & 15, Math.floor(packed / ROW) & 15);
+  }
+
+  private localValue(x: number, y: number, z: number): number | undefined {
     const range = ((x >> 3) + (z >> 3) * 2 + (y >> 3) * 4) * 2;
     const start = this.ranges[range], end = this.ranges[range + 1];
     const slot = (x & 7) + (z & 7) * 8 + (y & 7) * 64;
@@ -54,6 +58,34 @@ export class GeneratedMicroPartition {
       else hi = mid;
     }
     return undefined;
+  }
+
+  /** Does adding or removing this partition change a face owned by the
+   * neighbor? Only aligned cell pairs can change the greedy mesh. The direction
+   * is from this partition to the neighbor, including across a torus seam. */
+  occludesNeighbor(neighbor: GeneratedMicroPartition, dx: number, dy: number, dz: number) {
+    if (!dy && (this.maxY < neighbor.minY || neighbor.maxY < this.minY)) return false;
+    // Each brick occupies two consecutive range slots in X/Z/Y bit order.
+    // Check only the four touching brick pairs on the shared face.
+    const bit = dx ? 2 : dz ? 4 : 8;
+    const positive = dx + dy + dz > 0;
+    const axis = dx ? 0 : dy ? 1 : 2;
+    const edge = positive ? 15 : 0;
+    const records = this.records;
+    for (let r = 0; r < 16; r += 2) {
+      if (Boolean(r & bit) !== positive) continue;
+      const opposite = r ^ bit;
+      if (neighbor.ranges[opposite] === neighbor.ranges[opposite + 1]) continue;
+      for (let i = this.ranges[r]; i < this.ranges[r + 1]; i += 4) {
+        if ((records[i + axis] & 15) !== edge) continue;
+        const facing = neighbor.localValue((records[i] & 15) - dx * 15,
+          (records[i + 1] & 15) - dy * 15, (records[i + 2] & 15) - dz * 15);
+        // A solid face stays visible through glass. Glass against glass is hidden.
+        if (facing !== undefined && (!isTranslucentVoxelMaterial(records[i + 3] >>> 24)
+          || isTranslucentVoxelMaterial(facing >>> 24))) return true;
+      }
+    }
+    return false;
   }
 
   *brickRuns(): Generator<Uint32Array> {

@@ -63,14 +63,14 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
       request.terrainGeneratorVersion,
     );
     const world = makeWorkerWorld(terrainGen);
-    const chunk = new Chunk(wrapChunkX(request.cx), wrapChunkZ(request.cz), world);
+    const storage = request.blocksBuffer && request.colorsBuffer && request.materialsBuffer ? {
+      blocks: new Uint8Array(request.blocksBuffer),
+      colors: new Uint32Array(request.colorsBuffer),
+      materials: new Uint8Array(request.materialsBuffer),
+    } : undefined;
+    const chunk = new Chunk(wrapChunkX(request.cx), wrapChunkZ(request.cz), world, storage);
 
     if (request.type === 'generate') {
-      if (request.blocksBuffer && request.colorsBuffer && request.materialsBuffer) {
-        chunk.blocks = new Uint8Array(request.blocksBuffer);
-        chunk.colors = new Uint32Array(request.colorsBuffer);
-        chunk.materials = new Uint8Array(request.materialsBuffer);
-      }
       const generated = terrainGen.generateChunk(chunk);
       const indexed = chunk.terrainDetailBricks ? undefined : indexTerrainDetails(generated);
       const terrainDetails = indexed?.records ?? generated;
@@ -104,9 +104,6 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
       return;
     }
 
-    chunk.blocks = new Uint8Array(request.blocksBuffer);
-    chunk.colors = new Uint32Array(request.colorsBuffer);
-    chunk.materials = new Uint8Array(request.materialsBuffer);
     chunk.setGeneratedOccupiedYRange(request.minOccupiedY, request.maxOccupiedY);
     chunk.hasGenerated = true;
     const mesh = mesher.buildStreamedChunkMeshData(chunk);

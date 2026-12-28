@@ -343,12 +343,17 @@ function makeEdsz(zoneX: number, zoneZ: number, seed: number, version: number, s
 test('local distant terrain bakes closest zones first without network calls, restores from disk cache, and clears cleanly', async () => {
   const blobs = new Map<string, Uint8Array>();
   const manifests = new Map<string, string>();
+  let count = 0, saved!: () => void;
+  const persisted = new Promise<void>(resolve => { saved = resolve; });
   const cache: SurfaceByteCache = {
     async get(digest) { return blobs.get(digest)?.slice(); },
     async put(digest, bytes) { blobs.set(digest, bytes.slice()); },
     async remove(digest) { blobs.delete(digest); },
     async getManifest(key) { return manifests.get(key); },
-    async putManifest(key, manifest) { manifests.set(key, manifest); },
+    async putManifest(key, manifest) {
+      manifests.set(key, manifest);
+      if (++count === 2) saved();
+    },
     async clearWorldSnapshots(key, digests) {
       manifests.delete(key);
       for (const digest of digests) blobs.delete(digest);
@@ -366,7 +371,10 @@ test('local distant terrain bakes closest zones first without network calls, res
       postMessage(req) {
         bakedOrder.push([req.zoneX, req.zoneZ]);
         pendingRespond = () => {
-          const levels = [2, 4, 8, 16, 32, 64].map(size => makeEdsz(req.zoneX, req.zoneZ, req.seed, req.version, size));
+          const levels = [2, 4, 8, 16, 32, 64].map(size => {
+            const level = makeEdsz(req.zoneX, req.zoneZ, req.seed, req.version, size);
+            return size === 2 ? { ...level, bytes: new Blob([level.bytes]) } : level;
+          });
           fakeWorker.onmessage?.({ data: { requestId: req.requestId, zoneX: req.zoneX, zoneZ: req.zoneZ, levels } } as MessageEvent);
         };
       },
@@ -408,8 +416,8 @@ test('local distant terrain bakes closest zones first without network calls, res
   pendingRespond!();
   assert.ok(terminated >= 1);
 
-  // Let async coarse-to-fine cache writes and manifest commit settle.
-  await new Promise(resolve => setTimeout(resolve, 10));
+  // Both bakes must finish their asynchronous Blob reads and manifest commits.
+  await persisted;
 
   // A fresh session immediately restores the previously cached zone from IndexedDB on entry.
   const restoredRemote = createLocalDistantTerrainRemote(42, 3, {

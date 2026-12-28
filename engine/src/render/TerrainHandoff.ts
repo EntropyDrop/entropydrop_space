@@ -155,28 +155,31 @@ export class TerrainHandoff {
     return this.enabled.value && draws?.length === 1 ? draws[0] : undefined;
   }
 
+  private prepareDraws(root: THREE.Object3D) {
+    // Bend before cloning so both pipelines share exactly the same position,
+    // normal and emission nodes, including the shadow deformation.
+    hookSceneMaterials(root);
+    root.updateWorldMatrix(true, true);
+    const draws: NearDraw[] = [];
+    const origin = new THREE.Vector3();
+    root.traverse(object => {
+      const mesh = object as THREE.Mesh, material = mesh.material;
+      if (!material) return;
+      const pairs = (Array.isArray(material) ? material : [material]).map(source => this.materialPair(source));
+      mesh.getWorldPosition(origin);
+      draws.push({ mesh, index: this.index(Math.floor((origin.x + .01) / 16), Math.floor((origin.z + .01) / 16)),
+        opaque: Array.isArray(material) ? pairs.map(pair => pair.opaque) : pairs[0].opaque,
+        masked: Array.isArray(material) ? pairs.map(pair => pair.masked) : pairs[0].masked,
+        farOpaque: Array.isArray(material) ? pairs.map(pair => pair.farOpaque) : pairs[0].farOpaque,
+        farMasked: Array.isArray(material) ? pairs.map(pair => pair.farMasked) : pairs[0].farMasked });
+    });
+    this.roots.set(root, draws);
+    return draws;
+  }
+
   hook(root: THREE.Object3D) {
-    let draws = this.roots.get(root);
-    if (!draws) {
-      // Bend before cloning so both pipelines share exactly the same position,
-      // normal and emission nodes, including the shadow deformation.
-      hookSceneMaterials(root);
-      root.updateWorldMatrix(true, true);
-      draws = [];
-      const origin = new THREE.Vector3();
-      root.traverse(object => {
-        const mesh = object as THREE.Mesh, material = mesh.material;
-        if (!material) return;
-        const pairs = (Array.isArray(material) ? material : [material]).map(source => this.materialPair(source));
-        mesh.getWorldPosition(origin);
-        draws!.push({ mesh, index: this.index(Math.floor((origin.x + .01) / 16), Math.floor((origin.z + .01) / 16)),
-          opaque: Array.isArray(material) ? pairs.map(pair => pair.opaque) : pairs[0].opaque,
-          masked: Array.isArray(material) ? pairs.map(pair => pair.masked) : pairs[0].masked,
-          farOpaque: Array.isArray(material) ? pairs.map(pair => pair.farOpaque) : pairs[0].farOpaque,
-          farMasked: Array.isArray(material) ? pairs.map(pair => pair.farMasked) : pairs[0].farMasked });
-      });
-      this.roots.set(root, draws);
-    }
+    // Only the first visit needs a traversal closure and its captured state.
+    const draws = this.roots.get(root) ?? this.prepareDraws(root);
     // Reclassify on every culling pass: a reversal must return to the masked
     // shader before the next draw. Do not allocate materials/arrays per frame.
     for (let i = 0; i < draws.length; i++) {

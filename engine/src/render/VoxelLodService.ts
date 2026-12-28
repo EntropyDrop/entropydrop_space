@@ -15,6 +15,9 @@ export type VoxelLodResponse =
   | { type: 'done'; id: number; stats: VoxelLodStats }
   | { type: 'error'; message: string };
 export interface VoxelLodPort {
+  /** The port copies source bytes before postMessage returns. Custom ports
+   * that retain messages instead receive a dedicated transferable array. */
+  readonly copiesSourceParts?: boolean;
   onmessage: ((event: { data: VoxelLodResponse }) => void) | null;
   onerror: ((event: { message: string }) => void) | null;
   postMessage(command: VoxelLodCommand, transfer?: ArrayBuffer[]): void;
@@ -24,6 +27,7 @@ export interface VoxelLodPort {
 /** Adapt browser events to the same small protocol as the cooperative backend. */
 export function createWorkerVoxelLodPort(worker: Pick<Worker, 'postMessage' | 'terminate' | 'onmessage' | 'onerror'>): VoxelLodPort {
   const port: VoxelLodPort = {
+    copiesSourceParts: true,
     onmessage: null,
     onerror: null,
     postMessage(command, transfer = []) { worker.postMessage(command, transfer); },
@@ -165,7 +169,7 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
 /** Same planner and protocol, with cooperative slices rather than a blocking
  * synchronous rebuild if a browser cannot create (or loses) its worker. */
 export function createCooperativeVoxelLodPort(): VoxelLodPort {
-  const port: VoxelLodPort = { onmessage: null, onerror: null,
+  const port: VoxelLodPort = { copiesSourceParts: true, onmessage: null, onerror: null,
     postMessage(command) { service.handle(command); }, terminate() { service.dispose(); } };
   const service = createVoxelLodService(response => port.onmessage?.({ data: response }), 1, false);
   return port;

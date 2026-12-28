@@ -1,5 +1,5 @@
 import { surfaceCacheDatabaseName } from './SpaceStorageNamespace.ts';
-import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
+import { SurfaceCacheWrites, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 import {
   encodeSurfaceCacheRecord,
   decodeSurfaceCacheRecord,
@@ -17,6 +17,7 @@ export { encodeSurfaceCacheRecord, decodeSurfaceCacheRecord, type SurfaceCacheRe
 export interface SurfaceByteCache {
   get(digest: string): Promise<Uint8Array | undefined>;
   put(digest: string, bytes: Uint8Array): Promise<void>;
+  putBlob?(digest: string, bytes: Blob): Promise<void>;
   remove(digest: string): Promise<void>;
   getManifest?(key: string): Promise<string | undefined>;
   putManifest?(key: string, manifest: string): Promise<void>;
@@ -136,8 +137,8 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
     }, 250);
     touchTimer.unref?.();
   }
-  const writes = new SurfaceCacheWrites(async (digest, bytes) => {
-    if (bytes.byteLength > MAX_ENTRY_BYTES || !await open()) return;
+  const writes = new SurfaceCacheWrites<SurfaceBytes>(async (digest, bytes) => {
+    if (surfaceByteLength(bytes) > MAX_ENTRY_BYTES || !await open()) return;
     let quota: number | undefined;
     try { quota = (await navigator.storage?.estimate())?.quota; } catch { /* optional */ }
     const budget = surfaceDiskBudget(quota);
@@ -259,6 +260,7 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
       return bytes;
     },
     put: (digest, bytes) => writes.enqueue(digest, bytes),
+    putBlob: (digest, bytes) => writes.enqueue(digest, bytes),
     async remove(digest) {
       touches.delete(digest);
       await transact<void>([STORE, META, ACCOUNTING], 'readwrite', transaction => {

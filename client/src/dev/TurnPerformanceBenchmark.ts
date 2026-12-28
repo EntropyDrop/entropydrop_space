@@ -9,7 +9,7 @@ import { frameMetrics } from './FrameMetrics.ts';
 
 export type TurnProbeOptions = { durationMs?: number; gpu?: boolean; motion?: 'sweep' | 'rapid' | 'fixed';
   route?: { kind: 'cruise' | 'flight' | 'turns' | 'crossings'; frames: number };
-  hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean;
+  hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean; traceGC?: boolean;
   /** Only for synchronous render-state switches. CSS/compositor changes have
    * asynchronous effects and must use separate, settled runs instead. */
   variant?: { label: string; enabled: boolean; orderSeed?: number; set(enabled: boolean): void } };
@@ -150,6 +150,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
       const deadline = performance.now() + 180000;
       undo.push(interceptMethod(game, 'animate', (original, args) => {
         if (finished) return original(...args);
+        if (options.traceGC && route && started) performance.mark('space-benchmark-frame');
         const now = performance.now(), stamp = route ? now : Number(args[0]) || now, elapsed = started ? now - started : 0;
         if (origin && route) {
           if (started) {
@@ -270,6 +271,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
       metrics: Object.fromEntries(Object.entries(metrics).map(([name, values]) => [name, summarize(values)])),
       fps: 1000 / summarize(metrics.frame).mean };
   } finally {
+    if (options.traceGC) performance.clearMarks('space-benchmark-frame');
     await pending; timeline?.dispose(); undo.reverse().forEach(restore => restore());
     panels.forEach((p, i) => { if (display[i][0]) p.style.setProperty('display', display[i][0], display[i][1]); else p.style.removeProperty('display'); });
     game.controller.yaw = saved.yaw; game.controller.pitch = saved.pitch;

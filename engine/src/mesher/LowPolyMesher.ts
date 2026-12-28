@@ -43,6 +43,8 @@ export type ChunkMeshData = {
   occupiedMaxY: number;
   /** Local-space sort bounds computed before transfer. */
   boundingSphere?: [number, number, number, number];
+  /** Worker publications can already use the WebGPU snorm8x4 layout. */
+  normalItemSize?: 4;
   positions: Uint8Array | Uint16Array | Float32Array | null;
   normals: Int8Array | null;
   colors: Uint8Array | null;
@@ -361,6 +363,21 @@ export class LowPolyMesher {
   buildStreamedChunkMeshData(chunk: Chunk): ChunkMeshData {
     const data = this.buildChunkMeshData(chunk);
     if (data.positions?.length) {
+      // Transferred buffers move between threads without a copy. Expand the
+      // compact kernel output here, before Three uploads the incoming strip.
+      if (!(data.positions instanceof Float32Array)) data.positions = new Float32Array(data.positions);
+      if (data.normals) {
+        const packed = data.normals;
+        const padded = new Int8Array(packed.length / 3 * 4);
+        for (let i = 0, dest = 0; i < packed.length; i += 3, dest += 4) {
+          padded[dest] = packed[i]; padded[dest + 1] = packed[i + 1]; padded[dest + 2] = packed[i + 2];
+        }
+        data.normals = padded;
+        data.normalItemSize = 4;
+      }
+      // r183 widens 16-bit indices at first upload. The mesher emits only
+      // triangles and switches to 32 bits before vertex 65535 is reachable.
+      if (data.indices instanceof Uint16Array) data.indices = new Uint32Array(data.indices);
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
       geometry.computeBoundingSphere();
@@ -388,7 +405,7 @@ export class LowPolyMesher {
       if (!meshData.positions || !meshData.normals || !meshData.colors || !meshData.indices) return;
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', alignedVertexAttribute(meshData.positions, 3));
-      geometry.setAttribute('normal', alignedVertexAttribute(meshData.normals, 3, true));
+      geometry.setAttribute('normal', alignedVertexAttribute(meshData.normals, meshData.normalItemSize ?? 3, true));
       geometry.setAttribute('color', alignedVertexAttribute(meshData.colors, 4, true));
       geometry.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
       if (meshData.boundingSphere) {

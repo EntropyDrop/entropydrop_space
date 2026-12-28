@@ -1,14 +1,17 @@
 /// <reference lib="webworker" />
 
-import { buildMicroMeshSnapshot, type MicroMeshSnapshot, type MicroMeshResult } from './MicroMeshSnapshot.ts';
+import { buildMicroMeshSnapshot, type MicroMeshRequest, type MicroMeshResult } from './MicroMeshSnapshot.ts';
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
-scope.onmessage = (event: MessageEvent<MicroMeshSnapshot>) => {
+let linear: Float64Array | undefined;
+scope.onmessage = (event: MessageEvent<MicroMeshRequest>) => {
   const request = event.data;
   try {
-    const mesh = buildMicroMeshSnapshot(request);
+    if (request.linear) linear = request.linear;
+    if (!linear) throw Error('Missing micro mesh color table');
+    const mesh = buildMicroMeshSnapshot({ ...request, linear });
     const result: MicroMeshResult = { requestId: request.requestId, mesh };
-    scope.postMessage(result, [mesh.positions.buffer, mesh.normals.buffer, mesh.colors.buffer, mesh.indices.buffer]);
+    scope.postMessage(result, [mesh.positions.buffer]);
   } catch (error) {
     const result: MicroMeshResult = { requestId: request.requestId, error: String(error) };
     scope.postMessage(result);
