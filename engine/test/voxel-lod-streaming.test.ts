@@ -214,6 +214,48 @@ for (const backend of ['worker', 'cooperative'] as const) test(`${backend} prese
   } finally { layer.dispose(); reference.dispose(); handoff.texture.dispose(); }
 });
 
+test('empty worlds warm both shared page programs before the first offline zone arrives', () => {
+  const handoff = new TerrainHandoff();
+  const layer = new DistantVoxelLayer(handoff.texture, { synchronous: true });
+  const view = new THREE.Frustum();
+  for (const plane of view.planes) plane.set(new THREE.Vector3(), 1);
+  try {
+    layer.setMergedBuffersEnabled(true);
+    const end = layer.beginProgramWarmup();
+    const warm = layer.group.children.filter(mesh => mesh.userData.voxelArena) as THREE.Mesh<THREE.InstancedBufferGeometry, THREE.Material>[];
+    assert.equal(warm.length, 2);
+    const keys = new Set(warm.map(mesh => mesh.material.customProgramCacheKey()));
+    assert.equal(keys.size, 2);
+    let disposed = 0;
+    for (const mesh of warm) {
+      const page = mesh.userData.voxelArenaPage;
+      assert.equal(page.map.itemSize, 1);
+      assert.equal(page.data.count, 64);
+      assert.ok(page.data.array.every((v: number) => v === 0));
+      assert.equal(mesh.geometry.instanceCount, 1);
+      mesh.material.addEventListener('dispose', () => disposed++);
+    }
+    layer.updateView(view, camera, 720, 1, 32768, 100000);
+    assert.equal(layer.group.userData.voxelArenaStats.pages, 0);
+    assert.equal(layer.group.userData.voxelArenaStats.residentFaces, 0);
+    end(); end();
+    assert.equal(layer.group.children.length, 0);
+    assert.equal(disposed, 0);
+    const again = layer.beginProgramWarmup();
+    assert.ok(warm.every(mesh => mesh.parent === layer.group));
+    again();
+    layer.install(source());
+    for (let i = 0; i < 20; i++) layer.updateView(view, camera, 720, 1, 32768, 100000);
+    const real = layer.group.children.find(mesh => mesh.userData.voxelArena)!;
+    assert.ok(real && !warm.includes(real as typeof warm[number]));
+    assert.deepEqual(keys, new Set([real.userData.maskedMaterial.customProgramCacheKey(),
+      real.userData.opaqueMaterial.customProgramCacheKey()]));
+    assert.notEqual(real.userData.voxelArenaPage, warm[0].userData.voxelArenaPage);
+    layer.setMergedBuffersEnabled(false);
+    assert.equal(disposed, 2);
+  } finally { layer.dispose(); handoff.texture.dispose(); }
+});
+
 test('entry warm-up draws one empty face with each source material and leaves no trace', () => {
   const handoff = new TerrainHandoff();
   const layer = new DistantVoxelLayer(handoff.texture, { synchronous: true });
@@ -224,7 +266,7 @@ test('entry warm-up draws one empty face with each source material and leaves no
     for (let i = 0; i < 20; i++) layer.updateView(view, camera, 720, 1, 32768, 100000);
     const before = [...layer.group.children], stats = { ...layer.group.userData.voxelArenaStats };
     const end = layer.beginProgramWarmup();
-    const warm = layer.group.children.filter(mesh => !before.includes(mesh)) as THREE.Mesh<THREE.InstancedBufferGeometry>[];
+    const warm = layer.group.children.filter(mesh => !before.includes(mesh) && !mesh.userData.voxelArena) as THREE.Mesh<THREE.InstancedBufferGeometry>[];
     assert.equal(warm.length, 2);
     const real = before.find(mesh => mesh.userData.opaqueMaterial && !mesh.userData.voxelArena)!;
     assert.deepEqual(new Set(warm.map(mesh => mesh.material)),
@@ -346,7 +388,9 @@ test('publication obeys the byte budget across frames and empty tiles clear old 
       color: new Uint8Array(90000), direction: new Uint8Array(30000), emission: new Uint8Array(30000) }));
     const first = tiles[0];
     port!.onmessage?.({ data: { type: 'tiles', id: build.id, tiles } });
-    tick(layer);
+    const switching = () => layer.updateView(frustum, camera, 720, 1, 32768, 100000, false, true);
+    switching();
+    assert.ok(layer.group.userData.voxelLodWorkStats.publications > 0, 'never delay the first far terrain');
     assert.ok(layer.group.userData.voxelLodWorkStats.publications < 3, '1.35 MB cannot all publish in one frame');
     for (let i = 0; i < 10 && layer.group.userData.voxelLodWorkStats.publications < 3; i++) {
       tick(layer);
@@ -357,7 +401,12 @@ test('publication obeys the byte budget across frames and empty tiles clear old 
     const empty = { ...first, count: 0, offset: new Uint16Array(0), span: new Uint16Array(0),
       color: new Uint8Array(0), direction: new Uint8Array(0), emission: new Uint8Array(0) };
     port!.onmessage?.({ data: { type: 'tiles', id: build.id, tiles: [empty] } });
-    tick(layer);
+    switching();
+    assert.equal(layer.group.userData.voxelLodWorkStats.pendingTiles, 1);
+    assert.equal(commands.filter(command => command.type === 'ack').length, 1);
+    switching();
+    assert.equal(layer.group.userData.voxelLodWorkStats.pendingTiles, 0, 'only defer one frame per packet');
+    assert.equal(commands.filter(command => command.type === 'ack').length, 2);
     await delay(TERRAIN_FADE_MS + 10); tick(layer);
     assert.ok(!layer.group.children.some(mesh => mesh.name.includes(':0:')), 'removed geometry fades out completely');
   } finally { layer.dispose(); handoff.texture.dispose(); }

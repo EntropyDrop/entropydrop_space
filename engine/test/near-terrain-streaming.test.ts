@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { TERRAIN_GENERATOR_SKYWEAVE, TerrainGenerator } from '../src/worldgen/TerrainGenerator.ts';
+import {
+  TERRAIN_GENERATOR_AETHER_ARCHIPELAGO, TERRAIN_GENERATOR_COPPER_METROPOLIS,
+  TERRAIN_GENERATOR_SKYWEAVE, TerrainGenerator,
+} from '../src/worldgen/TerrainGenerator.ts';
 import { World } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
+import { indexTerrainDetails } from '../src/voxel/TerrainDetailBricks.ts';
 import { MicroVoxelLayer, MESH_QUEUE_RESORT_INTERVAL_MS, defaultMicroMeshWorkerCount } from '../src/voxel/MicroVoxelLayer.ts';
 import { buildMicroMeshSnapshot, type MicroMeshSnapshot } from '../src/voxel/MicroMeshSnapshot.ts';
 
@@ -67,6 +71,93 @@ test('worker micro meshes match local geometry, materials, vertical boundaries a
   drain(remote, worker);
   assert.deepEqual(meshData(remote), meshData(local));
   assert.equal(remote.getPublishedCollisionColor(15, 15, 15), local.getPublishedCollisionColor(15, 15, 15));
+});
+
+test('worker indexing preserves the last write, full-brick lookup and invalid-input fallback', () => {
+  const packed = [127, 2047, 127, 0xff123456, 0, 0, 0, 0x01998877];
+  for (let i = 511; i >= 0; i--) packed.push(i & 7, i >> 6, (i >> 3) & 7, i);
+  packed.push(5, 2, 7, 0xd1123456);
+  const input = new Uint32Array(packed);
+  const indexed = indexTerrainDetails(input)!;
+  assert.deepEqual(input, new Uint32Array(packed));
+  assert.deepEqual([...indexed.bricks], [0, 2048, 1, 65535, 2052, 0]);
+  const layer = new MicroVoxelLayer();
+  assert.equal(layer.setPackedTerrainCells(0, 0, indexed.records, () => true, indexed.bricks), 513);
+  for (let i = 0; i < 512; i++) {
+    assert.equal(layer.get(i & 7, i >> 6, (i >> 3) & 7), i === 189 ? 0x123456 : i);
+  }
+  assert.equal(layer.getMaterial(5, 2, 7), 209);
+  assert.equal(layer.get(127, 2047, 127), 0x123456);
+  assert.equal(layer.materials.size, 1);
+  for (const bad of [[], [1, 2, 3], [128, 0, 0, 0], [0, 2048, 0, 0], [0, 0, 128, 0]]) {
+    assert.equal(indexTerrainDetails(new Uint32Array(bad)), undefined);
+  }
+});
+
+test('loading and clearing a corner updates both wrapped halos at the matching height', () => {
+  const layer = new MicroVoxelLayer(), worker = attachWorker(layer);
+  layer.set(-1, 0, 0, 1);
+  layer.set(0, 0, -1, 2);
+  layer.set(-1, 32, 0, 3);
+  drain(layer, worker);
+  const neighborFaces = () => ['8191,0,0', '0,1023,0', '8191,0,2'].map(key =>
+    layer.meshChunks.get(key)!.geometry.index!.count / 6);
+  const bounds = { minX: -.15, maxX: .15, minY: -.01, maxY: .15, minZ: -.15, maxZ: .15 };
+  assert.deepEqual(neighborFaces(), [6, 6, 6]);
+  const { records, bricks } = indexTerrainDetails(new Uint32Array([0, 0, 0, 4]))!;
+  layer.setPackedTerrainCells(0, 0, records, () => true, bricks);
+  drain(layer, worker);
+  assert.deepEqual(neighborFaces(), [5, 5, 6]);
+  assert.equal(layer.getCollisionBoxesInAABB(bounds, true).length, 3);
+  layer.clearChunk(0, 0);
+  assert.equal(layer.getCollisionBoxesInAABB(bounds, true).length, 3);
+  drain(layer, worker);
+  assert.deepEqual(neighborFaces(), [6, 6, 6]);
+  assert.equal(layer.getCollisionBoxesInAABB(bounds, true).length, 2);
+});
+
+test('the world prepares handoff materials only for published micro draws, including unbatching', () => {
+  const world = new World(new THREE.Scene()), layer = world.microVoxels;
+  const handoff = world.distantSurface.handoff;
+  world.activeChunkKeys.add('0,0');
+  handoff.enabled.value = true;
+  for (const x of [1, 18, 35]) layer.set(x, 1, 1, 0x345678);
+  layer.updateMesh();
+  world.processInteractiveTerrainWork();
+  assert.equal(layer.renderMeshes.size, 1);
+  assert.equal(layer.meshChunks.size, 3);
+  for (const mesh of layer.renderMeshes.values()) assert.ok(handoff.getPrefetchDraw(mesh));
+  for (const mesh of layer.meshChunks.values()) assert.equal(handoff.getPrefetchDraw(mesh), undefined);
+  layer.setRenderBatchingEnabled(false);
+  world.processInteractiveTerrainWork();
+  assert.equal(layer.renderMeshes.size, 3);
+  for (const mesh of layer.renderMeshes.values()) assert.ok(handoff.getPrefetchDraw(mesh));
+});
+
+test('worker-indexed city and island details match direct installation, edits, meshes and collision', () => {
+  for (const [version, chunkZ] of [[TERRAIN_GENERATOR_COPPER_METROPOLIS, 58], [TERRAIN_GENERATOR_AETHER_ARCHIPELAGO, 59]]) {
+    const packed = new TerrainGenerator(42, version).generateChunk(new Chunk(500, chunkZ, null));
+    const { records, bricks } = indexTerrainDetails(packed)!;
+    assert.ok(bricks.length > 3);
+    const indexed = new MicroVoxelLayer(), reference = new MicroVoxelLayer();
+    const mx = 131072 - 128, mz = 16384 - 128;
+    const include = (x: number, y: number, z: number) => Chunk.getIndex(x >> 3, y >> 3, z >> 3) !== bricks[0];
+    indexed.setPackedTerrainCells(mx, mz, records, include, bricks);
+    reference.setPackedTerrainCells(mx, mz, packed, include);
+    assert.deepEqual(new Map(indexed.cells), new Map(reference.cells));
+    assert.deepEqual(new Map(indexed.materials), new Map(reference.materials));
+    const i = bricks[1], x = mx + records[i], y = records[i + 1], z = mz + records[i + 2];
+    for (const layer of [indexed, reference]) layer.set(x, y, z, 0xabcdef, null, 61);
+    const worker = attachWorker(indexed);
+    drain(indexed, worker);
+    reference.updateMesh();
+    assert.deepEqual(meshData(indexed), meshData(reference));
+    assert.equal(indexed.getPublishedCollisionColor(x, y, z), 0xabcdef);
+    indexed.clearChunk(1023, 127);
+    drain(indexed, worker);
+    assert.equal(indexed.cells.size, 0);
+    assert.equal(indexed.getPublishedCollisionColor(x, y, z), null);
+  }
 });
 
 test('indexed Skyweave detail matches editable cells and worker meshes at the wrapped world edge', () => {

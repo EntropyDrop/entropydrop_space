@@ -273,10 +273,11 @@ Run one job at a time from the workspace root. Give each run a fresh output path
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion flight --out /tmp/ultra-flight.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion cruise --cpu-rate 2 --out /tmp/ultra-cruise.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion turns --out /tmp/ultra-turns.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --out /tmp/ultra-crossings.json
 ```
 
 The offline world and terrain worker settle for three seconds before measurement.
-The HUD stays on. The two travel routes spin in place for the first quarter,
+The HUD stays on. The `cruise` and `flight` routes spin in place for the first quarter,
 then move 120 m (`cruise`) or 384 m (`flight`) and climb 24 m. The `turns`
 route stays in place and repeats a 15-frame turn followed by 45 still frames,
 varying the angle between 45 and 180 degrees. The default route has 720
@@ -284,6 +285,22 @@ fixed camera poses. Keep `--frames` identical between runs since changing the
 count changes the displacement per frame. The worker and game clock run in
 real time, so packet timing can vary. CPU throttling uses Chrome's emulation
 and leaves the GPU unchanged.
+
+The `crossings` route starts at (8200, 185, 1032) and flies 192 m east and
+192 m north at a fixed heading. It crosses both 16 m chunk axes together
+12 times, then holds the final pose for 60 frames. At Ultra, each crossing
+brings in 37 chunks and retires another 37. The fixture uses the 128-zone
+`dev_lod=world` scene. A fresh offline save can also have background zone
+generation and storage work during travel.
+
+Use `run.crossings.peakCpu` to compare the slower of each crossing callback
+and its successor. `peakGap` measures the longer of the two intervals
+following those callbacks. `settlingPeakCpu` applies the same two-draw
+test when the number of active fades drops. A strip can settle in several
+groups. Per-frame `window` measures the foreground update of the active area.
+`background` totals streaming callbacks since the previous draw and can
+include multiple idle slices. Both use milliseconds. Check `handoffs` and
+`pendingChunks` alongside those timings in `run.samples`.
 
 Compare `run.metrics.cpu.p99`, `run.metrics.lod.p99`, `run.cpuOver60Hz` and
 `run.over25ms`. The first two measure milliseconds inside the game callback
@@ -296,6 +313,8 @@ Omit `--motion` for offscreen queue-completion throughput and three PNGs.
 The [Ultra motion report](../../docs/reports/performance-ultra-motion-2026-12-28.md)
 compares these routes on three worlds and includes an independent check
 of GPU throughput.
+The [chunk crossing report](../../docs/reports/performance-chunk-crossings-2026-12-28.md)
+also covers runs with controller input and cold offline saves.
 
 ## WebGPU bottleneck investigation (2026-10-03)
 

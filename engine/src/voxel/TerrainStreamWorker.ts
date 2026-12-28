@@ -3,6 +3,7 @@
 import { LowPolyMesher, type ChunkMeshData } from '../mesher/LowPolyMesher.ts';
 import { TerrainGenerator } from '../worldgen/TerrainGenerator.ts';
 import { Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Z } from './Chunk.ts';
+import { indexTerrainDetails } from './TerrainDetailBricks.ts';
 import { wrapChunkX, wrapChunkZ, wrapX, wrapZ } from '../torus/TorusWorld.ts';
 
 import type { TerrainWorkerRequest, TerrainWorkerResult } from './TerrainStreamProtocol.ts';
@@ -70,11 +71,14 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
         chunk.colors = new Uint32Array(request.colorsBuffer);
         chunk.materials = new Uint8Array(request.materialsBuffer);
       }
-      const terrainDetails = terrainGen.generateChunk(chunk) ?? new Uint32Array(0);
+      const generated = terrainGen.generateChunk(chunk);
+      const indexed = chunk.terrainDetailBricks ? undefined : indexTerrainDetails(generated);
+      const terrainDetails = indexed?.records ?? generated;
+      const terrainDetailBricks = indexed?.bricks ?? chunk.terrainDetailBricks;
       for (const [x, y, z, block, color, materialId] of request.standardEdits) {
         chunk.setLocalBlock(x - chunk.cx * CHUNK_SIZE_X, y, z - chunk.cz * CHUNK_SIZE_Z, block, color, materialId);
       }
-      const mesh = mesher.buildChunkMeshData(chunk);
+      const mesh = mesher.buildStreamedChunkMeshData(chunk);
       const response: TerrainWorkerResult = {
         ok: true,
         type: request.type,
@@ -86,7 +90,7 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
         terrainColors: chunk.colors,
         terrainMaterials: chunk.materials,
         terrainDetails,
-        terrainDetailBricks: chunk.terrainDetailBricks,
+        terrainDetailBricks,
         mesh,
       };
       workerScope.postMessage(response, [
@@ -94,7 +98,7 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
         chunk.colors.buffer,
         chunk.materials.buffer,
         terrainDetails.buffer,
-        ...(chunk.terrainDetailBricks ? [chunk.terrainDetailBricks.buffer] : []),
+        ...(terrainDetailBricks ? [terrainDetailBricks.buffer] : []),
         ...transferableMeshBuffers(mesh),
       ]);
       return;
@@ -105,7 +109,7 @@ workerScope.onmessage = (event: MessageEvent<TerrainWorkerRequest>) => {
     chunk.materials = new Uint8Array(request.materialsBuffer);
     chunk.setGeneratedOccupiedYRange(request.minOccupiedY, request.maxOccupiedY);
     chunk.hasGenerated = true;
-    const mesh = mesher.buildChunkMeshData(chunk);
+    const mesh = mesher.buildStreamedChunkMeshData(chunk);
     workerScope.postMessage({
       ok: true,
       type: request.type,

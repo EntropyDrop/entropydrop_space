@@ -19,7 +19,7 @@ import { SpaceRenderer } from './SpaceRenderer.ts';
 import { TransformGizmo, TRANSFORM_GIZMO_ROTATION_RADIUS, transformGizmoSize } from './TransformGizmo.ts';
 import { DecorationOwnershipLink } from './DecorationOwnershipLink.ts';
 import { PivotLinks, type PivotLinkEndpoints } from './PivotLinks.ts';
-import { warmTerrainPipelines } from './TerrainPipelineWarmup.ts';
+import { createDetailWarmupDraw, warmTerrainPipelines } from './TerrainPipelineWarmup.ts';
 import { MICRO_DIVISIONS, MICRO_SIZE } from '@entropydrop/space-engine/voxel/MicroGrid.ts';
 import * as THREE from 'three/webgpu';
 import {
@@ -2608,15 +2608,20 @@ export class SceneRenderer {
   private warmTransientTerrainPrograms() {
     if (!this.world) return;
     const handoff = this.world.distantSurface.handoff;
-    const endFarWarmup = this.world.distantSurface.isEnabled()
-      ? this.world.distantSurface.voxels.beginProgramWarmup() : null;
+    const far = this.world.distantSurface.isEnabled();
+    const detail = far ? createDetailWarmupDraw(this.world.microVoxels.renderMaterials[0]) : null;
+    const endFarWarmup = far ? this.world.distantSurface.voxels.beginProgramWarmup() : null;
     try {
+      if (detail) this.scene.add(detail);
       for (const variant of ['masked', 'farMasked', 'farOpaque'] as const) {
         handoff.forceVariant(variant);
+        if (detail) handoff.hook(detail);
         this.render(false, true);
       }
     } finally {
       handoff.forceVariant(null);
+      detail?.removeFromParent();
+      detail?.geometry.dispose();
       endFarWarmup?.();
     }
     // Restore the classified materials before the next presented frame.
@@ -2760,7 +2765,7 @@ export class SceneRenderer {
       // the coarse transitions independently of render scale and head turns.
       this.world.distantSurface?.updateView(this.camera,
         Math.min(720, this.renderer.domElement.clientHeight || this.renderer.domElement.height),
-        isCinematicQuality(this.lightingQuality));
+        isCinematicQuality(this.lightingQuality), /* handoffsAdvanced by cullChunks */ true);
       if (!cleanScreenshot) {
         this.unloadedChunkPlaceholders?.sync(this.world, this.camera, this.skyDomeUniforms?.uTime?.value ?? 0);
       }

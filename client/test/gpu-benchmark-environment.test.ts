@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { benchmarkElementVisible, assertGpuBenchmarkEnvironment } from '../src/dev/GpuBenchmarkEnvironment.ts';
 import { sceneReplayRoles } from '../src/dev/GpuSceneReplay.ts';
-import { routePose } from '../src/dev/TurnPerformanceBenchmark.ts';
+import { routePose, summarizeCrossings } from '../src/dev/TurnPerformanceBenchmark.ts';
 
 test('the turn route alternates rapid yaw with 45 frames of exact stillness', () => {
   const pose = (i: number) => routePose(i, { frames: 720, kind: 'turns' }, .25, -.5);
@@ -11,6 +11,37 @@ test('the turn route alternates rapid yaw with 45 frames of exact stillness', ()
     for (let idle = 15; idle < 60; idle++) assert.deepEqual(pose(i + idle), pose(i + 14));
   }
   assert.deepEqual(pose(719), { x: 0, y: 0, yaw: .25, pitch: -.5 });
+});
+
+test('the diagonal benchmark crosses both chunk axes together and settles at the end', () => {
+  for (const frames of [240, 241, 720, 1081, 3600]) {
+    const pose = (i: number) => routePose(i, { frames, kind: 'crossings' }, 0, -.45);
+    for (let i = 0; i < frames; i++) {
+      const p = pose(i);
+      assert.equal(Math.floor((8200 + p.x) / 16) - 512, 64 - Math.floor((1032 + p.z!) / 16));
+      assert.equal(p.yaw, -Math.PI / 4);
+    }
+    assert.deepEqual(pose(frames - 60), { x: 192, z: -192, y: 0, yaw: -Math.PI / 4, pitch: -.45 });
+    assert.deepEqual(pose(frames - 1), pose(frames - 60));
+  }
+});
+
+test('crossing costs include the second draw and the gaps following both callbacks', () => {
+  const samples = Array.from({ length: 12 }, () => [
+    { crossing: 1, handoffs: 74, cpu: 7, gap: 50, background: 0 },
+    { crossing: 0, handoffs: 74, cpu: 9, gap: 16, background: 1 },
+    { crossing: 0, handoffs: 0, cpu: 6, gap: 31, background: 2 },
+    { crossing: 0, handoffs: 0, cpu: 8, gap: 16, background: 3 },
+  ]).flat();
+  const result = summarizeCrossings(samples);
+  assert.equal(result.cpu.mean, 7);
+  assert.equal(result.peakCpu.mean, 9);
+  assert.equal(result.peakGap.mean, 31);
+  assert.equal(result.settlingPeakCpu.mean, 8);
+  assert.equal(result.settlingPeakCpu.count, 12);
+  assert.equal(result.background.mean, 1.5);
+  assert.throws(() => summarizeCrossings(samples.slice(1)), /12 paired/);
+  assert.throws(() => summarizeCrossings(samples.slice(0, -2)), /stationary tail/);
 });
 
 test('motion benchmarks keep a rotation-only lead and cover the full route at any frame count', () => {

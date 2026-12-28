@@ -25,7 +25,9 @@ export class TerrainHandoff {
   readonly texture = new THREE.DataTexture(this.data, 1024, 128, THREE.RGFormat);
   private readonly tileVersions = new Uint32Array(128 * 16);
   readonly enabled = { value: false };
-  private readonly changes = new Map<number, { from: number; to: number; start: number; duration: number }>();
+  private readonly changes = new Map<number, { from: number; to: number; start: number; duration: number; fresh: boolean }>();
+  private readonly settled: number[] = [];
+  private starting = false;
   private readonly roots = new WeakMap<THREE.Object3D, NearDraw[]>();
   private readonly materials = new WeakMap<THREE.Material, NearMaterial>();
   private opaqueFastPath = true;
@@ -71,18 +73,25 @@ export class TerrainHandoff {
     const index = this.index(cx, cz) + 1;
     if (this.data[index] === 255) return;
     this.data[index] = 255;
-    this.texture.userData.voxelVisibilityVersion++;
-    this.touchTiles(index - 1);
+    this.visibilityChanged(index - 1);
     this.texture.needsUpdate = true;
   }
 
-  private setCoverage(index: number, value: number) {
+  private visibilityChanged(index: number) {
+    this.texture.userData.voxelVisibilityVersion++;
+    this.touchTiles(index);
+  }
+
+  private setCoverage(index: number, value: number, staged = false) {
     const previous = this.data[index];
     if (previous === value) return;
     const classification = (v: number) => v === 0 ? 0 : v === 255 ? 2 : 1;
     if (classification(previous) !== classification(value)) {
-      this.texture.userData.voxelVisibilityVersion++;
-      this.touchTiles(index);
+      // A mixed far draw still samples the exact live texture at either
+      // endpoint. Retire that conservative draw list one frame after the
+      // near meshes switch. Expansions must always invalidate immediately.
+      if (staged && classification(previous) === 1) this.settled.push(index);
+      else this.visibilityChanged(index);
     }
     this.data[index] = value; this.texture.needsUpdate = true;
   }
@@ -96,21 +105,36 @@ export class TerrainHandoff {
     this.changes.delete(index);
     const from = this.data[index];
     if (from === to) return;
-    if (animate) this.changes.set(index, { from, to, start: now, duration: TERRAIN_FADE_MS * Math.abs(to - from) / 255 });
+    if (animate) this.changes.set(index, { from, to, start: now, duration: TERRAIN_FADE_MS * Math.abs(to - from) / 255, fresh: true });
     else this.setCoverage(index, to);
   }
 
-  private advanceOne(index: number, now: number) {
+  private advanceOne(index: number, now: number, staged = false) {
     const change = this.changes.get(index);
     if (!change) return;
     const t = Math.min(1, Math.max(0, (now - change.start) / change.duration));
-    this.setCoverage(index, Math.round(change.from + (change.to - change.from) * t));
+    // Bind the masked near meshes together on the crossing frame, then
+    // start sampling a mixed mask on the next view. Keep the original clock.
+    if (change.fresh) {
+      change.fresh = false;
+      if (staged && t < 1 && (change.from === 0 || change.from === 255)) {
+        this.starting = true;
+        return;
+      }
+    }
+    this.setCoverage(index, Math.round(change.from + (change.to - change.from) * t), staged);
     if (t === 1) this.changes.delete(index);
   }
 
-  advance(now = performance.now()) {
-    for (const index of this.changes.keys()) this.advanceOne(index, now);
+  advance(now = performance.now(), staged = false) {
+    this.starting = false;
+    for (const index of this.settled) this.visibilityChanged(index);
+    this.settled.length = 0;
+    for (const index of this.changes.keys()) this.advanceOne(index, now, staged);
   }
+
+  /** Near material or visibility changes can re-record the whole bundle. */
+  get switchingNearDraws() { return this.starting || this.settled.length > 0; }
 
   retains(cx: number, cz: number) {
     return this.enabled.value && this.data[this.index(cx, cz)] > 0;
@@ -155,10 +179,11 @@ export class TerrainHandoff {
     }
     // Reclassify on every culling pass: a reversal must return to the masked
     // shader before the next draw. Do not allocate materials/arrays per frame.
-    for (const draw of draws) {
+    for (let i = 0; i < draws.length; i++) {
+      const draw = draws[i];
       if (this.forced) { draw.mesh.material = draw[this.forced]; continue; }
-      const opaque = this.opaqueFastPath && (!this.enabled.value || this.data[draw.index] === 255);
       const near = !this.enabled.value || this.ready.has(draw.index);
+      const opaque = this.opaqueFastPath && (!this.enabled.value || (near && this.data[draw.index] === 255));
       draw.mesh.material = near ? (opaque ? draw.opaque : draw.masked)
         : (opaque ? draw.farOpaque : draw.farMasked);
     }

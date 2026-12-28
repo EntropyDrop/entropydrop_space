@@ -43,6 +43,8 @@ const LOD_SAMPLE_SIZES = [1, 2, 4, 8, 16, 32, 64] as const;
 const FINE_WORLD_Z_AXIS = TORUS_SIZE_Z / FINE_SAMPLE_SIZE;
 const WORLD_CHUNKS_X = TORUS_SIZE_X / CHUNK_SIZE;
 const WORLD_CHUNKS_Z = TORUS_SIZE_Z / CHUNK_SIZE;
+const WORLD_ZONES_X = WORLD_CHUNKS_X / ZONE_SIZE_CHUNKS;
+const WORLD_ZONES_Z = WORLD_CHUNKS_Z / ZONE_SIZE_CHUNKS;
 export interface DistantSurfaceSettings extends VoxelTextureBakeSettings {
   textureProxyBatching: number;
   subdivisionSizePx2: number;
@@ -520,10 +522,10 @@ export class DistantSurfaceLayer {
     return this.enabled ? this.connectionBuildError ?? this.voxels.preparationError : null;
   }
 
-  /** Called with the bent camera. Visibility updates immediately, without
-   * rebuilding geometry when the player turns toward the opposite ring. */
-  updateView(camera: THREE.PerspectiveCamera, viewportHeight: number, farDetail = false) {
-    this.updateHandoffs();
+  /** Called with the bent camera. After cullChunks, keep the same handoff
+   * sample for the near shaders and far visibility in this view. */
+  updateView(camera: THREE.PerspectiveCamera, viewportHeight: number, farDetail = false, handoffsAdvanced = false) {
+    if (!handoffsAdvanced) this.updateHandoffs();
     if (!this.enabled) return;
     if (this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow()) {
       this.flatWindow = getFlatViewWindow();
@@ -566,7 +568,8 @@ export class DistantSurfaceLayer {
       if (cullChanged) batch.setVisible(this.inFrustum(batch.bounds));
     }
     this.voxels.updateView(this.frustum, this.cameraPosition, scale, this.settings.subdivisionSizePx2,
-      this.settings.renderDistanceChunks * CHUNK_SIZE, voxelFaceBudget(this.settings.geometryBudgetMiB), farDetail);
+      this.settings.renderDistanceChunks * CHUNK_SIZE, voxelFaceBudget(this.settings.geometryBudgetMiB),
+      farDetail, this.handoff.switchingNearDraws);
     this.syncVisibility();
     // Hysteresis avoids rebuilding for sub-pixel motion or tiny resolution changes.
     if (this.lodViewKey && this.lodPosition.distanceTo(camera.position) < 8
@@ -714,7 +717,7 @@ export class DistantSurfaceLayer {
   /** Advance before culling, including while disabling LOD. */
   updateHandoffs(now = performance.now()) {
     this.handoff.enabled.value = this.enabled;
-    this.handoff.advance(now);
+    this.handoff.advance(now, true);
   }
 
   retainsDetailChunk(cx: number, cz: number) {
@@ -795,10 +798,15 @@ export class DistantSurfaceLayer {
     const wrappedX = ((chunkX % WORLD_CHUNKS_X) + WORLD_CHUNKS_X) % WORLD_CHUNKS_X;
     const wrappedZ = ((chunkZ % WORLD_CHUNKS_Z) + WORLD_CHUNKS_Z) % WORLD_CHUNKS_Z;
     const index = wrappedZ * WORLD_CHUNKS_X + wrappedX;
-    const zoneKey = `${Math.floor(wrappedX / 32)},${Math.floor(wrappedZ / 32)}`;
-    const farReady = this.batches.has(this.drawKey(zoneKey, wrappedX * 16, wrappedZ * 16))
+    // A moving window overlaps most of its predecessor. A settled owner
+    // needs no zone lookup or fade update. Always resolve in-flight fades.
+    const endpoint = ready ? 255 : 0;
+    if (!immediate && this.detailMaskData[index] === endpoint && this.handoff.data[index * 2] === endpoint) return;
+    const zoneX = Math.floor(wrappedX / ZONE_SIZE_CHUNKS), zoneZ = Math.floor(wrappedZ / ZONE_SIZE_CHUNKS);
+    const zoneKey = `${zoneX},${zoneZ}`;
+    const farReady = this.batches.has(this.drawKey(zoneKey, wrappedX * CHUNK_SIZE, wrappedZ * CHUNK_SIZE))
       || this.authoredChunks.has(wrappedX, wrappedZ)
-      || this.voxels.hasZone(Math.floor(wrappedX / 32), Math.floor(wrappedZ / 32));
+      || this.voxels.hasZone(zoneX, zoneZ);
     this.handoff.setReady(wrappedX, wrappedZ, ready,
       !immediate && this.enabled && this.hasView && farReady);
     const value = ready ? 255 : this.authoredChunks.has(wrappedX, wrappedZ) ? 128 : 0;
@@ -812,8 +820,10 @@ export class DistantSurfaceLayer {
   private invalidateCoverage(cx: number, cz: number) {
     // A one-chunk skirt can touch the neighbouring source zone, including the
     // two periodic seams. Invalidate only those roots, not the whole world.
-    for (const x of [cx - 1, cx, cx + 1]) for (const z of [cz - 1, cz, cz + 1]) {
-      const key = `${Math.floor((x + WORLD_CHUNKS_X) % WORLD_CHUNKS_X / 32)},${Math.floor((z + WORLD_CHUNKS_Z) % WORLD_CHUNKS_Z / 32)}`;
+    const minX = Math.floor((cx - 1) / ZONE_SIZE_CHUNKS), maxX = Math.floor((cx + 1) / ZONE_SIZE_CHUNKS);
+    const minZ = Math.floor((cz - 1) / ZONE_SIZE_CHUNKS), maxZ = Math.floor((cz + 1) / ZONE_SIZE_CHUNKS);
+    for (let x = minX; x <= maxX; x++) for (let z = minZ; z <= maxZ; z++) {
+      const key = `${(x + WORLD_ZONES_X) % WORLD_ZONES_X},${(z + WORLD_ZONES_Z) % WORLD_ZONES_Z}`;
       this.coverageEpochs.set(key, (this.coverageEpochs.get(key) ?? 0) + 1);
     }
   }

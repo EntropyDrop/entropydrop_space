@@ -41,6 +41,8 @@ const VISIBLE_FACE_STRIDE = 8;
 export type ChunkMeshData = {
   occupiedMinY: number;
   occupiedMaxY: number;
+  /** Local-space sort bounds computed before transfer. */
+  boundingSphere?: [number, number, number, number];
   positions: Uint8Array | Uint16Array | Float32Array | null;
   normals: Int8Array | null;
   colors: Uint8Array | null;
@@ -354,6 +356,20 @@ export class LowPolyMesher {
     };
   }
 
+  /** Three sorts even meshes with custom frustum culling. Do the two vertex
+   * scans here so a whole incoming strip never computes bounds on first draw. */
+  buildStreamedChunkMeshData(chunk: Chunk): ChunkMeshData {
+    const data = this.buildChunkMeshData(chunk);
+    if (data.positions?.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+      geometry.computeBoundingSphere();
+      const { center, radius } = geometry.boundingSphere!;
+      data.boundingSphere = [center.x, center.y, center.z, radius];
+    }
+    return data;
+  }
+
   /** Fast main-thread publication of mesh buffers already built elsewhere. */
   createChunkMeshFromData(
     chunk: Chunk,
@@ -375,6 +391,10 @@ export class LowPolyMesher {
       geometry.setAttribute('normal', alignedVertexAttribute(meshData.normals, 3, true));
       geometry.setAttribute('color', alignedVertexAttribute(meshData.colors, 4, true));
       geometry.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
+      if (meshData.boundingSphere) {
+        const [x, y, z, radius] = meshData.boundingSphere;
+        geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(x, y, z), radius);
+      }
       const [defaultCount, emissiveCount, translucentCount] = meshData.materialIndexCounts
         ?? [meshData.indices.length, 0, 0];
       if (defaultCount > 0) geometry.addGroup(0, defaultCount, 0);

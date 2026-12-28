@@ -1943,10 +1943,7 @@ export class World {
         this.crossLayerPublicationChunks,
       )
     ) {
-      for (const mesh of this.microVoxels.takeRecentlyRebuiltMeshes()) {
-        this.distantSurface.handoff.hook(mesh);
-        hookSceneMaterials(mesh);
-      }
+      this.preparePublishedMicroMeshes();
     }
 
     if (offThreadStreaming) {
@@ -2587,6 +2584,15 @@ export class World {
     return true;
   }
 
+  private preparePublishedMicroMeshes() {
+    // A merged batch keeps its input partitions for edits and collision.
+    // Only the attached draws need material variants. Culling also hooks
+    // any partition that later becomes a standalone draw.
+    for (const mesh of this.microVoxels.takeRecentlyRebuiltMeshes()) {
+      if (mesh.parent) this.distantSurface.handoff.hook(mesh);
+    }
+  }
+
   /**
    * Service player-authored terrain before the next draw. Background chunk
    * generation remains idle-budgeted, but an edit can publish a finished job
@@ -2605,10 +2611,7 @@ export class World {
       INTERACTIVE_MICRO_WORK_BUDGET_MS,
       this.crossLayerPublicationChunks,
     );
-    for (const mesh of this.microVoxels.takeRecentlyRebuiltMeshes()) {
-      this.distantSurface.handoff.hook(mesh);
-      hookSceneMaterials(mesh);
-    }
+    this.preparePublishedMicroMeshes();
 
     // Drain completed generation on render frames too. Waiting for an idle
     // timeout here previously added up to 50 ms to every single chunk.

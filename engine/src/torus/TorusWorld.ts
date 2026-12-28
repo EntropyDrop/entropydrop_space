@@ -850,13 +850,15 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
   _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   _frustum.setFromProjectionMatrix(_projScreen, camera.coordinateSystem);
   if (separateShadowCasters && _viewEnabled.value) updateFlattenedPlanes();
-  for (const [chunkKey, chunk] of world.chunks) {
+  // Each view visits hundreds of standard and micro meshes. Visit Map
+  // entries directly without allocating a [key, value] pair for each one.
+  world.chunks.forEach((chunk, chunkKey) => {
     const mesh = chunk.mesh;
-    if (!mesh) continue;
+    if (!mesh) return;
     if (world.activeChunkKeys && !world.activeChunkKeys.has(chunkKey)
       && !world.distantSurface?.retainsDetailChunk(chunk.cx, chunk.cz)) {
       mesh.visible = false;
-      continue;
+      return;
     }
     world.distantSurface?.handoff.hook(mesh);
     let bs = mesh.userData && mesh.userData.bentSphere;
@@ -878,7 +880,7 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
     const prevCast = mesh.userData?.lastCastShadow === true;
     const castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, prevCast);
     setSubtreeCastShadow(mesh, castShadow);
-  }
+  });
 
   world.nearTerrainBatches?.sync(camera.id);
 
@@ -887,13 +889,13 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
   // authored area does not render every micro mesh around the torus.
   const microMeshes = world.microVoxels?.renderMeshes ?? world.microVoxels?.meshChunks;
   if (!microMeshes) return;
-  for (const [chunkKey, mesh] of microMeshes) {
+  microMeshes.forEach((mesh, chunkKey) => {
     const standardChunkKey = mesh.userData?.standardChunkKey ?? chunkKey;
     if (world.activeChunkKeys && !world.activeChunkKeys.has(standardChunkKey)) {
       const [cx, cz] = String(standardChunkKey).split(',').map(Number);
       if (!world.distantSurface?.retainsDetailChunk(cx, cz)) {
         mesh.visible = false;
-        continue;
+        return;
       }
     }
     world.distantSurface?.handoff.hook(mesh);
@@ -918,6 +920,6 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
     const projected = projectedCullingBounds(bs);
     setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters);
     mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, mesh.castShadow);
-  }
+  });
   world.microVoxels?.syncRenderCommands?.();
 }

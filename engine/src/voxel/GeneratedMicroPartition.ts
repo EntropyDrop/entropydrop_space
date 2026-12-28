@@ -10,7 +10,7 @@ export function microPartitionOrigin(packed: number) {
 }
 
 /** Eight 1 m bricks share one 2 m mesh partition. Each brick's records are
- * already in Y/Z/X order in the immutable Skyweave generator output. */
+ * already in Y/Z/X order in the immutable terrain worker output. */
 export class GeneratedMicroPartition {
   readonly origin: number;
   readonly key: string;

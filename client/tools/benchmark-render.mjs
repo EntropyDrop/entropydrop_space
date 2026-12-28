@@ -26,8 +26,8 @@ if (options.help) {
   --pitch=RADIANS                 View angle from -1.5 to 1.5, default 0.2
   --profile auto | low | medium | high | ultra | ultra-rt
                                   Test first entry or a fixed quality preset
-  --motion cruise | flight | turns
-                                  Live loop with HUD, 120 m, 384 m or in-place turns
+  --motion cruise | flight | turns | crossings
+                                  Live loop, 120 m, 384 m, turns or 12 diagonal crossings
   --frames N                      240-3600 live frames, default 720
   --cpu-rate N                    Chrome CPU slowdown for live motion, 1-6, default 1
   --reference-maps                Compare the previous single upload span
@@ -49,9 +49,9 @@ if (!options.pitch.trim() || !Number.isFinite(Number(options.pitch)) || Math.abs
 if (!['off', 'full', 'split'].includes(options.shadows)) throw Error('Choose shadows off, full or split.');
 const rate = Number(options['cpu-rate'] ?? 1), frames = Number(options.frames ?? 720);
 if (options.motion !== undefined) {
-  if (!['cruise', 'flight', 'turns'].includes(options.motion) || !Number.isInteger(frames) || frames < 240 || frames > 3600
+  if (!['cruise', 'flight', 'turns', 'crossings'].includes(options.motion) || !Number.isInteger(frames) || frames < 240 || frames > 3600
     || !Number.isFinite(rate) || rate < 1 || rate > 6 || options['gpu-auto'] || options.hiz || options.shadows !== 'off')
-    throw Error('Use --motion cruise, flight or turns with 240-3600 frames, --cpu-rate 1-6 and no manual GPU overrides.');
+    throw Error('Use --motion cruise, flight, turns or crossings with 240-3600 frames, --cpu-rate 1-6 and no manual GPU overrides.');
 } else if (options.frames !== undefined || options['cpu-rate'] !== undefined) {
   throw Error('Use --frames and --cpu-rate with --motion.');
 }
@@ -72,6 +72,10 @@ try {
   const url = new URL(server.resolvedUrls.local[0]);
   url.search = new URLSearchParams({ dev_offline: '1', dev_lod: 'world', dev_dpr: options.dpr,
     world: options.world, dev_yaw: String(Math.PI / 2), dev_pitch: options.pitch });
+  if (options.motion === 'crossings') {
+    url.searchParams.set('dev_spawn', '8200,185,1032');
+    url.searchParams.set('dev_yaw', String(-Math.PI / 4));
+  }
   if (options.profile) url.searchParams.set('dev_graphics_profile', options.profile);
   if (options['screen-error']) url.searchParams.set('dev_screen_error', '1');
   await page.goto(url.href);

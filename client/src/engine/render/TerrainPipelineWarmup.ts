@@ -1,8 +1,24 @@
-import type * as THREE from 'three/webgpu';
+import * as THREE from 'three/webgpu';
 import type { SpaceRenderer } from './SpaceRenderer.ts';
 
 type Compiler = Pick<SpaceRenderer, 'compileAsync' | 'getRenderTarget' | 'setRenderTarget'>;
 type TerrainObject = THREE.Object3D & { isBundleGroup?: boolean; needsUpdate?: boolean };
+
+/** A high spawn can cull every micro batch during the masked warm-up.
+ * Match the packed batch layout with one zero-area triangle so the first
+ * incoming strip reuses the solid detail program at any viewing angle. */
+export function createDetailWarmupDraw(material: THREE.Material) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(new Int8Array([0, 127, 0, 0]), 4, true));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(4), 4, true));
+  geometry.setIndex([0, 0, 0]);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = 'MicroTerrainWarmup';
+  mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  return mesh;
+}
 
 /** Compile the resident terrain in every direction before releasing the entry
  * gate. Three r183's compileAsync skips BundleGroup render lists, and normal

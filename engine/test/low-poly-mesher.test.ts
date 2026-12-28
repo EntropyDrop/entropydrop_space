@@ -12,6 +12,20 @@ function meshGeometry(chunk: Chunk): THREE.BufferGeometry {
   return mesh.geometry;
 }
 
+test('streamed bounds match first-draw sorting for empty, sparse and remeshed terrain', () => {
+  const mesher = new LowPolyMesher();
+  const chunk = new Chunk(1023, 127, null);
+  assert.equal(mesher.buildStreamedChunkMeshData(chunk).boundingSphere, undefined);
+  for (const [x, y, z] of [[8, 17, 1], [15, 255, 6], [0, 0, 15]]) {
+    chunk.setLocalBlock(x, y, z, BlockTypes.COLOR_BLOCK, 0x224466, 61);
+    const data = structuredClone(mesher.buildStreamedChunkMeshData(chunk));
+    const streamed = mesher.createChunkMeshFromData(chunk, data).children[0] as THREE.Mesh;
+    const local = meshGeometry(chunk);
+    local.computeBoundingSphere();
+    assert.ok(streamed.geometry.boundingSphere?.equals(local.boundingSphere!));
+  }
+});
+
 test('chunk meshing uses indexed quads and preserves internal-face culling', () => {
   const chunk = new Chunk(0, 0, null);
   chunk.setLocalBlock(4, 5, 6, BlockTypes.COLOR_BLOCK, 0x48dbfb);

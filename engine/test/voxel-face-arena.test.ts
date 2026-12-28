@@ -1204,6 +1204,30 @@ test('a turn that stops near the reuse limit waits for idle tightening instead o
   } finally { f.dispose(); }
 });
 
+test('the first step can consume idle preparation without shifting the center of its visibility guard', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(32, .12);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    for (let i = 0; i < 55; i++) f.tick(true);
+    const tested = f.arena.stats.positionBlockTests;
+    f.camera.position.x += .35;
+    f.camera.rotation.y += .012;
+    f.tick(true);
+    assert.equal(f.arena.stats.positionBlockTests, tested);
+    f.assertConservative('first step');
+    for (const x of [.7, 1.05, 1.4, 1.75, 6.1, 15, 23, 24, -31, -33, 85]) {
+      f.camera.position.x = x;
+      f.tick(true);
+      if (x === 1.75) assert.ok(f.current() > 0 && f.current() < 128, 'widen in several frames');
+      if (x === 6.1) assert.equal(f.current(), 128, 'drop the prepared list outside its original 6 m limit');
+      f.assertConservative(`resumed motion at ${x}`);
+    }
+    assert.ok(f.arena.stats.positionBlockTests > tested);
+  } finally { f.dispose(); }
+});
+
 test('stationary turn preparation is bounded, preserves tight draws and never survives a guard crossing', () => {
   const f = ringFixture(128, 12);
   try {

@@ -186,7 +186,7 @@ export class DistantVoxelLayer {
     distance: 32768, faceBudget: MAX_VOXEL_LOD_FACES, hasView: false, projection: getWorldProjection() };
   private readonly uploads = new Map<string, SourceUpload>();
   private readonly sharedSources = new Map<VoxelSurfaceMip[], { key: string; token: number }>();
-  private packet: { id: number; tiles: (VoxelLodUpdate | null)[] } | null = null;
+  private packet: { id: number; tiles: (VoxelLodUpdate | null)[]; deferred?: boolean } | null = null;
   private readonly synchronous: boolean;
   private readonly planner: VoxelLodPlanner | null;
   private port: VoxelLodPort | null = null;
@@ -449,10 +449,11 @@ export class DistantVoxelLayer {
     return mesh;
   };
 
-  /** Warm the ordinary instanced fallback for unmerged and oversized tiles.
+  /** Warm shared-storage terrain and the fallback for oversized tiles.
    * Returns the function that removes the warm-up draws again. */
   beginProgramWarmup(): () => void {
     const meshes: FaceMesh[] = [];
+    const endArenaWarmup = this.arena?.beginProgramWarmup(!!this.texturePool);
     for (const solid of [true, false]) for (const bakeLayer of this.texturePool ? [0, 1] : [0]) {
       const coverage = new THREE.Vector2(0, 1);
       const mesh = this.make(coverage, new THREE.Vector3(), { value: solid ? 0 : 1 });
@@ -471,6 +472,7 @@ export class DistantVoxelLayer {
       this.group.add(mesh); meshes.push(mesh);
     }
     return () => {
+      endArenaWarmup?.();
       for (const mesh of meshes) { this.group.remove(mesh); mesh.geometry.dispose(); }
       meshes.length = 0;
     };
@@ -719,7 +721,7 @@ export class DistantVoxelLayer {
 
   /** Soft CPU and byte budgets. One oversized tile is indivisible so it gets a
    * frame alone rather than starving. Counters expose that exception explicitly. */
-  private processPending() {
+  private processPending(deferPacket: boolean) {
     if (this.synchronous || !this.active || this.halted || !this.zones.size) return;
     if (this.idleMaintenanceEnabled && !this.packet && !this.uploads.size
       && (this.busy || !this.dirty || !this.hasWorkerSources)) {
@@ -733,7 +735,7 @@ export class DistantVoxelLayer {
     const fastBurst = this.fastMotionFrames >= 3 && this.smoothedSpeed > 45;
     const throttlePacket = fastBurst && !!this.packet && this.uploads.size === 0 && (++this.publicationThrottleTick % 3) !== 0;
     const byteBudget = fastBurst ? VOXEL_PUBLICATION_BUDGET_BYTES * 3 : VOXEL_PUBLICATION_BUDGET_BYTES;
-    if (this.packet && !throttlePacket) {
+    if (this.packet && !throttlePacket && !deferPacket) {
       for (let i = 0; i < this.packet.tiles.length && performance.now() < deadline; i++) {
         const tile = this.packet.tiles[i];
         if (!tile) continue;
@@ -799,7 +801,7 @@ export class DistantVoxelLayer {
   }
 
   updateView(frustum: THREE.Frustum, camera: THREE.Vector3, focal: number, area: number, distance: number,
-    faceBudget = MAX_VOXEL_LOD_FACES, farDetail = false) {
+    faceBudget = MAX_VOXEL_LOD_FACES, farDetail = false, switchingNearDraws = false) {
     this.updateTexturePool();
     const projection = getWorldProjection();
     const window = getFlatViewWindow();
@@ -859,8 +861,14 @@ export class DistantVoxelLayer {
     if (maskReset) for (const zone of this.zones.values()) for (const batch of zone.batches.values())
       this.drawStates.get(batch)!.maskVersion = -1;
     const fullScan = !this.idleMaintenanceEnabled || this.arenaDirty;
+    // Avoid publishing a new far generation on top of a near strip switch.
+    // Allow at most one deferral per packet. Keep cold loads, uploads and
+    // the existing high-speed schedule moving independently.
+    const deferPacket = switchingNearDraws && !!this.packet && !this.packet.deferred
+      && !this.uploads.size && this.smoothedSpeed <= 45 && this.group.userData.voxelLodWorkStats.publications > 0;
+    if (deferPacket) this.packet!.deferred = true;
     let visitBatches = fullScan || maskChanged || (cullChanged && this.cameraBatches.size > 0)
-      || this.membershipDirty || !!this.arena?.hasPendingWork || !!this.packet || this.synchronousPending.size > 0;
+      || this.membershipDirty || !!this.arena?.hasPendingWork || (!!this.packet && !deferPacket) || this.synchronousPending.size > 0;
     if (visitBatches) this.arena?.restoreSources();
 
     // A fade updates a live draw uniform. Only changing generations, retiring
@@ -907,7 +915,7 @@ export class DistantVoxelLayer {
     // Slot disposal is independent of the fade clock. Coalesce nearby
     // cleanup deadlines without advancing any generation before its time.
     this.nextBatchUpdate = Math.ceil(this.nextBatchUpdate / 125) * 125;
-    try { this.processPending(); }
+    try { this.processPending(deferPacket); }
     catch (error) { this.fail(String(error)); }
     for (const [key, tile] of this.synchronousPending) if (this.publish(tile, true)) this.synchronousPending.delete(key);
     if (visibilityChanged || visitBatches || this.arenaDirty || this.membershipDirty) {

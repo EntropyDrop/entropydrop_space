@@ -8,15 +8,45 @@ import { gpuTrialTreatment } from './GpuTrialOrder.ts';
 import { frameMetrics } from './FrameMetrics.ts';
 
 export type TurnProbeOptions = { durationMs?: number; gpu?: boolean; motion?: 'sweep' | 'rapid' | 'fixed';
-  route?: { kind: 'cruise' | 'flight' | 'turns'; frames: number };
+  route?: { kind: 'cruise' | 'flight' | 'turns' | 'crossings'; frames: number };
   hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean;
   /** Only for synchronous render-state switches. CSS/compositor changes have
    * asynchronous effects and must use separate, settled runs instead. */
   variant?: { label: string; enabled: boolean; orderSeed?: number; set(enabled: boolean): void } };
 
 const turnAngles = [0, Math.PI / 4, -Math.PI / 4, 3 * Math.PI / 4, 0];
+
+/** CPU cost belongs to the current callback. A missed deadline shows up
+ * in the following gap. Include both frames when work spans two draws. */
+export function summarizeCrossings(samples: Record<string, number>[]) {
+  const indices = samples.flatMap((sample, i) => sample.crossing ? [i] : []);
+  if (indices.length !== 12 || indices.at(-1)! + 2 >= samples.length) {
+    throw Error('Expected 12 paired X/Z crossings followed by a stationary tail.');
+  }
+  const settling = samples.flatMap((sample, i) =>
+    i && sample.handoffs < samples[i - 1].handoffs && i + 1 < samples.length ? [i] : []);
+  const peakCpu = (i: number) => Math.max(samples[i].cpu, samples[i + 1].cpu);
+  return {
+    cpu: summarize(indices.map(i => samples[i].cpu)),
+    nextCpu: summarize(indices.map(i => samples[i + 1].cpu)),
+    peakCpu: summarize(indices.map(peakCpu)),
+    nextGap: summarize(indices.map(i => samples[i + 1].gap)),
+    peakGap: summarize(indices.map(i => Math.max(samples[i + 1].gap, samples[i + 2].gap))),
+    settlingPeakCpu: summarize(settling.map(peakCpu)),
+    background: summarize(samples.map(s => s.background)),
+  };
+}
+
 /** Use a frame-indexed path so slower runs see every pose and chunk crossing. */
 export function routePose(frame: number, route: NonNullable<TurnProbeOptions['route']>, yaw: number, pitch: number) {
+  if (route.kind === 'crossings') {
+    // Fly toward two entering strips, with 60 quiet frames after the last
+    // pose. An odd step count avoids landing exactly on a negative Z edge
+    // one frame before floor() advances both chunk coordinates together.
+    const steps = (route.frames - 61) | 1;
+    const x = 192 * Math.min(frame / steps, 1);
+    return { x, z: -x, y: 0, yaw: -Math.PI / 4, pitch };
+  }
   if (route.kind === 'turns') {
     // Stop long enough to tighten culling before each 15-frame burst. Use
     // exact endpoints while stopped so tiny rounding errors cannot reset it.
@@ -51,6 +81,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
   const metrics: Record<string, number[]> = { frame: [], cpu: [], gpu: [], gpuPassSum: [], picking: [], lod: [], arena: [],
     render: [], submit: [], matrices: [], simulation: [], hud: [], minimap: [], publish: [], pipeline: [] };
   const stages: Record<string, number> = {}, slowFrames: unknown[] = [], gpuRows: unknown[] = [], pipelines: unknown[] = [];
+  let idleStreamMs = 0;
   let pending: Promise<void> | null = null, previous = 0, readyAt = 0, started = 0, frames = 0, gpuFrame = 0;
   let gpuError = '', maxPending = 0, finished = false;
   let lastGpuSpan: ReturnType<typeof gpuTimestampSpan> = null;
@@ -67,6 +98,20 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
     const environment = assertGpuBenchmarkEnvironment();
     game.uiStore.setDistantSurfaceEnabled(true, false);
     scene.setResolutionScale(options.scale ?? 1); renderer.info.autoReset = false; backend.trackTimestamp = false;
+    if (route?.kind === 'crossings') {
+      metrics.window = [];
+      // The render callback updates the AOI without doing stream work.
+      // Idle callbacks between two draws have their own time budget.
+      undo.push(interceptMethod(game.world, 'updateChunksAround', (original, args) => {
+        const start = performance.now();
+        try { return original(...args); }
+        finally {
+          const ms = performance.now() - start;
+          if (args[2] === false) stages.window = (stages.window ?? 0) + ms;
+          else idleStreamMs += ms;
+        }
+      }));
+    }
     for (const [target, method, name] of [
       [game.controller, 'updateAimRaycast', 'picking'], [game.world.distantSurface, 'updateView', 'lod'],
       [arena, 'sync', 'arena'], [scene, 'render', 'render'], [renderer, 'render', 'submit'],
@@ -111,6 +156,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
             const pose = routePose(frames, route, saved.yaw, saved.pitch);
             player.position.copy(origin.position);
             player.position.x += pose.x; player.position.y += pose.y;
+            player.position.z += pose.z ?? 0;
             player.velocity.set(0, 0, 0); player.isFlying = true;
             player.resetRenderInterpolation();
             game.controller.yaw = pose.yaw; game.controller.pitch = pose.pitch;
@@ -136,6 +182,8 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         if (sampleGpu) backend.timestampQueryPool.render?.timestamps.clear();
         backend.trackTimestamp = !!sampleGpu && !timeline; renderer.info.reset();
         if (sampleGpu && timeline) timeline.begin();
+        const center = game.world.lastStreamCenterKey, background = idleStreamMs;
+        idleStreamMs = 0;
         const cpuStart = route ? performance.now() : now;
         try { original(...args); } catch (error) { reject(error); return; }
         const cpu = performance.now() - cpuStart;
@@ -188,6 +236,9 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         metrics.cpu.push(cpu); for (const name in stages) metrics[name].push(stages[name]);
         frames++; maxPending = Math.max(maxPending, arena?.stats.pendingSources ?? 0);
         if (route) samples.push({ at: elapsed, gap, cpu, ...stages, requery: Number(oldEpoch !== arena.viewEpoch),
+          ...(route.kind === 'crossings' && { crossing: Number(center !== game.world.lastStreamCenterKey),
+            background, handoffs: game.world.distantSurface.handoff.changes.size,
+            pendingChunks: game.world.pendingStreamChunks.length }),
           pendingRefresh: arena.refreshPending, publicationMs: layer.group.userData.voxelLodWorkStats.workMs,
           farFaces: arena.stats.drawnFaces, resident: arena.stats.residentFaces, mapBytes: arena.stats.mapUploadBytes,
           publishedBytes: layer.group.userData.voxelLodWorkStats.publicationBytes, calls: renderer.info.render.drawCalls,
@@ -206,9 +257,10 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
     });
     await pending;
     assertGpuBenchmarkEnvironment();
-    if (route && route.kind !== 'turns' && !samples.some(s => s.publishedBytes > 0))
+    if (route && (route.kind === 'cruise' || route.kind === 'flight') && !samples.some(s => s.publishedBytes > 0))
       throw Error('The route did not exercise LOD publication.');
     return { ...outcome, environment, gpuError, gpuRows,
+      ...(route?.kind === 'crossings' && { crossings: summarizeCrossings(samples) }),
       ...(route && { samples, cadence: frameMetrics(metrics.frame), origin: origin!.position.toArray(), yaw: saved.yaw, pitch: saved.pitch,
         over25ms: metrics.frame.filter(ms => ms > 25).length,
         cpuOver60Hz: metrics.cpu.filter(ms => ms > 1000 / 60).length,

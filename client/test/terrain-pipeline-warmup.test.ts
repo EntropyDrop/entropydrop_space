@@ -1,8 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three/webgpu';
+import { TerrainHandoff } from '@entropydrop/space-engine/render/TerrainHandoff.ts';
+import { MicroVoxelLayer } from '@entropydrop/space-engine/voxel/MicroVoxelLayer.ts';
 import { warmTerrainPipelines } from '../src/engine/render/TerrainPipelineWarmup.ts';
 import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
+
+for (const fail of [false, true]) test(`offscreen micro warm-up restores the scene${fail ? ' on draw failure' : ''}`, () => {
+  const scene = new THREE.Scene(), handoff = new TerrainHandoff(), microVoxels = new MicroVoxelLayer();
+  const solid = microVoxels.renderMaterials[0];
+  handoff.enabled.value = true;
+  let released = false, disposed = false, draws = 0;
+  const view = Object.assign(Object.create(SceneRenderer.prototype), {
+    scene,
+    world: { microVoxels, distantSurface: { handoff, isEnabled: () => true,
+      voxels: { beginProgramWarmup: () => () => { released = true; } } } },
+    render() {
+      const mesh = scene.getObjectByName('MicroTerrainWarmup') as THREE.Mesh | undefined;
+      if (!mesh) { assert.ok(released && disposed); return; }
+      assert.equal(mesh.frustumCulled, false);
+      assert.equal(mesh.receiveShadow, true);
+      assert.deepEqual(Array.from(mesh.geometry.index!.array), [0, 0, 0]);
+      const variants = handoff.getPrefetchDraw(mesh)!;
+      assert.equal(variants.opaque, solid);
+      assert.equal(mesh.material, draws < 2 ? variants.masked : solid);
+      if (!draws++) mesh.geometry.addEventListener('dispose', () => { disposed = true; });
+      if (fail) throw Error('draw failed');
+    },
+  });
+  if (fail) assert.throws(() => view.warmTransientTerrainPrograms(), /draw failed/);
+  else view.warmTransientTerrainPrograms();
+  assert.equal(draws, fail ? 1 : 3);
+  assert.equal(scene.children.length, 0);
+  assert.ok(disposed && released);
+  const live = new THREE.Mesh(new THREE.BufferGeometry(), solid);
+  handoff.setReady(0, 0, true, false);
+  handoff.hook(live);
+  assert.equal(live.material, solid);
+  live.geometry.dispose();
+  handoff.texture.dispose();
+  for (const material of microVoxels.renderMaterials) material.dispose();
+});
 
 for (const fail of [false, true]) test(`hidden terrain and bundle pipelines compile with state restored${fail ? ' on failure' : ''}`, async () => {
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();

@@ -41,9 +41,12 @@ const MICRO_MESH_CHUNK_SIZE = 2 * MICRO_DIVISIONS;
 const MICRO_MESH_CHUNKS_PER_STANDARD_AXIS = STANDARD_CHUNK_MICRO_SIZE / MICRO_MESH_CHUNK_SIZE;
 const MICRO_WORLD_SIZE_X = TORUS_SIZE_X * MICRO_DIVISIONS;
 const MICRO_WORLD_SIZE_Z = TORUS_SIZE_Z * MICRO_DIVISIONS;
+const MESH_COLUMNS_X = MICRO_WORLD_SIZE_X / MICRO_MESH_CHUNK_SIZE;
+const MESH_COLUMNS_Z = MICRO_WORLD_SIZE_Z / MICRO_MESH_CHUNK_SIZE;
 
 const POSITIVE_QUAD = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
 const NEGATIVE_QUAD = [[0, 0], [0, 1], [1, 1], [1, 0]] as const;
+const PARTITION_OFFSETS = [[0, 0, 0], [-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]] as const;
 const MESH_TIME_CHECK_INTERVAL = 256;
 // Outstanding snapshots per mesh worker; the queue bound scales with the pool.
 const MAX_PENDING_MICRO_BUILDS = 16;
@@ -226,7 +229,16 @@ const standardKeyByMeshKey = new Map<string, string>();
 
 const meshCenterByKey = new Map<string, number>();
 
-/** Packed horizontal partition coordinates (cx * 2^20 + cz), cached per key. */
+function wrappedMeshColumn(cx: number, cz: number) {
+  return ((cx % MESH_COLUMNS_X + MESH_COLUMNS_X) % MESH_COLUMNS_X) * MESH_COLUMNS_Z
+    + ((cz % MESH_COLUMNS_Z + MESH_COLUMNS_Z) % MESH_COLUMNS_Z);
+}
+
+function meshChunkHeight(meshKey: string) {
+  return Number(meshKey.slice(meshKey.lastIndexOf(',') + 1));
+}
+
+/** Packed horizontal partition coordinates, cached per canonical key. */
 function meshChunkColumn(meshKey: string): number {
   let packed = meshCenterByKey.get(meshKey);
   if (packed !== undefined) return packed;
@@ -234,7 +246,7 @@ function meshChunkColumn(meshKey: string): number {
   const second = meshKey.indexOf(',', first + 1);
   const cx = Number(meshKey.slice(0, first));
   const cz = Number(meshKey.slice(first + 1, second < 0 ? undefined : second));
-  packed = cx * 1048576 + cz;
+  packed = cx * MESH_COLUMNS_Z + cz;
   if (meshCenterByKey.size >= STANDARD_KEY_CACHE_LIMIT) meshCenterByKey.clear();
   meshCenterByKey.set(meshKey, packed);
   return packed;
@@ -302,7 +314,9 @@ export class MicroVoxelLayer {
   private detachedCollisionCells = new Map<string, Set<number> | GeneratedMicroPartition>();
   private standardChunkPartitions = new Map<string, Set<string>>();
   private chunkRevisions = new Map<string, number>();
-  private horizontalColumnPartitions = new Map<string, Set<string>>();
+  // Reuse the collision columns for halo lookups. Rows remain registered
+  // until their final mesh, worker result and collision state retire.
+  private horizontalColumnPartitions = new Map<number, Map<number, string>>();
   renderMaterials: [THREE.MeshStandardNodeMaterial, THREE.MeshBasicNodeMaterial, THREE.MeshStandardNodeMaterial];
   private renderBatches: MicroRenderBatches;
   /** Opaque published micro meshes replay from spatially cached command bundles. */
@@ -394,10 +408,10 @@ export class MicroVoxelLayer {
     let standard = this.standardChunkPartitions.get(standardKey);
     if (!standard) this.standardChunkPartitions.set(standardKey, standard = new Set());
     standard.add(chunkKey);
-    const columnKey = chunkKey.slice(0, chunkKey.lastIndexOf(','));
+    const columnKey = meshChunkColumn(chunkKey);
     let column = this.horizontalColumnPartitions.get(columnKey);
-    if (!column) this.horizontalColumnPartitions.set(columnKey, column = new Set());
-    column.add(chunkKey);
+    if (!column) this.horizontalColumnPartitions.set(columnKey, column = new Map());
+    column.set(meshChunkHeight(chunkKey), chunkKey);
   }
 
   private invalidateCollisionPartition(chunkKey: string) {
@@ -445,9 +459,9 @@ export class MicroVoxelLayer {
       const standardKey = standardChunkKeyForMeshChunk(chunkKey);
       const standard = this.standardChunkPartitions.get(standardKey);
       if (standard?.delete(chunkKey) && standard.size === 0) this.standardChunkPartitions.delete(standardKey);
-      const columnKey = chunkKey.slice(0, chunkKey.lastIndexOf(','));
+      const columnKey = meshChunkColumn(chunkKey);
       const column = this.horizontalColumnPartitions.get(columnKey);
-      if (column?.delete(chunkKey) && column.size === 0) this.horizontalColumnPartitions.delete(columnKey);
+      if (column?.delete(meshChunkHeight(chunkKey)) && column.size === 0) this.horizontalColumnPartitions.delete(columnKey);
     }
     this.pruneCandidates.clear();
   }
@@ -497,9 +511,8 @@ export class MicroVoxelLayer {
   prioritizeMeshAt(mx: number, mz: number, my?: number) {
     let candidates: string[];
     if (my === undefined) {
-      const columns = new Set(this.affectedMeshChunkKeys(mx, 0, mz)
-        .map(chunkKey => chunkKey.slice(0, chunkKey.lastIndexOf(','))));
-      candidates = [...columns].flatMap(column => [...(this.horizontalColumnPartitions.get(column) ?? [])]);
+      const columns = new Set(this.affectedMeshChunkKeys(mx, 0, mz).map(meshChunkColumn));
+      candidates = [...columns].flatMap(column => [...(this.horizontalColumnPartitions.get(column)?.values() ?? [])]);
     } else {
       candidates = this.affectedMeshChunkKeys(mx, my, mz);
     }
@@ -568,8 +581,8 @@ export class MicroVoxelLayer {
         order[i] = i;
         if (this.interactiveMeshChunks.has(key)) { distances[i] = -1; continue; }
         const column = meshChunkColumn(key);
-        const cx = Math.floor(column / 1048576);
-        const cz = column - cx * 1048576;
+        const cx = Math.floor(column / MESH_COLUMNS_Z);
+        const cz = column % MESH_COLUMNS_Z;
         const dx = unwrapPeriodicNear((cx + 0.5) * span, x, TORUS_SIZE_X) - x;
         const dz = unwrapPeriodicNear((cz + 0.5) * span, z, TORUS_SIZE_Z) - z;
         distances[i] = dx * dx + dz * dz;
@@ -975,16 +988,13 @@ export class MicroVoxelLayer {
   private invalidatePartitionHalos(keys: string[]) {
     const dirty = new Set<string>(keys);
     for (const targetKey of keys) {
-      const [meshCx, meshCz, meshCy] = targetKey.split(',').map(Number);
-      const targetMx = meshCx * MICRO_MESH_CHUNK_SIZE;
-      const targetMy = meshCy * MICRO_MESH_CHUNK_SIZE;
-      const targetMz = meshCz * MICRO_MESH_CHUNK_SIZE;
-      dirty.add(meshChunkKey(targetMx - 1, targetMy, targetMz));
-      dirty.add(meshChunkKey(targetMx + MICRO_MESH_CHUNK_SIZE, targetMy, targetMz));
-      dirty.add(meshChunkKey(targetMx, targetMy - 1, targetMz));
-      dirty.add(meshChunkKey(targetMx, targetMy + MICRO_MESH_CHUNK_SIZE, targetMz));
-      dirty.add(meshChunkKey(targetMx, targetMy, targetMz - 1));
-      dirty.add(meshChunkKey(targetMx, targetMy, targetMz + MICRO_MESH_CHUNK_SIZE));
+      const column = meshChunkColumn(targetKey);
+      const x = Math.floor(column / MESH_COLUMNS_Z), z = column % MESH_COLUMNS_Z, y = meshChunkHeight(targetKey);
+      for (let i = 1; i < PARTITION_OFFSETS.length; i++) {
+        const [dx, dy, dz] = PARTITION_OFFSETS[i];
+        const key = this.horizontalColumnPartitions.get(wrappedMeshColumn(x + dx, z + dz))?.get(y + dy);
+        if (key) dirty.add(key);
+      }
     }
     for (const key of dirty) this.invalidateMeshChunk(key);
   }
@@ -1151,8 +1161,7 @@ export class MicroVoxelLayer {
       for (let cz = minCz; cz <= maxCz; cz++) {
         const mx = cx * MICRO_MESH_CHUNK_SIZE;
         const mz = cz * MICRO_MESH_CHUNK_SIZE;
-        const columnKey = `${Math.floor(wrapMicroX(mx) / MICRO_MESH_CHUNK_SIZE)},${Math.floor(wrapMicroZ(mz) / MICRO_MESH_CHUNK_SIZE)}`;
-        const partitions = this.horizontalColumnPartitions.get(columnKey);
+        const partitions = this.horizontalColumnPartitions.get(wrappedMeshColumn(cx, cz));
         if (!partitions) continue;
         const offsetX = (mx - wrapMicroX(mx)) * MICRO_SIZE;
         const offsetZ = (mz - wrapMicroZ(mz)) * MICRO_SIZE;
@@ -1160,9 +1169,8 @@ export class MicroVoxelLayer {
           minX: bounds.minX - offsetX, maxX: bounds.maxX - offsetX,
           minZ: bounds.minZ - offsetZ, maxZ: bounds.maxZ - offsetZ };
         let allowed: boolean | undefined;
-        for (const chunkKey of partitions) {
+        for (const [cy, chunkKey] of partitions) {
           if (published ? !this.publishedCollisionPartitions.has(chunkKey) : !this.chunkCells.has(chunkKey)) continue;
-          const cy = Number(chunkKey.slice(chunkKey.lastIndexOf(',') + 1));
           if (cy < minCy || cy > maxCy) continue;
           allowed ??= !partitionAllowed || partitionAllowed(mx, mz);
           if (!allowed) break;
@@ -1437,13 +1445,14 @@ export class MicroVoxelLayer {
   }
 
   private packMeshSnapshotStep(job: MicroMeshBuildJob, step: number) {
-    const offsets = [[0, 0, 0], [-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]] as const;
-    const [dx, dy, dz] = offsets[step];
+    const [dx, dy, dz] = PARTITION_OFFSETS[step];
     const cy = Math.floor(job.minMicroY / MICRO_MESH_CHUNK_SIZE);
     const maxY = job.dimensions![1];
     const mx = wrapMicroX(job.originMx + dx * MICRO_MESH_CHUNK_SIZE);
     const mz = wrapMicroZ(job.originMz + dz * MICRO_MESH_CHUNK_SIZE);
-    const cells = this.chunkCells.get(meshChunkKey(mx, (cy + dy) * MICRO_MESH_CHUNK_SIZE, mz));
+    const column = wrappedMeshColumn(job.chunkCx + dx, job.chunkCz + dz);
+    const key = this.horizontalColumnPartitions.get(column)?.get(cy + dy);
+    const cells = key && this.chunkCells.get(key);
     if (!cells) return;
     const out = job.snapshotBuffer!;
     let write = job.snapshotLength;
@@ -1597,7 +1606,8 @@ export class MicroVoxelLayer {
   }
 
   private beginMeshBuild(chunkKey: string): MicroMeshBuildJob {
-    const [chunkCx, chunkCz] = chunkKey.split(',').map(Number);
+    const column = meshChunkColumn(chunkKey);
+    const chunkCx = Math.floor(column / MESH_COLUMNS_Z), chunkCz = column % MESH_COLUMNS_Z;
     const cellKeys = this.chunkCells.get(chunkKey);
     return {
       chunkKey,
@@ -1694,9 +1704,9 @@ export class MicroVoxelLayer {
         job.halo = new Uint32Array(18 * 18 * (job.dimensions![1] + 2));
         job.phase = 'wasm-pack';
       } else {
-        while (job.snapshotStep < 7) {
+        while (job.snapshotStep < PARTITION_OFFSETS.length) {
           this.packMeshSnapshotStep(job, job.snapshotStep++);
-          if (job.snapshotStep < 7 && performance.now() >= deadline) return 'pending';
+          if (job.snapshotStep < PARTITION_OFFSETS.length && performance.now() >= deadline) return 'pending';
         }
         const cells = job.snapshotBuffer!.slice(0, job.snapshotLength);
         job.snapshotBuffer = null;
@@ -2071,11 +2081,8 @@ export class MicroVoxelLayer {
   private buildPublicationCompanionColumns(barriers: Set<string> | null) {
     if (!barriers?.size) return null;
     const columns = new Set<number>();
-    const worldX = MICRO_WORLD_SIZE_X / MICRO_MESH_CHUNK_SIZE;
-    const worldZ = MICRO_WORLD_SIZE_Z / MICRO_MESH_CHUNK_SIZE;
     const span = MICRO_MESH_CHUNKS_PER_STANDARD_AXIS;
-    const add = (cx: number, cz: number) => columns.add(
-      (((cx % worldX) + worldX) % worldX) * 1048576 + (((cz % worldZ) + worldZ) % worldZ));
+    const add = (cx: number, cz: number) => columns.add(wrappedMeshColumn(cx, cz));
     for (const barrierKey of barriers) {
       const comma = barrierKey.indexOf(',');
       const baseX = Number(barrierKey.slice(0, comma)) * span;

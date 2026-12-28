@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { voxelHandoffMode } from '../src/render/VoxelDrawCulling.ts';
 import { VoxelLodPlanner, type VoxelLodTile } from '../src/render/VoxelLodPlanner.ts';
+import { DistantVoxelLayer } from '../src/render/DistantVoxelLayer.ts';
+import { TerrainHandoff, TERRAIN_FADE_MS } from '../src/render/TerrainHandoff.ts';
+import { bendPoint, computeBentBoundsSphere, projectBentPointForView,
+  projectBentSphereForView, setTorusViewCorrection } from '../src/torus/TorusWorld.ts';
+import type { SurfaceZoneSnapshot } from '../src/voxel/SurfaceZoneSnapshot.ts';
 
 test('handoff opacity updates the GPU each step but invalidates visibility only at class boundaries', () => {
   const handoff = new TerrainHandoff();
@@ -18,11 +23,57 @@ test('handoff opacity updates the GPU each step but invalidates visibility only 
   assert.ok(handoff.texture.userData.voxelVisibilityVersion > full, 'eviction restores hidden faces at the first fading step');
   handoff.texture.dispose();
 });
-import { DistantVoxelLayer } from '../src/render/DistantVoxelLayer.ts';
-import { TerrainHandoff, TERRAIN_FADE_MS } from '../src/render/TerrainHandoff.ts';
-import { bendPoint, computeBentBoundsSphere, projectBentPointForView,
-  projectBentSphereForView, setTorusViewCorrection } from '../src/torus/TorusWorld.ts';
-import type { SurfaceZoneSnapshot } from '../src/voxel/SurfaceZoneSnapshot.ts';
+
+test('staged crossings only reuse conservative far lists, including immediate reversals at the seam', () => {
+  const handoff = new TerrainHandoff();
+  handoff.enabled.value = true;
+  const epoch = () => handoff.texture.userData.voxelVisibilityVersion;
+  const incoming = handoff.data.length - 2;
+  const mask = () => [handoff.data[0], handoff.data[incoming]];
+  handoff.setReady(0, 0, true, false, 0);
+  const initial = epoch();
+  handoff.setReady(0, 0, false, true, 0);
+  handoff.setReady(-1, -1, true, true, 0);
+  handoff.advance(3, true);
+  assert.equal(handoff.switchingNearDraws, true);
+  assert.deepEqual(mask(), [255, 0]);
+  assert.equal(epoch(), initial);
+  assert.ok(handoff.retains(0, 0));
+  handoff.advance(19, true);
+  assert.equal(handoff.switchingNearDraws, false);
+  assert.ok(mask().every(v => v > 0 && v < 255));
+  assert.equal(epoch(), initial + 2, 'both sides need the live masked shader before a partial draw');
+  handoff.advance(TERRAIN_FADE_MS, true);
+  assert.equal(handoff.switchingNearDraws, true);
+  assert.deepEqual(mask(), [0, 255]);
+  assert.equal(epoch(), initial + 2, 'the last mixed list still samples both endpoints');
+  assert.equal(handoff.retains(0, 0), false);
+  handoff.setReady(1023, 127, false, true, 401);
+  handoff.advance(402, true);
+  assert.equal(epoch(), initial + 4);
+  handoff.advance(417, true);
+  assert.equal(epoch(), initial + 5, 'an outgoing strip cannot reuse a fully covered list');
+  assert.ok(handoff.data[incoming] < 255);
+  handoff.setReady(-1, -1, true, true, 417);
+  handoff.advance(433, true);
+  assert.equal(handoff.data[incoming], 255);
+  handoff.advance(450, true);
+  assert.equal(epoch(), initial + 6);
+  handoff.texture.dispose();
+});
+
+test('instant ownership changes and skipped fades invalidate far visibility without a staging frame', () => {
+  const handoff = new TerrainHandoff();
+  const epoch = () => handoff.texture.userData.voxelVisibilityVersion;
+  handoff.setReady(0, 0, true, true, 0);
+  handoff.advance(TERRAIN_FADE_MS + 1, true);
+  assert.equal(handoff.data[0], 255);
+  assert.equal(epoch(), 1);
+  handoff.setReady(0, 0, false, false, 402);
+  assert.equal(handoff.data[0], 0);
+  assert.equal(epoch(), 2);
+  handoff.texture.dispose();
+});
 
 function source(height = 8, zoneX = 0, zoneZ = 0): SurfaceZoneSnapshot {
   const faces = new Uint8Array(6 * 16), data = new DataView(faces.buffer);

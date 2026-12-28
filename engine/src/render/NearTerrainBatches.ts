@@ -127,7 +127,8 @@ export class NearTerrainBatches {
       group.visible = false;
       if (group.userData.terrainPrefetch) group.userData.terrainPrefetch.cameraId = cameraId;
     }
-    for (const [mesh, member] of this.members) {
+    // Avoid allocating an entry tuple per resident mesh on every view.
+    this.members.forEach((member, mesh) => {
       let opaque = true;
       let changed = mesh.visible !== member.visible || mesh.userData.shadowOnlyCamera !== member.shadowOnlyCamera;
       member.visible = mesh.visible;
@@ -162,7 +163,7 @@ export class NearTerrainBatches {
       }
       if (opaque && mesh.visible) member.region.group.visible = true;
       if (changed && parent === member.region.group) member.region.group.needsUpdate = true;
-    }
+    });
   }
 
   // Three r183 uploads changed vertex attributes when recording a bundle.
