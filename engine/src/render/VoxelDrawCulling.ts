@@ -1,3 +1,13 @@
+import type { DataTexture } from 'three/webgpu';
+
+/** TerrainHandoff stamps every touched tile, including neighbors at a seam.
+ * A custom mask, mismatched epoch or wrapped counter needs a global check. */
+export function voxelHandoffVersions(texture: DataTexture, version: number): Uint32Array | undefined {
+  const { voxelTileVersionEpoch, voxelTileVersions } = texture.userData;
+  if (version >= 0 && version <= 0xffffffff && voxelTileVersionEpoch === version
+    && voxelTileVersions instanceof Uint32Array && voxelTileVersions.length === 128 * 16) return voxelTileVersions;
+}
+
 /** Conservative handoff classification for a flat rectangle. The shader moves
  * side faces 0.01 m toward their owner; pad both sides to include that shift,
  * interpolation roundoff and boundary pixels. Periodic seams share ownership.

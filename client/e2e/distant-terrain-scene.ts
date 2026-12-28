@@ -5,6 +5,7 @@ import { summarizeVoxelZone } from '@entropydrop/space-engine/render/VoxelBrickB
 import { applyCameraBend, setTorusViewCorrection } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import { encodeVoxelLevels, meshVoxelBrick } from '@entropydrop/space-engine/worldgen/VoxelSurfaceGenerator.ts';
 import { parseLocalSurfaceZone, verifyAndParseSurfaceZoneOffThread } from '../src/bootstrap/SurfaceSnapshotWorkerClient.ts';
+import { readResponseChunks } from '../src/bootstrap/NetworkSafety.ts';
 import { SpaceRenderer } from '../src/engine/render/SpaceRenderer.ts';
 
 export async function decodeDistantProbe() {
@@ -20,6 +21,12 @@ export async function decodeDistantProbe() {
     b => b.toString(16).padStart(2, '0')).join('');
   const local = await parseLocalSurfaceZone(bytes);
   const online = await verifyAndParseSurfaceZoneOffThread(bytes.slice(), digest, bytes.length, true);
+  const chunks = [bytes.slice(0, 7), bytes.subarray(7, 4099), bytes.slice(4099)];
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); },
+  });
+  const parts = await readResponseChunks(new Response(body), bytes.length);
+  const streamed = await verifyAndParseSurfaceZoneOffThread(parts, digest, bytes.length, true);
   const mismatch = await verifyAndParseSurfaceZoneOffThread(bytes.slice(), '0'.repeat(64), bytes.length, false);
   const corrupt = bytes.slice();
   new DataView(corrupt.buffer).setUint16(34, 89, true);
@@ -28,9 +35,11 @@ export async function decodeDistantProbe() {
   return {
     cachedInputIntact: bytes.length === 36 + records * 8 + 56 && bytes[32] === 88,
     rawReturned: online.rawBytes?.length === bytes.length && online.rawBytes[32] === 88,
+    transferred: !chunks[0].byteLength && chunks[1].byteLength === 4092 && !chunks[2].byteLength,
+    exactStream: streamed.rawBytes?.length === bytes.length && streamed.rawBytes.every((v, i) => v === bytes[i]),
     mismatch: mismatch.checksumMismatch && !mismatch.zone,
     rejected,
-    summaries: [local, online.zone].map(zone => Array.from(zone?.voxelSummary?.bounds?.subarray(0, 6) ?? [])),
+    summaries: [local, online.zone, streamed.zone].map(zone => Array.from(zone?.voxelSummary?.bounds?.subarray(0, 6) ?? [])),
   };
 }
 
@@ -59,6 +68,19 @@ function district(zoneX: number, zoneZ: number) {
     colors: new Uint8Array(4096 * 3), voxelMips: [{ cellSize: 8, faces: Uint8Array.from(records) }] };
 }
 
+function comparePixels(a: ArrayLike<number>, b: ArrayLike<number>) {
+  if (a.length !== b.length) throw Error('Inconsistent readback dimensions.');
+  let changed = 0, colored = 0, maxDelta = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    if (a[i] || a[i + 1] || a[i + 2]) colored++;
+    const delta = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]),
+      Math.abs(a[i + 2] - b[i + 2]), Math.abs(a[i + 3] - b[i + 3]));
+    if (delta) changed++;
+    maxDelta = Math.max(maxDelta, delta);
+  }
+  return { colored, changed, maxDelta };
+}
+
 export async function renderDistantProbe() {
   const width = 320, height = 192;
   const renderer = new SpaceRenderer({ antialias: false });
@@ -74,6 +96,7 @@ export async function renderDistantProbe() {
   const reference = new DistantVoxelLayer(handoff.texture, { synchronous: true });
   const merged = new DistantVoxelLayer(handoff.texture);
   merged.setMergedBuffersEnabled(true);
+  merged.setCommandCachingEnabled(renderer.terrainCommandCaching);
   merged.setDrawOptimizationsEnabled(true);
   reference.setDrawOptimizationsEnabled(true, false);
   scene.add(merged.group, reference.group, new THREE.AmbientLight(0xffffff, 2));
@@ -117,15 +140,55 @@ export async function renderDistantProbe() {
       }
       for (let i = 0; i < 7; i++) update();
       const a = await draw(reference), b = await draw(merged);
-      let changed = 0, colored = 0, maxDelta = 0;
-      for (let i = 0; i < a.length; i += 4) {
-        if (a[i] || a[i + 1] || a[i + 2]) colored++;
-        const delta = Math.max(...[0, 1, 2, 3].map(k => Math.abs(a[i + k] - b[i + k])));
-        if (delta) changed++;
-        maxDelta = Math.max(maxDelta, delta);
-      }
       const { residentFaces, drawnFaces } = merged.group.userData.voxelArenaStats;
-      samples.push({ colored, changed, maxDelta, residentFaces, drawnFaces });
+      samples.push({ ...comparePixels(a, b), residentFaces, drawnFaces });
+    }
+    // Publish a visibly different generation at a fixed time. Sample the
+    // same three instants using packed runs, then their restored attributes.
+    // A stale per-run uniform on bundle replay would freeze the first image.
+    const start = performance.now() + 1000;
+    let clock = start;
+    const original = Object.getOwnPropertyDescriptor(performance, 'now');
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => clock });
+    try {
+      for (const x of [31, 0]) for (const z of [3, 0]) {
+        const snapshot = district(x, z);
+        snapshot.sourceTerrainRevision++;
+        const faces = snapshot.voxelMips[0].faces;
+        for (let i = 12; i < faces.length; i += 16) {
+          faces[i] = 255 - faces[i]; faces[i + 1] = 255 - faces[i + 1]; faces[i + 2] = 20;
+        }
+        merged.install(snapshot, summarizeVoxelZone(snapshot).bounds);
+      }
+      do { await new Promise(requestAnimationFrame); update(); } while (merged.hasPendingWork);
+      if (!merged.hasPendingTransitions) throw Error('Expected two live terrain generations.');
+      const phases = [25, 100, 175];
+      const capture = async () => {
+        const frames = [];
+        for (const ms of phases) {
+          clock = start + ms;
+          update();
+          if (merged.getMergedBuffersEnabled()) {
+            const fading = merged.group.children.filter(m => m.visible && m.userData.voxelArena && m.userData.terrainCoverage);
+            if (!fading.some(m => m.userData.terrainCoverage.x > 0) || !fading.some(m => m.userData.terrainCoverage.y < 1))
+              throw Error('Both generations must remain packed during the fade.');
+            if (merged.group.userData.voxelArenaStats.copyFaces) throw Error('Fade unexpectedly copied geometry.');
+          }
+          frames.push(await draw(merged));
+        }
+        return frames;
+      };
+      const packed = await capture();
+      if (packed[0].every((v, i) => v === packed[2][i])) throw Error('The fade did not advance.');
+      const { residentFaces, drawnFaces } = merged.group.userData.voxelArenaStats;
+      merged.setMergedBuffersEnabled(false);
+      const restored = await capture();
+      for (let frame = 0; frame < phases.length; frame++) {
+        samples.push({ ...comparePixels(packed[frame], restored[frame]), residentFaces, drawnFaces });
+      }
+    } finally {
+      if (original) Object.defineProperty(performance, 'now', original);
+      else Reflect.deleteProperty(performance, 'now');
     }
     const error = await device.popErrorScope();
     if (error) throw Error(error.message);

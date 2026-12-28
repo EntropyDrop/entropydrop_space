@@ -9,19 +9,29 @@ type TerrainObject = THREE.Object3D & { isBundleGroup?: boolean; needsUpdate?: b
  * culling hides the very pipelines that cause Firefox's first-turn stalls. */
 export async function warmTerrainPipelines(renderer: Compiler, scene: THREE.Scene, camera: THREE.Camera,
   roots: Iterable<THREE.Object3D>, target: THREE.RenderTarget | null, drawWarmFrame?: () => void) {
-  const saved = new Map<TerrainObject, { visible: boolean; frustumCulled: boolean; bundle?: boolean }>();
+  const saved = new Map<TerrainObject, {
+    visible: boolean; frustumCulled: boolean; bundle?: boolean; shadowOnlyCamera?: number;
+  }>();
   const previousTarget = renderer.getRenderTarget();
   try {
-    for (const root of roots) root.traverse((object: TerrainObject) => {
+    const prepare = (object: TerrainObject) => {
       if (saved.has(object)) return;
-      saved.set(object, { visible: object.visible, frustumCulled: object.frustumCulled, bundle: object.isBundleGroup });
+      const shadowOnlyCamera = object.userData.shadowOnlyCamera;
+      saved.set(object, { visible: object.visible, frustumCulled: object.frustumCulled, bundle: object.isBundleGroup, shadowOnlyCamera });
+      if (shadowOnlyCamera === camera.id) object.userData.shadowOnlyCamera = undefined;
       // Migrated source meshes have no instance attributes. Their arena page
       // owns the draw; compiling the retired source would recreate bad buffers.
       const mesh = object as THREE.Mesh;
       object.visible = !(object.userData.voxelArenaCompatible && !mesh.geometry.getAttribute('voxelOffset'));
       object.frustumCulled = false;
       if (object.isBundleGroup) object.isBundleGroup = false;
-    });
+    };
+    for (const root of roots) {
+      // Standard and micro terrain supply individual chunk roots. Their
+      // shared parent would otherwise divert them into an uncompiled list.
+      if (root.parent?.userData.spaceOpaqueTerrain) prepare(root.parent);
+      root.traverse(prepare);
+    }
     renderer.setRenderTarget(target);
     await renderer.compileAsync(scene, camera);
     // Character view changes also need first-draw bindings/upload work. Keep
@@ -34,6 +44,7 @@ export async function warmTerrainPipelines(renderer: Compiler, scene: THREE.Scen
     renderer.setRenderTarget(previousTarget);
     for (const [object, state] of saved) {
       object.visible = state.visible; object.frustumCulled = state.frustumCulled;
+      if (state.shadowOnlyCamera === camera.id) object.userData.shadowOnlyCamera = state.shadowOnlyCamera;
       if (state.bundle !== undefined) {
         object.isBundleGroup = state.bundle;
         if (state.bundle) object.needsUpdate = true;

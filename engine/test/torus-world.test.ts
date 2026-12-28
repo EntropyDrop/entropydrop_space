@@ -333,6 +333,44 @@ test('camera-local raycast hits the face shown at high altitude', () => {
   }
 });
 
+test('tight terrain color bounds retain visible points at seams, through the blend and under tall structures', () => {
+  const camera = new THREE.PerspectiveCamera(68, 16 / 9, .1, 1200);
+  camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
+  camera.updateProjectionMatrix();
+  const frustum = new THREE.Frustum(), point = new THREE.Vector3();
+  let visible = 0, rejected = 0;
+  try {
+    for (const [x, y, z] of [[.1, 20, .1], [16382, 210, 2046], [8200, 128, 1032], [4400, 84, 510]]) {
+      const chunks = new Map<string, { cx: number; cz: number; mesh: THREE.Group }>();
+      for (const dx of [-16, -9, -5, -2, 0, 3, 7, 13]) for (const dz of [-13, -5, -1, 0, 3, 6, 10]) {
+        const cx = wrapChunkX(Math.floor(x / 16) + dx), cz = wrapChunkZ(Math.floor(z / 16) + dz);
+        const mesh = new THREE.Group();
+        mesh.userData.occupiedMinY = 0;
+        mesh.userData.occupiedMaxY = dx % 2 ? 84 : 256;
+        chunks.set(cx + ',' + cz, { cx, cz, mesh });
+      }
+      for (let i = 0; i < 10; i++) {
+        camera.position.set(x, y, z);
+        camera.rotation.set(Math.sin(i) * .75, i * .63, 0, 'YXZ');
+        setTorusViewCorrection(camera.position);
+        applyCameraBend(camera);
+        frustum.setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,
+          camera.matrixWorldInverse), camera.coordinateSystem);
+        cullChunks(camera, { chunks }, true, true);
+        for (const { cx, cz, mesh } of chunks.values()) {
+          if (mesh.userData.shadowOnlyCamera === camera.id) rejected++;
+          if (mesh.visible && mesh.userData.shadowOnlyCamera !== camera.id) { visible++; continue; }
+          for (const a of [0, 4, 13, 16]) for (const b of [0, 3, 12, 16]) for (let h = 0; h <= 8; h++) {
+            bendPointForView(cx * 16 + a, mesh.userData.occupiedMaxY * h / 8, cz * 16 + b, point);
+            assert.equal(frustum.containsPoint(point), false, 'a visible terrain point was culled');
+          }
+        }
+      }
+    }
+    assert.ok(visible > 100 && rejected > 100);
+  } finally { setTorusViewCorrection(null); }
+});
+
 test('camera-local culling bounds contain geometry across the torus blend', () => {
   setTorusViewCorrection(new THREE.Vector3(TORUS_SPAWN_X, 128, TORUS_SPAWN_Z));
   try {

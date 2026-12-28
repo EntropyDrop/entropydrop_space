@@ -7,6 +7,11 @@ import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
 for (const fail of [false, true]) test(`hidden terrain and bundle pipelines compile with state restored${fail ? ' on failure' : ''}`, async () => {
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
   const group = new THREE.BundleGroup(), hidden = new THREE.Mesh(new THREE.BufferGeometry());
+  const nearGroup = new THREE.BundleGroup(), chunk = new THREE.Group();
+  nearGroup.userData.spaceOpaqueTerrain = true;
+  nearGroup.visible = false;
+  chunk.userData.shadowOnlyCamera = camera.id;
+  nearGroup.add(chunk); scene.add(nearGroup);
   const retired = new THREE.Mesh(new THREE.BufferGeometry()); retired.userData.voxelArenaCompatible = true;
   group.add(hidden, retired); scene.add(group); group.visible = hidden.visible = retired.visible = false;
   const hdr = new THREE.RenderTarget(), original = new THREE.RenderTarget();
@@ -17,6 +22,8 @@ for (const fail of [false, true]) test(`hidden terrain and bundle pipelines comp
     async compileAsync(s: THREE.Object3D, c: THREE.Camera) {
       assert.equal(s, scene); assert.equal(c, camera); assert.equal(target, hdr);
       assert.equal(group.visible, true); assert.equal(group.isBundleGroup, false);
+      assert.equal(nearGroup.visible, true); assert.equal(nearGroup.isBundleGroup, false);
+      assert.equal(chunk.userData.shadowOnlyCamera, undefined);
       assert.equal(hidden.visible, true); assert.equal(hidden.frustumCulled, false);
       assert.equal(retired.visible, false, 'retired source buffers must not be recreated');
       await Promise.resolve();
@@ -25,10 +32,12 @@ for (const fail of [false, true]) test(`hidden terrain and bundle pipelines comp
     },
   };
   const version = group.version;
-  const warmup = warmTerrainPipelines(renderer, scene, camera, [group, hidden], hdr);
+  const warmup = warmTerrainPipelines(renderer, scene, camera, [group, hidden, chunk], hdr);
   if (fail) await assert.rejects(warmup, /compilation failed/); else await warmup;
   assert.equal(completed, !fail); assert.equal(target, original);
   assert.equal(group.visible, false); assert.equal(group.isBundleGroup, true);
+  assert.equal(nearGroup.visible, false); assert.equal(nearGroup.isBundleGroup, true);
+  assert.equal(chunk.userData.shadowOnlyCamera, camera.id);
   assert.equal(hidden.visible, false); assert.equal(hidden.frustumCulled, true);
   assert.equal(retired.visible, false); assert.equal(group.version, version + 1);
   hdr.dispose(); original.dispose();

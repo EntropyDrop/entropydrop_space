@@ -1,4 +1,34 @@
 import { REVISION } from 'three/webgpu';
+import type { TerrainPrefetch } from '@entropydrop/space-engine/render/NearTerrainBatches.ts';
+
+/** A whole strip of prefetched chunks can enter together. Prepare one
+ * material variant after normal submission, using the same lights and
+ * render context as the next draw. No command or geometry is submitted. */
+function prepareTerrainBinding(renderer: any, bundle: any, scene: any, lights: any, queue: TerrainPrefetch) {
+  if (queue.cameraId !== bundle.camera.id || !bundle.camera.isPerspectiveCamera
+    || typeof renderer._createObjectPipeline !== 'function') return;
+  // The masked variant is needed first. Opaque follows after the handoff.
+  const variant = queue.masked.size ? 'masked' : 'opaque';
+  const pending = queue[variant];
+  if (!pending.size) return;
+  const [root, draw] = pending.entries().next().value!;
+  pending.delete(root);
+  const { mesh } = draw, material = draw[variant];
+  if (root.parent !== bundle.bundleGroup || !mesh.userData.staticTerrainCaster
+    || (root.visible && mesh.material === material)) return;
+  const clipping = renderer._currentRenderContext.clippingContext;
+  // r183 indexes the normal opaque pass by null. Using undefined here
+  // would create an unrelated record that the gameplay draw never uses.
+  if (Array.isArray(material)) {
+    for (const part of mesh.geometry.groups) {
+      const slot = material[part.materialIndex ?? 0];
+      if (part.count && slot?.visible && !slot.transparent)
+        renderer._createObjectPipeline(mesh, slot, scene, bundle.camera, lights, part, clipping, null);
+    }
+  } else if (material.visible && !material.transparent) {
+    renderer._createObjectPipeline(mesh, material, scene, bundle.camera, lights, null, clipping, null);
+  }
+}
 
 /** Small r183 adapter for opaque terrain command reuse. Three normally executes
  * bundles after transparent objects and does not count replayed draw commands.
@@ -8,6 +38,17 @@ export function installOpaqueTerrainBundles(renderer: any) {
   const renderScene = renderer._renderScene;
   if (REVISION !== '183' || typeof renderBundle !== 'function' || typeof renderTransparents !== 'function'
     || typeof renderer.backend?.addBundle !== 'function') return false;
+  // Three's visible flag prunes the subtree in *every* pass. Cull a retained
+  // terrain caster only while projecting the exact camera that rejected it.
+  // Unsupported renderers still submit the complete local ring.
+  const projectObject = renderer._projectObject;
+  if (typeof projectObject === 'function') {
+    renderer._projectObject = function(object: any, camera: any, groupOrder: number, list: any, clipping: any) {
+      if (object.visible === false || (object.userData.shadowOnlyCamera !== undefined
+        && object.userData.shadowOnlyCamera === camera.id)) return;
+      return projectObject.call(this, object, camera, groupOrder, list, clipping);
+    };
+  }
   let activeRecord: { nestedCalls: number; nestedTriangles: number } | null = null;
   if (typeof renderScene === 'function') {
     renderer._renderScene = function(...args: any[]) {
@@ -70,6 +111,8 @@ export function installOpaqueTerrainBundles(renderer: any) {
     } else if (data.spaceDraws) {
       stats.drawCalls += data.spaceDraws.calls; stats.triangles += data.spaceDraws.triangles;
     }
+    const prefetch = group.userData.terrainPrefetch;
+    if (prefetch && (prefetch.masked.size || prefetch.opaque.size)) prepareTerrainBinding(this, bundle, scene, lights, prefetch);
     group.userData.commandCacheStats ??= { recordings: 0, replays: 0 };
     group.userData.commandCacheStats[record ? 'recordings' : 'replays']++;
   };

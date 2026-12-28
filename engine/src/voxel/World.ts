@@ -2105,7 +2105,7 @@ export class World {
     // observe an empty transition state.
     const active = this.activeChunkKeys.has(World.getChunkKey(chunk.cx, chunk.cz));
     nextMesh.visible = active;
-    this.nearTerrainBatches.add(nextMesh);
+    this.nearTerrainBatches.add(nextMesh, active ? undefined : this.distantSurface.handoff.getPrefetchDraw(nextMesh));
     chunk.mesh = nextMesh;
     chunk.publishedDataVersion = dataVersion;
     let geometryBytes = 0;

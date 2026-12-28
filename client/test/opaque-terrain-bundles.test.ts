@@ -14,6 +14,7 @@ function fixture() {
     opaque: [{}], transparent: [], transparentDoublePass: [], sort() { events.push('sort'); },
   } };
   const renderer: any = {
+    _projectObject(object: any, camera: any) { events.push(`${camera.id}/${object.name}`); },
     _currentRenderContext: context, _currentRenderBundle: null, _bundles: { get: () => native },
     backend: { get: (key: unknown) => key === native ? data : pass, addBundle() {} },
     shadowMap: { enabled: true, type: 1 }, opaque: true, transparent: true, info: { render: { drawCalls: 0, triangles: 0 } },
@@ -35,6 +36,45 @@ function fixture() {
   }
   return { renderer, frame, events, pass, context, data, bundle, lights, group };
 }
+
+test('only the camera that rejected a nearby caster omits it from its color list', () => {
+  const { renderer, events } = fixture();
+  const chunk = { name: 'terrain', visible: true, userData: { shadowOnlyCamera: 27 } };
+  renderer._projectObject(chunk, { id: 27 });
+  renderer._projectObject(chunk, { id: 28 });
+  renderer._projectObject(chunk, { id: 29 });
+  renderer._projectObject({ name: 'avatar', visible: true, userData: {} }, { id: 27 });
+  assert.deepEqual(events, ['28/terrain', '29/terrain', '27/avatar']);
+});
+
+test('prefetched terrain prepares one variant per view with the normal opaque binding key', () => {
+  const { renderer, bundle, group, lights, context, frame } = fixture();
+  const root = { visible: false, parent: group };
+  const part = { count: 6, materialIndex: 0 };
+  const mesh = { userData: { staticTerrainCaster: true }, geometry: { groups: [part,
+    { count: 0, materialIndex: 0 }, { count: 6, materialIndex: 1 }] } };
+  const slot = { visible: true }, opaque = { visible: true };
+  const draw = { mesh, masked: [slot, { visible: true, transparent: true }], opaque };
+  const queue = group.userData.terrainPrefetch = { cameraId: 9,
+    masked: new Map([[root, draw]]), opaque: new Map([[root, draw]]) };
+  const calls: unknown[][] = [];
+  renderer._createObjectPipeline = (...args: unknown[]) => calls.push(args);
+  context.clippingContext = {};
+  bundle.camera = { isPerspectiveCamera: true, id: 10 };
+  frame();
+  assert.equal(queue.masked.size, 1, 'another camera cannot consume the entry');
+  bundle.camera.id = 9;
+  frame();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], [mesh, slot, {}, bundle.camera, lights, part, context.clippingContext, null]);
+  assert.equal(queue.masked.size, 0);
+  assert.equal(queue.opaque.size, 1);
+  frame(); frame();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], [mesh, opaque, {}, bundle.camera, lights, null, context.clippingContext, null]);
+  assert.equal(root.visible, false);
+  assert.deepEqual(renderer.info.render, { drawCalls: 2, triangles: 20 });
+});
 
 test('terrain replay updates uniforms, executes before transparency and counts executed draws', () => {
   const f = fixture(); f.frame(); f.frame();

@@ -26,14 +26,20 @@ export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bo
         zone_size_chunks: 32, width_chunks: 1024, length_chunks: 128,
         complete: status.generated === 128, zones });
       const alias = aliases.get(path);
-      const bytes = alias ? templates.get(alias.size)?.slice() : payloads.get(path);
-      if (!bytes) return new Response(null, { status: 404 });
+      const source = alias ? templates.get(alias.size) : payloads.get(path);
+      if (!source) return new Response(null, { status: 404 });
+      // Give the snapshot worker its own buffer. Building a Response from
+      // an ArrayBuffer would copy each multi-MiB template again before the
+      // reader sees it, adding a pause unrelated to the renderer.
+      const bytes = source.slice();
       if (alias) {
         const view = new DataView(bytes.buffer);
         view.setUint16(8, alias.x, true); view.setUint16(10, alias.z, true);
       }
       status.downloads++;
-      return new Response(bytes.slice().buffer);
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(bytes); controller.close(); },
+      }));
     }) as typeof fetch);
   worker.onmessage = ({ data }) => {
     if (data.template) {

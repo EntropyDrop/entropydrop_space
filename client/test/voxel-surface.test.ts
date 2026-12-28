@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { parseSurfaceZoneSnapshot, MAX_SURFACE_ZONE_BYTES } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
+import { assembleSurfaceBytes } from '../src/bootstrap/SurfaceSnapshotCodec.ts';
+import { verifyAndParseSurfaceZoneOffThread } from '../src/bootstrap/SurfaceSnapshotWorkerClient.ts';
+import { readResponseChunks, sha256Hex } from '../src/bootstrap/NetworkSafety.ts';
 import { encodeVoxelLevels } from '@entropydrop/space-engine/worldgen/VoxelSurfaceGenerator.ts';
 import { DistantSurfaceLayer } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { DistantVoxelLayer } from '@entropydrop/space-engine/render/DistantVoxelLayer.ts';
@@ -31,6 +34,27 @@ function fixture() {
   bytes.set(trailer, 36+records*8);
   return bytes;
 }
+
+test('streamed terrain retains its byte limit, chunk order, digest and exact length', async () => {
+  const bytes = fixture(), digest = await sha256Hex(bytes);
+  const pieces = [bytes.subarray(0, 7), bytes.subarray(7, 4099), bytes.subarray(4099)];
+  const response = () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { for (const chunk of pieces) controller.enqueue(chunk); controller.close(); },
+  }));
+  const progress: number[] = [];
+  const input = await readResponseChunks(response(), bytes.length, n => progress.push(n));
+  assert.deepEqual(progress, [0, 7, 4099, bytes.length]);
+  assert.equal(input[0], pieces[0], 'the reader leaves assembly to the snapshot worker');
+  assert.equal(assembleSurfaceBytes([bytes], bytes.length), bytes);
+  assert.equal(assembleSurfaceBytes(input, MAX_SURFACE_ZONE_BYTES + 1), undefined);
+  await assert.rejects(readResponseChunks(response(), bytes.length - 1), /safety limit/);
+  const valid = await verifyAndParseSurfaceZoneOffThread(input, digest, bytes.length, true);
+  assert.deepEqual(valid.rawBytes, bytes);
+  assert.equal(valid.zone?.zoneX, 16);
+  assert.equal((await verifyAndParseSurfaceZoneOffThread(input, digest, bytes.length - 1, true)).checksumMismatch, true);
+  assert.equal((await verifyAndParseSurfaceZoneOffThread(input.reverse(), digest, bytes.length, true)).checksumMismatch, true);
+  assert.equal(bytes.byteLength, progress[3], 'source views retain their backing store');
+});
 
 test('Ultra requests the matching finer source while stationary and releases heightfield grids', () => {
   const layer = new DistantSurfaceLayer(), zone = parseSurfaceZoneSnapshot(fixture());

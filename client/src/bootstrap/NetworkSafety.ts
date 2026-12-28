@@ -94,12 +94,13 @@ export function resolveSafeHttpUrl(input: string, baseUrl?: string): URL {
   return url;
 }
 
-/** Read a response incrementally so a corrupt CDN/API cannot force a huge allocation. */
-export async function readResponseBytes(
+/** Enforce the byte limit while streaming. A worker can take ownership of
+ * the individual buffers without joining a large file on the render thread. */
+export async function readResponseChunks(
   response: Response,
   maxBytes: number,
   onProgress?: (loadedBytes: number) => void,
-): Promise<Uint8Array> {
+): Promise<Uint8Array[]> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new TypeError('maxBytes must be a positive integer');
   recordResponseBytes(response, 0);
   const declaredLength = Number(response.headers?.get?.('Content-Length'));
@@ -113,7 +114,7 @@ export async function readResponseBytes(
     recordResponseBytes(response, bytes.byteLength);
     if (bytes.byteLength > maxBytes) throw new NetworkPayloadTooLargeError(maxBytes);
     onProgress?.(bytes.byteLength);
-    return bytes;
+    return [bytes];
   }
 
   const reader = response.body.getReader();
@@ -137,7 +138,18 @@ export async function readResponseBytes(
     reader.releaseLock?.();
   }
 
-  const output = new Uint8Array(total);
+  return chunks;
+}
+
+export async function readResponseBytes(
+  response: Response,
+  maxBytes: number,
+  onProgress?: (loadedBytes: number) => void,
+): Promise<Uint8Array> {
+  const chunks = await readResponseChunks(response, maxBytes, onProgress);
+  // The non-streaming fallback already returned an owned ArrayBuffer.
+  if (!response.body || typeof response.body.getReader !== 'function') return chunks[0];
+  const output = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
   let offset = 0;
   for (const chunk of chunks) {
     output.set(chunk, offset);

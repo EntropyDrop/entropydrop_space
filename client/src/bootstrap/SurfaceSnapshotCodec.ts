@@ -12,6 +12,22 @@ export const LEGACY_SURFACE_ZONE_RECORD_BYTES = 5;
 // Seven volumetric mips in dense terrain-lab districts exceed 32 MiB. This
 // matches the server's per-zone bound; residency/download budgets still apply.
 export const MAX_SURFACE_ZONE_BYTES = 64 * 1024 * 1024;
+
+/** Fine zones can exceed 12 MiB. Join streamed pieces only inside the
+ * snapshot worker, or in the fallback when no worker is available. */
+export function assembleSurfaceBytes(input: Uint8Array | Uint8Array[], expectedLength: number) {
+  if (!Number.isSafeInteger(expectedLength) || expectedLength < 1 || expectedLength > MAX_SURFACE_ZONE_BYTES) return;
+  if (!Array.isArray(input)) return input.byteLength === expectedLength ? input : undefined;
+  if (input.reduce((sum, chunk) => sum + chunk.byteLength, 0) !== expectedLength) return;
+  if (input.length === 1) return input[0];
+  const bytes = new Uint8Array(expectedLength);
+  let offset = 0;
+  for (const chunk of input) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
 export const SURFACE_LOD_SIZES = [2, 4, 8, 16, 32, 64] as const;
 
 export interface SurfaceCacheRecord {

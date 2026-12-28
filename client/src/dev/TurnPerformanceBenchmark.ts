@@ -5,18 +5,45 @@ import { gpuTimestampSpan } from './GpuTimestampSpan.ts';
 import { GpuFrameTimeline } from './GpuFrameTimeline.ts';
 import { assertGpuBenchmarkEnvironment } from './GpuBenchmarkEnvironment.ts';
 import { gpuTrialTreatment } from './GpuTrialOrder.ts';
+import { frameMetrics } from './FrameMetrics.ts';
 
 export type TurnProbeOptions = { durationMs?: number; gpu?: boolean; motion?: 'sweep' | 'rapid' | 'fixed';
+  route?: { kind: 'cruise' | 'flight' | 'turns'; frames: number };
   hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean;
   /** Only for synchronous render-state switches. CSS/compositor changes have
    * asynchronous effects and must use separate, settled runs instead. */
   variant?: { label: string; enabled: boolean; orderSeed?: number; set(enabled: boolean): void } };
 
+const turnAngles = [0, Math.PI / 4, -Math.PI / 4, 3 * Math.PI / 4, 0];
+/** Use a frame-indexed path so slower runs see every pose and chunk crossing. */
+export function routePose(frame: number, route: NonNullable<TurnProbeOptions['route']>, yaw: number, pitch: number) {
+  if (route.kind === 'turns') {
+    // Stop long enough to tighten culling before each 15-frame burst. Use
+    // exact endpoints while stopped so tiny rounding errors cannot reset it.
+    const turn = Math.floor(frame / 60) % 4, step = frame % 60 + 1;
+    const from = turnAngles[turn], to = turnAngles[turn + 1];
+    return { x: 0, y: 0, pitch, yaw: yaw + (step < 15 ? from + (to - from) * step / 15 : to) };
+  }
+  // The first quarter isolates rotation. The rest streams 120 or 384 metres.
+  const t = frame / (route.frames - 1), moving = Math.max(0, t - .25);
+  return { x: moving * (route.kind === 'cruise' ? 160 : 512), y: Math.min(1, moving * 10) * 24,
+    yaw: yaw + t * Math.PI * 7.5, pitch: Math.max(-1.5, Math.min(1.5, pitch + .65 * Math.sin(t * Math.PI * 8))) };
+}
+
 export async function sampleTurn(game: any, label: string, options: TurnProbeOptions = {}) {
   if (!import.meta.env.DEV || !game.offline) throw new Error('Use the local offline development fixture.');
-  const environment = assertGpuBenchmarkEnvironment();
+  assertGpuBenchmarkEnvironment();
   const scene = game.sceneRenderer, renderer = scene.renderer, backend = renderer.backend;
   const layer = game.world.distantSurface.voxels, arena = layer.arena;
+  const { route } = options, surface = (window as any).offlineSurfaceStatus;
+  if (route && (!Number.isInteger(route.frames) || route.frames < 240 || route.frames > 3600
+    || !surface?.complete || surface.paused || !arena || options.variant || options.hide))
+    throw Error('Use a loaded offline world and 240-3600 frames for a movement route.');
+  const player = game.playerPhysics;
+  const origin = route && { position: player.position.clone(), velocity: player.velocity.clone(), flying: player.isFlying };
+  const samples: Record<string, number>[] = [];
+  const { width, height } = renderer.domElement;
+  const quality = scene.getLightingQuality(), shadows = scene.getShadowsEnabled();
   const saved = { yaw: game.controller.yaw, pitch: game.controller.pitch, resolution: scene.getResolutionScaleState(),
     far: game.world.distantSurface.isEnabled(), timestamp: backend.trackTimestamp, autoReset: renderer.info.autoReset };
   const panels = [...document.querySelectorAll<HTMLElement>('#dev-render-diagnostics, #dev-frame-profiler')];
@@ -37,6 +64,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
   try {
     undo.push(guardTimestampWrites(backend));
     panels.forEach(p => p.style.setProperty('display', 'none', 'important'));
+    const environment = assertGpuBenchmarkEnvironment();
     game.uiStore.setDistantSurfaceEnabled(true, false);
     scene.setResolutionScale(options.scale ?? 1); renderer.info.autoReset = false; backend.trackTimestamp = false;
     for (const [target, method, name] of [
@@ -45,10 +73,18 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
       [layer.group, 'updateMatrixWorld', 'matrices'], [game.entitySimulationClock, 'advance', 'simulation'],
       [game.uiStore, 'updateHUD', 'hud'], [game.minimap, 'update', 'minimap'],
       [game.world, 'processInteractiveTerrainWork', 'publish'],
-    ]) if (target) undo.push(interceptMethod(target, method, (original, args) => {
-      const at = performance.now(); try { return original(...args); }
-      finally { stages[name] = (stages[name] ?? 0) + performance.now() - at; }
-    }));
+    ]) if (target) {
+      // A shadow pass can call renderer.render inside the color pass.
+      // The outer timer already includes the nested work.
+      let active = false;
+      undo.push(interceptMethod(target, method, (original, args) => {
+        if (active) return original(...args);
+        active = true;
+        const at = performance.now();
+        try { return original(...args); }
+        finally { active = false; stages[name] = (stages[name] ?? 0) + performance.now() - at; }
+      }));
+    }
     undo.push(interceptMethod(backend, 'createRenderPipeline', (original, args) => {
       const at = performance.now(); try { return original(...args); }
       finally {
@@ -69,8 +105,17 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
       const deadline = performance.now() + 180000;
       undo.push(interceptMethod(game, 'animate', (original, args) => {
         if (finished) return original(...args);
-        const now = performance.now(), stamp = Number(args[0]) || now, elapsed = started ? now - started : 0;
-        if (options.motion !== 'fixed') {
+        const now = performance.now(), stamp = route ? now : Number(args[0]) || now, elapsed = started ? now - started : 0;
+        if (origin && route) {
+          if (started) {
+            const pose = routePose(frames, route, saved.yaw, saved.pitch);
+            player.position.copy(origin.position);
+            player.position.x += pose.x; player.position.y += pose.y;
+            player.velocity.set(0, 0, 0); player.isFlying = true;
+            player.resetRenderInterpolation();
+            game.controller.yaw = pose.yaw; game.controller.pitch = pose.pitch;
+          }
+        } else if (options.motion !== 'fixed') {
           game.controller.yaw = saved.yaw + (options.motion === 'rapid' ? elapsed * Math.PI * 2 / 4000
             : .6 * Math.sin(elapsed * Math.PI * 2 / 8000));
           if (options.motion === 'rapid') game.controller.pitch = Math.max(-1.5, Math.min(1.5, saved.pitch + .75 * Math.sin(elapsed * Math.PI * 2 / 3000)));
@@ -91,8 +136,9 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         if (sampleGpu) backend.timestampQueryPool.render?.timestamps.clear();
         backend.trackTimestamp = !!sampleGpu && !timeline; renderer.info.reset();
         if (sampleGpu && timeline) timeline.begin();
+        const cpuStart = route ? performance.now() : now;
         try { original(...args); } catch (error) { reject(error); return; }
-        const cpu = performance.now() - now;
+        const cpu = performance.now() - cpuStart;
         if (sampleGpu) {
           const capture = !!started, sampleAt = elapsed, sampleYaw = game.controller.yaw;
           if (timeline) {
@@ -122,10 +168,16 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         }
         backend.trackTimestamp = false;
         if (document.visibilityState !== 'visible' || !game.world.distantSurface.isEnabled()
+          || (route && (renderer.domElement.width !== width || renderer.domElement.height !== height
+            || scene.getLightingQuality() !== quality || scene.getShadowsEnabled() !== shadows))
           || scene.getResolutionScaleState().scale !== (options.scale ?? 1)) { reject(new Error('Benchmark workload changed.')); return; }
+        if (surface?.error || layer.preparationError || (route && (surface.paused || layer.group.userData.voxelLodWorkStats.backend !== 'worker'))) {
+          reject(new Error(surface?.error || layer.preparationError || 'Terrain streaming stopped.')); return;
+        }
         if (!started) {
+          const planned = layer.group.userData.voxelLodStats?.faces;
           if (layer.hasPendingWork || layer.hasPendingTransitions || !game.world.getTerrainAoiLoadProgress().ready
-            || arena?.stats.residentFaces !== 2089207) readyAt = 0;
+            || !planned || arena?.stats.residentFaces !== planned || (route && (surface.polling || game.world.distantSurface.handoff.changes.size))) readyAt = 0;
           else if (!readyAt) readyAt = now;
           if (readyAt && now - readyAt >= 3000) started = now;
           if (now > deadline) reject(new Error('Fixture did not settle.'));
@@ -135,11 +187,16 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         if (gap) metrics.frame.push(gap);
         metrics.cpu.push(cpu); for (const name in stages) metrics[name].push(stages[name]);
         frames++; maxPending = Math.max(maxPending, arena?.stats.pendingSources ?? 0);
-        if ((cpu > 8 || gap > 16.67) && slowFrames.length < 1000) slowFrames.push({ at: elapsed, gap, cpu,
+        if (route) samples.push({ at: elapsed, gap, cpu, ...stages, requery: Number(oldEpoch !== arena.viewEpoch),
+          pendingRefresh: arena.refreshPending, publicationMs: layer.group.userData.voxelLodWorkStats.workMs,
+          farFaces: arena.stats.drawnFaces, resident: arena.stats.residentFaces, mapBytes: arena.stats.mapUploadBytes,
+          publishedBytes: layer.group.userData.voxelLodWorkStats.publicationBytes, calls: renderer.info.render.drawCalls,
+          triangles: renderer.info.render.triangles, chunks: game.world.chunks.size });
+        else if ((cpu > 8 || gap > 16.67) && slowFrames.length < 1000) slowFrames.push({ at: elapsed, gap, cpu,
           stages: { ...stages }, yaw: game.controller.yaw, pitch: game.controller.pitch,
           epochChanged: oldEpoch !== arena?.viewEpoch, arena: { ...arena?.stats },
           calls: renderer.info.render.drawCalls, triangles: renderer.info.render.triangles });
-        if (elapsed >= (options.durationMs ?? 32000)) { finished = true; resolve({ label, options, time: new Date().toISOString(),
+        if (route ? frames >= route.frames : elapsed >= (options.durationMs ?? 32000)) { finished = true; resolve({ label, options, time: new Date().toISOString(),
           durationMs: elapsed, frames, maxPending, width: renderer.domElement.width, height: renderer.domElement.height,
           quality: scene.getLightingQuality(), shadows: scene.getShadowsEnabled(), userAgent: navigator.userAgent,
           counters: { arena: { ...arena?.stats }, nearChunks: game.world.chunks.size,
@@ -149,13 +206,25 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
     });
     await pending;
     assertGpuBenchmarkEnvironment();
+    if (route && route.kind !== 'turns' && !samples.some(s => s.publishedBytes > 0))
+      throw Error('The route did not exercise LOD publication.');
     return { ...outcome, environment, gpuError, gpuRows,
+      ...(route && { samples, cadence: frameMetrics(metrics.frame), origin: origin!.position.toArray(), yaw: saved.yaw, pitch: saved.pitch,
+        over25ms: metrics.frame.filter(ms => ms > 25).length,
+        cpuOver60Hz: metrics.cpu.filter(ms => ms > 1000 / 60).length,
+        cpuOver120Hz: metrics.cpu.filter(ms => ms > 1000 / 120).length,
+        publicationFrames: samples.filter(s => s.publishedBytes > 0).length,
+        calls: summarize(samples.map(s => s.calls)), triangles: summarize(samples.map(s => s.triangles)) }),
       metrics: Object.fromEntries(Object.entries(metrics).map(([name, values]) => [name, summarize(values)])),
       fps: 1000 / summarize(metrics.frame).mean };
   } finally {
     await pending; timeline?.dispose(); undo.reverse().forEach(restore => restore());
     panels.forEach((p, i) => { if (display[i][0]) p.style.setProperty('display', display[i][0], display[i][1]); else p.style.removeProperty('display'); });
     game.controller.yaw = saved.yaw; game.controller.pitch = saved.pitch;
+    if (origin) {
+      player.position.copy(origin.position); player.velocity.copy(origin.velocity);
+      player.isFlying = origin.flying; player.resetRenderInterpolation();
+    }
     scene.setResolutionScale(saved.resolution.mode === 'auto' ? 'auto' : saved.resolution.fixedScale);
     game.uiStore.setDistantSurfaceEnabled(saved.far, false);
     backend.trackTimestamp = saved.timestamp; renderer.info.autoReset = saved.autoReset;

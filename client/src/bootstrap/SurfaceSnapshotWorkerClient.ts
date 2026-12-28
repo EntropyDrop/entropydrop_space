@@ -1,6 +1,7 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { sha256Hex } from './NetworkSafety.ts';
 import {
+  assembleSurfaceBytes,
   decodeSurfaceCacheRecord,
   encodeSurfaceCacheRecord,
   parseSurfaceZoneSnapshot,
@@ -140,21 +141,27 @@ export async function parseLocalSurfaceZone(bytes: Uint8Array): Promise<SurfaceZ
 
 /** Verify SHA-256 digest and parse EDSZ binary snapshot off the main thread. */
 export async function verifyAndParseSurfaceZoneOffThread(
-  bytes: Uint8Array,
+  input: Uint8Array | Uint8Array[],
   expectedDigest: string,
   expectedLength: number,
   keepRawBytes: boolean,
 ): Promise<VerifiedSurfaceZoneResult> {
-  const transfer = transferableBuffer(bytes);
+  // Only transfer complete buffers. Copy views into pooled storage before
+  // posting so other consumers keep their data and unused capacity stays put.
+  const payload = Array.isArray(input) ? input.map(chunk =>
+    chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength && chunk.buffer instanceof ArrayBuffer
+      ? chunk : new Uint8Array(chunk)) : input;
+  const transfer = Array.isArray(payload) ? [...new Set(payload.flatMap(transferableBuffer))] : transferableBuffer(payload);
   const request = callWorker<VerifiedSurfaceZoneResult>({
     op: 'verifyAndParse',
-    bytes,
+    bytes: payload,
     expectedDigest,
     expectedLength,
     keepRawBytes,
   }, transfer);
   if (request) return request;
-  if (bytes.byteLength !== expectedLength || await sha256Hex(bytes) !== expectedDigest) {
+  const bytes = assembleSurfaceBytes(payload, expectedLength);
+  if (!bytes || await sha256Hex(bytes) !== expectedDigest) {
     return { checksumMismatch: true };
   }
   const zone = parseSurfaceZoneSnapshot(bytes);

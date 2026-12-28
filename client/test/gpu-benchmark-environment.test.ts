@@ -2,6 +2,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { benchmarkElementVisible, assertGpuBenchmarkEnvironment } from '../src/dev/GpuBenchmarkEnvironment.ts';
 import { sceneReplayRoles } from '../src/dev/GpuSceneReplay.ts';
+import { routePose } from '../src/dev/TurnPerformanceBenchmark.ts';
+
+test('the turn route alternates rapid yaw with 45 frames of exact stillness', () => {
+  const pose = (i: number) => routePose(i, { frames: 720, kind: 'turns' }, .25, -.5);
+  for (let i = 0; i < 720; i += 60) {
+    assert.notEqual(pose(i).yaw, pose(i + 14).yaw);
+    for (let idle = 15; idle < 60; idle++) assert.deepEqual(pose(i + idle), pose(i + 14));
+  }
+  assert.deepEqual(pose(719), { x: 0, y: 0, yaw: .25, pitch: -.5 });
+});
+
+test('motion benchmarks keep a rotation-only lead and cover the full route at any frame count', () => {
+  for (const frames of [241, 720, 3600]) for (const kind of ['cruise', 'flight'] as const) {
+    const pose = (i: number) => routePose(i, { frames, kind }, .25, 1.4);
+    assert.deepEqual(pose(0), { x: 0, y: 0, yaw: .25, pitch: 1.4 });
+    assert.equal(pose(Math.floor((frames - 1) / 4)).x, 0);
+    assert.equal(pose(Math.floor(frames / 16)).pitch, 1.5);
+    const end = pose(frames - 1);
+    assert.equal(end.x, kind === 'cruise' ? 120 : 384);
+    assert.equal(end.y, 24);
+    assert.equal(end.yaw, .25 + Math.PI * 7.5);
+  }
+});
 
 test('GPU guard sees author CSS overriding hidden and rejects a visible start overlay', () => {
   const overlay: any = { hidden: true, parentElement: null };

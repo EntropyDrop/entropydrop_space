@@ -23,11 +23,15 @@ import { asNodeMaterial } from '../render/NodeMaterials.ts';
 import { CHUNK_SIZE_Y } from '../voxel/Chunk.ts';
 import type { CollisionBounds } from '../physics/CollisionGeometry.ts';
 
-export interface BentSphereBounds { cx: number; cy: number; cz: number; radius: number }
+export interface BentSphereBounds {
+  cx: number; cy: number; cz: number; radius: number;
+  /** Half-extents of the bent chunk before camera-local flattening. */
+  halfSize?: { x: number; y: number; z: number };
+}
 
 /** Rendering consumes a view of terrain residency, not a World instance. */
 interface CullingWorld {
-  nearTerrainBatches?: { sync(): void };
+  nearTerrainBatches?: { sync(cameraId?: number): void };
   chunks: ReadonlyMap<string, {
     cx: number;
     cz: number;
@@ -454,6 +458,10 @@ export function setTorusViewCorrection(flatCamera: THREE.Vector3 | null, wrapFla
 }
 
 export function projectBentPointForView(point: THREE.Vector3, out = new THREE.Vector3()) {
+  return projectBentPosition(point, out);
+}
+
+function projectBentPosition(point: THREE.Vector3, out: THREE.Vector3, distance?: number) {
   if (flatWindow) {
     return out.set(point.x + flatViewOffset(flatWindow.x, point.x, TORUS_SIZE_X),
       point.y, point.z + flatViewOffset(flatWindow.z, point.z, TORUS_SIZE_Z));
@@ -462,7 +470,7 @@ export function projectBentPointForView(point: THREE.Vector3, out = new THREE.Ve
   const dx = point.x - _viewOrigin.x;
   const dy = point.y - _viewOrigin.y;
   const dz = point.z - _viewOrigin.z;
-  const distance = Math.hypot(dx, dy, dz);
+  distance ??= Math.hypot(dx, dy, dz);
   if (distance >= VIEW_TORUS_RADIUS) return out.copy(point);
   const t = THREE.MathUtils.clamp(
     (distance - VIEW_FLAT_RADIUS) / (VIEW_TORUS_RADIUS - VIEW_FLAT_RADIUS), 0, 1,
@@ -507,7 +515,7 @@ export function unbendPointForView(bx: number, by: number, bz: number, out = new
 
 export function projectBentSphereForView(sphere: THREE.Sphere, out = new THREE.Sphere()) {
   const rawDistance = sphere.center.distanceTo(_viewOrigin);
-  projectBentPointForView(sphere.center, out.center);
+  projectBentPosition(sphere.center, out.center, rawDistance);
   // The blend can enlarge a bound near its transition. This covers both the
   // local inverse Jacobian and the extra derivative of the blend weight.
   const scale = !_viewEnabled.value || rawDistance - sphere.radius >= VIEW_TORUS_RADIUS
@@ -532,6 +540,8 @@ export function applyCameraBend(camera: THREE.Camera) {
   camera.updateMatrixWorld(true);
 }
 
+const chunkSamples = new Float64Array(2 * 3 * 3 * 3);
+
 /** Bent-space chunk bounding sphere used for correct frustum culling. */
 export function computeChunkBentSphere(
   cx: number,
@@ -548,6 +558,7 @@ export function computeChunkBentSphere(
   const safeMaxY = THREE.MathUtils.clamp(Number(maxY) || 0, safeMinY, CHUNK_SIZE_Y);
   let boundsMinX = Infinity, boundsMinY = Infinity, boundsMinZ = Infinity;
   let boundsMaxX = -Infinity, boundsMaxY = -Infinity, boundsMaxZ = -Infinity;
+  let count = 0;
   for (let yi = 0; yi < 2; yi++) {
     const ly = yi === 0 ? safeMinY : safeMaxY;
     for (let xi = 0; xi < 3; xi++) {
@@ -555,6 +566,7 @@ export function computeChunkBentSphere(
       for (let zi = 0; zi < 3; zi++) {
         const lz = oz + zi * safeSpan * 0.5;
         const p = bendPoint(lx, ly, lz, _vA);
+        chunkSamples[count++] = p.x; chunkSamples[count++] = p.y; chunkSamples[count++] = p.z;
         if (p.x < boundsMinX) boundsMinX = p.x;
         if (p.y < boundsMinY) boundsMinY = p.y;
         if (p.z < boundsMinZ) boundsMinZ = p.z;
@@ -567,25 +579,21 @@ export function computeChunkBentSphere(
   const cx2 = (boundsMinX + boundsMaxX) / 2;
   const cy2 = (boundsMinY + boundsMaxY) / 2;
   const cz2 = (boundsMinZ + boundsMaxZ) / 2;
-  let radius = 0;
-  for (let yi = 0; yi < 2; yi++) {
-    const ly = yi === 0 ? safeMinY : safeMaxY;
-    for (let xi = 0; xi < 3; xi++) {
-      const lx = ox + xi * safeSpan * 0.5;
-      for (let zi = 0; zi < 3; zi++) {
-        const lz = oz + zi * safeSpan * 0.5;
-        const p = bendPoint(lx, ly, lz, _vA);
-        const d = Math.hypot(p.x - cx2, p.y - cy2, p.z - cz2);
-        if (d > radius) radius = d;
-      }
-    }
+  let radiusSq = 0;
+  for (let i = 0; i < count; i += 3) {
+    const x = chunkSamples[i] - cx2, y = chunkSamples[i + 1] - cy2, z = chunkSamples[i + 2] - cz2;
+    radiusSq = Math.max(radiusSq, x * x + y * y + z * z);
   }
   if (!out) out = { cx: 0, cy: 0, cz: 0, radius: 0 };
   out.cx = cx2;
   out.cy = cy2;
   out.cz = cz2;
   // Covers the small amount of curvature between the 3×3 samples.
-  out.radius = radius + 1;
+  out.radius = Math.sqrt(radiusSq) + 1;
+  const half = out.halfSize ??= { x: 0, y: 0, z: 0 };
+  half.x = (boundsMaxX - boundsMinX) / 2 + 1;
+  half.y = (boundsMaxY - boundsMinY) / 2 + 1;
+  half.z = (boundsMaxZ - boundsMinZ) / 2 + 1;
   return out;
 }
 
@@ -737,6 +745,7 @@ function hasMaterial(object: THREE.Object3D): object is THREE.Object3D & { mater
 // -----------------------------------------------------------------------------
 const _projScreen = new THREE.Matrix4();
 const _frustum = new THREE.Frustum();
+const _flattenedPlanes = new THREE.Frustum().planes;
 const _cullingRawSphere = new THREE.Sphere();
 const _cullingViewSphere = new THREE.Sphere();
 const _cullingViewBounds = { cx: 0, cy: 0, cz: 0, radius: 0 };
@@ -755,28 +764,11 @@ function projectedCullingBounds(bs: BentSphereBounds) {
 
 function isLocalShadowCaster(camera: THREE.Camera, bs: BentSphereBounds, alreadyCasting = false): boolean {
   const hysteresis = alreadyCasting ? 6 : 0;
-  return Math.hypot(
-    camera.position.x - bs.cx,
-    camera.position.y - bs.cy,
-    camera.position.z - bs.cz,
-  ) <= bs.radius + TERRAIN_SHADOW_CASTER_DISTANCE + hysteresis;
+  const dx = camera.position.x - bs.cx, dy = camera.position.y - bs.cy, dz = camera.position.z - bs.cz;
+  return dx * dx + dy * dy + dz * dz <= (bs.radius + TERRAIN_SHADOW_CASTER_DISTANCE + hysteresis) ** 2;
 }
 
-function isBentSphereVisible(
-  camera: THREE.Camera,
-  bs: BentSphereBounds,
-  retainLocalShadowCasters: boolean,
-  alreadyVisible = false,
-): boolean {
-  // Parent visibility also gates the directional-light shadow pass. Keep a
-  // compact ring of nearby casters even when they sit just behind the camera.
-  const cameraDistance = Math.hypot(
-    camera.position.x - bs.cx,
-    camera.position.y - bs.cy,
-    camera.position.z - bs.cz,
-  );
-  if (retainLocalShadowCasters && cameraDistance <= bs.radius + 80) return true;
-
+function inTerrainFrustum(bs: BentSphereBounds, alreadyVisible: boolean) {
   // Small exit hysteresis keeps peripheral chunks stable in recorded opaque
   // command bundles during fast flight yaw/pitch oscillation.
   const margin = bs.radius + (alreadyVisible ? 16 : 0);
@@ -787,6 +779,56 @@ function isBentSphereVisible(
     }
   }
   return true;
+}
+
+/** The shader blends a point with its affine image around the eye. Pull
+ * each plane back through that affine map once for the whole camera. */
+function updateFlattenedPlanes() {
+  const e = _viewMatrix.elements;
+  for (let i = 0; i < 6; i++) {
+    const plane = _frustum.planes[i], flat = _flattenedPlanes[i], n = plane.normal;
+    flat.normal.set(e[0] * n.x + e[1] * n.y + e[2] * n.z,
+      e[3] * n.x + e[4] * n.y + e[5] * n.z, e[6] * n.x + e[7] * n.y + e[8] * n.z);
+    flat.constant = plane.constant + n.dot(_viewOrigin) - flat.normal.dot(_viewOrigin);
+  }
+}
+
+function boxOutside(plane: THREE.Plane, box: BentSphereBounds, half: NonNullable<BentSphereBounds['halfSize']>, margin: number) {
+  const n = plane.normal;
+  return n.x * box.cx + n.y * box.cy + n.z * box.cz + plane.constant
+    + Math.abs(n.x) * half.x + Math.abs(n.y) * half.y + Math.abs(n.z) * half.z < -margin;
+}
+
+// A tall building's sphere can intersect the camera even when its entire
+// footprint is behind it. Reject only when both endpoints of the shader's
+// blend are outside the SAME plane. Every intermediate weight is then safe.
+function chunkBoxVisible(bounds: BentSphereBounds, margin: number) {
+  const half = bounds.halfSize!;
+  for (let i = 0; i < 6; i++) {
+    if (boxOutside(_frustum.planes[i], bounds, half, margin)
+      && (!_viewEnabled.value || boxOutside(_flattenedPlanes[i], bounds, half, margin))) return false;
+  }
+  return true;
+}
+
+function setTerrainVisibility(mesh: THREE.Object3D, camera: THREE.Camera, raw: BentSphereBounds, bounds: BentSphereBounds,
+  retainLocalShadowCasters: boolean, separateShadowCasters: boolean) {
+  // Parent visibility also gates the directional-light pass. Preserve exactly
+  // the old caster ring, but let the color camera skip its offscreen members.
+  // A camera ID avoids hiding a caster from shadow, mirror or preview views.
+  const dx = camera.position.x - bounds.cx, dy = camera.position.y - bounds.cy, dz = camera.position.z - bounds.cz;
+  const local = retainLocalShadowCasters && dx * dx + dy * dy + dz * dz <= (bounds.radius + 80) ** 2;
+  const visible = local || inTerrainFrustum(bounds, mesh.visible);
+  let inView = visible;
+  if (visible && separateShadowCasters) {
+    // Wrapped flat views choose a periodic image in the shader. Keep the
+    // existing projected sphere for those and for custom bounds.
+    if (raw.halfSize && !flatWindow)
+      inView = chunkBoxVisible(raw, mesh.visible && mesh.userData.shadowOnlyCamera !== camera.id ? 4 : 0);
+    else if (local) inView = inTerrainFrustum(bounds, mesh.visible);
+  }
+  mesh.visible = visible;
+  mesh.userData.shadowOnlyCamera = visible && !inView ? camera.id : undefined;
 }
 
 function setSubtreeCastShadow(root: THREE.Object3D, castShadow: boolean) {
@@ -801,11 +843,13 @@ function setSubtreeCastShadow(root: THREE.Object3D, castShadow: boolean) {
   }
 }
 
-export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | undefined, retainLocalShadowCasters = true) {
+export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | undefined,
+  retainLocalShadowCasters = true, separateShadowCasters = false) {
   if (!world || !world.chunks) return;
   world.distantSurface?.updateHandoffs();
   _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   _frustum.setFromProjectionMatrix(_projScreen, camera.coordinateSystem);
+  if (separateShadowCasters && _viewEnabled.value) updateFlattenedPlanes();
   for (const [chunkKey, chunk] of world.chunks) {
     const mesh = chunk.mesh;
     if (!mesh) continue;
@@ -830,13 +874,13 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
     }
 
     const projected = projectedCullingBounds(bs);
-    mesh.visible = isBentSphereVisible(camera, projected, retainLocalShadowCasters, mesh.visible);
+    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters);
     const prevCast = mesh.userData?.lastCastShadow === true;
     const castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, prevCast);
     setSubtreeCastShadow(mesh, castShadow);
   }
 
-  world.nearTerrainBatches?.sync();
+  world.nearTerrainBatches?.sync(camera.id);
 
   // Micro voxels use independent horizontal meshes and bypass Three's native
   // flat-space frustum test. Apply the same coarse culling here so a large
@@ -872,7 +916,7 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
     const projected = projectedCullingBounds(bs);
-    mesh.visible = isBentSphereVisible(camera, projected, retainLocalShadowCasters, mesh.visible);
+    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters);
     mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, mesh.castShadow);
   }
   world.microVoxels?.syncRenderCommands?.();

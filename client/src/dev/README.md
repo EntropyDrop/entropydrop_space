@@ -264,6 +264,39 @@ composites them over the original scene using depth-aware AO upsampling. Bloom,
 emission masking, fog, grading and FXAA keep their existing resolutions. All
 Ultra passes run at every render resolution.
 
+### Measuring motion hitches
+
+Use the live loop to check the slowest frames during turns and terrain streaming.
+Run one job at a time from the workspace root. Give each run a fresh output path.
+
+```sh
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion flight --out /tmp/ultra-flight.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion cruise --cpu-rate 2 --out /tmp/ultra-cruise.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion turns --out /tmp/ultra-turns.json
+```
+
+The offline world and terrain worker settle for three seconds before measurement.
+The HUD stays on. The two travel routes spin in place for the first quarter,
+then move 120 m (`cruise`) or 384 m (`flight`) and climb 24 m. The `turns`
+route stays in place and repeats a 15-frame turn followed by 45 still frames,
+varying the angle between 45 and 180 degrees. The default route has 720
+fixed camera poses. Keep `--frames` identical between runs since changing the
+count changes the displacement per frame. The worker and game clock run in
+real time, so packet timing can vary. CPU throttling uses Chrome's emulation
+and leaves the GPU unchanged.
+
+Compare `run.metrics.cpu.p99`, `run.metrics.lod.p99`, `run.cpuOver60Hz` and
+`run.over25ms`. The first two measure milliseconds inside the game callback
+and its nested terrain update. The counts cover game work above 16.67 ms
+and intervals above 25 ms between callback starts. Neither establishes when
+the compositor presented a frame. `run.samples` records the underlying frames,
+including LOD queries, pending work, map uploads and terrain publication.
+Omit `--motion` for offscreen queue-completion throughput and three PNGs.
+
+The [Ultra motion report](../../docs/reports/performance-ultra-motion-2026-12-28.md)
+compares these routes on three worlds and includes an independent check
+of GPU throughput.
+
 ## WebGPU bottleneck investigation (2026-10-03)
 
 Measured on Apple M1 Pro in the desktop in-app browser at a 2560 x 1440 drawing

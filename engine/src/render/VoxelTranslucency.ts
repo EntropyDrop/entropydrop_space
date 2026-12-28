@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import {
   attribute, clamp, dot, float, floor, fract, max, mix, normalView, pow, positionViewDirection, reflectVector,
-  sin, smoothstep, uniform, vec2, vec3,
+  renderGroup, sin, smoothstep, uniform, vec2, vec3,
 } from 'three/tsl';
 import {
   voxelMetalSunDirection, voxelMetalSurfaceEast, voxelMetalSurfaceNorth, voxelMetalSurfaceUp, voxelMetalTime,
@@ -11,9 +11,9 @@ import {
 export const voxelOpacityNode = () => attribute<'vec4'>('color', 'vec4').w.mul(255 / 100);
 
 /** Per-world Fresnel sky reflection on water and glass (0 keeps plain tinted glass). */
-export const voxelGlassReflectivity = uniform(0);
-export const voxelGlassSkyZenith = uniform(new THREE.Vector3(0.06, 0.2, 0.56));
-export const voxelGlassSkyHorizon = uniform(new THREE.Vector3(0.46, 0.66, 0.9));
+export const voxelGlassReflectivity = uniform(0).setGroup(renderGroup);
+export const voxelGlassSkyZenith = uniform(new THREE.Vector3(0.06, 0.2, 0.56)).setGroup(renderGroup);
+export const voxelGlassSkyHorizon = uniform(new THREE.Vector3(0.46, 0.66, 0.9)).setGroup(renderGroup);
 
 export function setVoxelGlassSky(reflectivity: number, zenith: readonly number[], horizon: readonly number[]) {
   voxelGlassReflectivity.value = reflectivity;

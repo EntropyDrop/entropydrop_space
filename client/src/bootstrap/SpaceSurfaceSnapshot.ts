@@ -29,7 +29,7 @@ export {
 
 import {
   readJsonResponse,
-  readResponseBytes,
+  readResponseChunks,
   resolveSafeHttpUrl,
 } from './NetworkSafety.ts';
 
@@ -378,7 +378,7 @@ export function createSpaceSurfaceSnapshotRemote(
             throw new Error(`Space surface zone failed with HTTP ${zoneResponse?.status}.`);
           }
           let received = 0;
-          return readResponseBytes(zoneResponse, MAX_SURFACE_ZONE_BYTES, count => {
+          return readResponseChunks(zoneResponse, MAX_SURFACE_ZONE_BYTES, count => {
             details.downloadedBytes += count - received;
             details.processedBytes += count - received;
             received = count;

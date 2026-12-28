@@ -12,6 +12,7 @@ const { values: options } = parseArgs({ options: {
   world: { type: 'string', default: 'aether-archipelago' }, out: { type: 'string' },
   batches: { type: 'string', default: '120' }, steps: { type: 'string', default: '24' },
   profile: { type: 'string' },
+  motion: { type: 'string' }, frames: { type: 'string' }, 'cpu-rate': { type: 'string' },
   pitch: { type: 'string', default: '0.2' },
   dpr: { type: 'string', default: '2' }, channel: { type: 'string', default: 'chrome' },
 } });
@@ -25,12 +26,16 @@ if (options.help) {
   --pitch=RADIANS                 View angle from -1.5 to 1.5, default 0.2
   --profile auto | low | medium | high | ultra | ultra-rt
                                   Test first entry or a fixed quality preset
+  --motion cruise | flight | turns
+                                  Live loop with HUD, 120 m, 384 m or in-place turns
+  --frames N                      240-3600 live frames, default 720
+  --cpu-rate N                    Chrome CPU slowdown for live motion, 1-6, default 1
   --reference-maps                Compare the previous single upload span
   --screen-error                  Use complexity-aware screen error
   --gpu-auto                      Check automatic GPU timing before fixed-scale runs
   --hiz                           Test stationary near-terrain occlusion
   --shadows off | full | split    Animate a caster for full or split shadow maps
-  --out FILE                      Save JSON samples and three PNGs to new files`);
+  --out FILE                      Save JSON samples, plus three PNGs for offscreen runs`);
   process.exit(0);
 }
 if (!['nature', 'aether-archipelago', 'copper-metropolis'].includes(options.world)
@@ -42,6 +47,14 @@ for (const [key, min, max] of [['batches', 4, 512], ['steps', 1, 64]]) {
 if (!options.pitch.trim() || !Number.isFinite(Number(options.pitch)) || Math.abs(Number(options.pitch)) > 1.5)
   throw Error('Use --pitch=RADIANS between -1.5 and 1.5.');
 if (!['off', 'full', 'split'].includes(options.shadows)) throw Error('Choose shadows off, full or split.');
+const rate = Number(options['cpu-rate'] ?? 1), frames = Number(options.frames ?? 720);
+if (options.motion !== undefined) {
+  if (!['cruise', 'flight', 'turns'].includes(options.motion) || !Number.isInteger(frames) || frames < 240 || frames > 3600
+    || !Number.isFinite(rate) || rate < 1 || rate > 6 || options['gpu-auto'] || options.hiz || options.shadows !== 'off')
+    throw Error('Use --motion cruise, flight or turns with 240-3600 frames, --cpu-rate 1-6 and no manual GPU overrides.');
+} else if (options.frames !== undefined || options['cpu-rate'] !== undefined) {
+  throw Error('Use --frames and --cpu-rate with --motion.');
+}
 if (options.profile !== undefined && (!['auto', 'low', 'medium', 'high', 'ultra', 'ultra-rt'].includes(options.profile)
   || options['screen-error'] || options.shadows !== 'off' || options['gpu-auto'] || options.hiz))
   throw Error('Use --profile auto, low, medium, high, ultra or ultra-rt without manual quality overrides.');
@@ -66,6 +79,10 @@ try {
   await page.getByRole('button', { name: 'Play', exact: true }).click();
   await page.waitForFunction(() => window.offlineSurfaceStatus?.complete || window.offlineSurfaceStatus?.error,
     undefined, { timeout: 180000 });
+  if (rate > 1) {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate });
+  }
   const result = await page.evaluate(async options => {
     const { measureRenderThroughput } = await import('/space/app/src/dev/RenderThroughput.ts');
     const info = game.sceneRenderer.renderer.backend.device.adapterInfo;
@@ -97,11 +114,19 @@ try {
       scene.setResolutionScale(1);
       if (scene.renderer.hasFeature('timestamp-query') && !auto.samples) throw Error('No automatic GPU samples');
     }
-    return { auto, calibration, world: options.world, userAgent: navigator.userAgent, vendor: info?.vendor, architecture: info?.architecture,
-      ...await measureRenderThroughput(game, offlineSurfaceStatus, Number(options.batches), Number(options.steps), Number(options.pitch)) };
+    const config = { auto, calibration, world: options.world, userAgent: navigator.userAgent, vendor: info?.vendor, architecture: info?.architecture };
+    if (options.motion) {
+      const { sampleTurn } = await import('/space/app/src/dev/TurnPerformanceBenchmark.ts');
+      const route = { kind: options.motion, frames: Number(options.frames ?? 720) };
+      const run = await sampleTurn(game, options.world, { route, scale: scene.getResolutionScaleState().scale });
+      return { ...config, run, cpuRate: Number(options['cpu-rate'] ?? 1), pitch: Number(options.pitch),
+        settings: game.world.getDistantSurfaceSettings(), zones: offlineSurfaceStatus.installed };
+    }
+    return { ...config, ...await measureRenderThroughput(game, offlineSurfaceStatus,
+      Number(options.batches), Number(options.steps), Number(options.pitch)) };
   }, options);
   if (errors.length) throw Error(errors.join('\n'));
-  const { images, ...data } = result;
+  const { images = [], ...data } = result;
   if (options.out) {
     await mkdir(dirname(options.out), { recursive: true });
     await writeFile(options.out, JSON.stringify(data) + '\n', { flag: 'wx' });
@@ -109,7 +134,11 @@ try {
       await writeFile(options.out + '.' + index + '.png', Buffer.from(image.split(',')[1], 'base64'), { flag: 'wx' });
     }
   }
-  console.log(JSON.stringify({ auto: result.auto, calibration: result.calibration, diagnostics: result.diagnostics, world: result.world, gpu: [result.vendor, result.architecture], workload: result.workload,
+  if (result.run) {
+    const { samples, counters, slowFrames, metrics, ...summary } = result.run;
+    console.log(JSON.stringify({ world: result.world, cpuRate: result.cpuRate, ...summary,
+      cpu: metrics.cpu, lod: metrics.lod, arena: metrics.arena }, null, 2));
+  } else console.log(JSON.stringify({ auto: result.auto, calibration: result.calibration, diagnostics: result.diagnostics, world: result.world, gpu: [result.vendor, result.architecture], workload: result.workload,
     runs: result.runs.map(({ frames, elapsedMs, gpuMs, ...summary }) => ({ ...summary, frames: frames.length })),
     updates: result.updates }, null, 2));
 } finally {

@@ -13,7 +13,8 @@ test('offline and verified online snapshots prepare identical brick bounds in th
   });
   const bounds = [0, 64, 0, 16, 88, 16];
   expect(result).toEqual({
-    cachedInputIntact: true, rawReturned: true, rejected: true, mismatch: true, summaries: [bounds, bounds],
+    cachedInputIntact: true, rawReturned: true, transferred: true, exactStream: true,
+    rejected: true, mismatch: true, summaries: [bounds, bounds, bounds],
   });
 });
 

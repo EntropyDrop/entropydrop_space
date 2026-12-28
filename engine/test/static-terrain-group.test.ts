@@ -70,3 +70,37 @@ test('terrain-owned leaves follow dirty transforms, parent changes and reattachm
   }
   assert.equal(multiplies, 7);
 });
+
+test('fixed voxel leaves track parent transforms, slot reuse and cache switches alongside mutable objects', () => {
+  const { root, group, leaf } = fixture(true);
+  const fixed = new THREE.Mesh(), other = new THREE.Group();
+  fixed.matrixAutoUpdate = false;
+  group.registerFixedLeaf(fixed);
+  group.add(fixed);
+  root.updateMatrixWorld();
+  assert.deepEqual(fixed.matrixWorld, group.matrixWorld);
+  let updates = 0;
+  const update = fixed.updateMatrixWorld;
+  fixed.updateMatrixWorld = function (force) { updates++; update.call(this, force); };
+  const dynamic = new THREE.Object3D();
+  group.add(dynamic);
+  leaf.matrix.makeTranslation(7, 0, 0);
+  dynamic.position.x = 9;
+  root.updateMatrixWorld();
+  assert.equal(updates, 0);
+  assert.equal(leaf.matrixWorld.elements[12], 16);
+  assert.equal(dynamic.matrixWorld.elements[12], 18);
+  other.add(fixed); other.updateMatrixWorld();
+  group.add(fixed); root.updateMatrixWorld();
+  assert.deepEqual(fixed.matrixWorld, group.matrixWorld);
+  group.matrixCachingEnabled = false;
+  root.position.x += 30; root.updateMatrixWorld();
+  assert.deepEqual(fixed.matrixWorld, group.matrixWorld);
+  group.matrixCachingEnabled = true;
+  root.position.x -= 30; root.updateMatrixWorld();
+  assert.deepEqual(fixed.matrixWorld, group.matrixWorld);
+  root.position.y++; root.updateMatrixWorld();
+  assert.deepEqual(fixed.matrixWorld, group.matrixWorld);
+  group.remove(dynamic);
+  assert.ok(!(group as any).mutableChildren.has(dynamic));
+});

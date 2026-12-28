@@ -5,6 +5,9 @@ import { VOXEL_VISIBILITY_STRIDE as STRIDE } from './VoxelFaceVisibility.ts';
 const up = (length: number) => length * (1 + 1e-12) + 1e-12;
 const NODE_WORDS = 14;
 const planeLengths = new Float64Array(6);
+// Balanced halves and at least one block per leaf bound the depth by 32
+// for any addressable entry. Only the deferred right siblings are needed.
+const siblings = new Uint32Array(64);
 
 /** Include non-unit and zero planes used by custom cameras. The arena shares
  * this bound across every tile evaluated against the same frustum snapshot. */
@@ -49,52 +52,69 @@ export class VoxelVisibilityTree {
     } else if (count) buildNodes(data, this.nodes, 0, count);
   }
   get bytes() { return this.stamps.byteLength + this.result.byteLength + this.selected.byteLength + this.nodes.length * NODE_WORDS * 8; }
+  private accept(n: Node, covered?: Uint32Array) {
+    this.result.fill(0, n.start, n.end);
+    for (let block = n.start; block < n.end; block++) if (!covered || covered[block + 1] === covered[block]) {
+      this.selected[this.count++] = block;
+    }
+  }
+  private reject(n: Node, reason: number, covered?: Uint32Array) {
+    this.result.fill(reason, n.start, n.end);
+    const count = n.end - n.start - (covered ? covered[n.end] - covered[n.start] : 0);
+    if (reason === 1) this.back += count; else this.outside += count;
+  }
   select(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
     flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array,
     lengths = voxelPlaneLengths(frustum, planeLengths), localOffset = Infinity) {
     this.positionTests = this.count = this.back = this.outside = 0;
     if (!this.nodes.length) return this.result;
-    const accept = (start: number, end: number) => {
-      this.result.fill(0, start, end);
-      for (let block = start; block < end; block++) if (!covered || covered[block + 1] === covered[block]) {
-        this.selected[this.count++] = block;
-      }
-    };
-    const reject = (n: Node, reason: number) => {
-      this.result.fill(reason, n.start, n.end);
-      const count = n.end - n.start - (covered ? covered[n.end] - covered[n.start] : 0);
-      if (reason === 1) this.back += count; else this.outside += count;
-    };
-    const visit = (index: number, pending: number) => {
+    // Thousands of trees can be queried in one frame. Reuse scratch for
+    // depth-first traversal, preserving leaf order without per-tree closures.
+    let depth = 0;
+    siblings[depth++] = 0; siblings[depth++] = 127;
+    visit: while (depth) {
+      let pending = siblings[--depth];
+      const index = siblings[--depth];
       const n = this.nodes[index], dx = camera.x - n.x, dy = camera.y - n.y, dz = camera.z - n.z;
       const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
       const local = flattening && distance + n.radius <= 256 + padding;
       const outside = !flattening || distance - n.radius > 256 + padding;
-      if (local && localOffset === Infinity) { accept(n.start, n.end); return; }
+      if (local && localOffset === Infinity) { this.accept(n, covered); continue; }
       // The deformation can change winding, so only use the cone outside
       // the entire swept blend region. Plane rejection is safe everywhere
       // after expanding by the maximum displacement of a vertex.
       if (local) pending &= ~64;
       // Reject a whole outside range immediately. Back/outside counters record
       // the proof used, not the old per-leaf test precedence. Visible order is exact.
-      for (let i = 0; i < 6; i++) if (pending & (1 << i)) {
+      // The nearest center in the node already gets this much plane slack
+      // in the exact block test. Discharge a plane once even that center is
+      // safe, including for non-unit planes and bounds containing the eye.
+      const innerMargin = padding + Math.max(0, distance - n.radius) * angular;
+      const outerMargin = padding + (distance + n.radius) * angular;
+      for (let bits = pending & 63; bits; bits &= bits - 1) {
+        const i = 31 - Math.clz32(bits & -bits);
         const p = frustum.planes[i], normal = p.normal;
         const value = normal.x * n.x + normal.y * n.y + normal.z * n.z + p.constant;
         const extent = n.radius * lengths[i];
-        if (value + extent + padding + (distance + n.radius) * angular
+        if (value + extent + outerMargin
           + (outside ? 0 : localOffset * lengths[i]) < -.001) {
-          reject(n, 2); return;
+          this.reject(n, 2, covered); continue visit;
         }
-        if (value - extent > .001) pending &= ~(1 << i);
+        if (value - extent + innerMargin > .001) pending &= ~(1 << i);
       }
       if (pending & 64) {
         const dot = n.ax * dx + n.ay * dy + n.az * dz;
         const upper = dot + distance * n.coneDeviation + n.radius * (n.normalLength + n.deviation + 1) + padding;
-        if (outside && upper < -.001) { reject(n, 1); return; }
+        if (outside && upper < -.001) { this.reject(n, 1, covered); continue; }
         if (dot - distance * n.axisDeviation - n.radius * n.normalLength + padding > .001) pending &= ~64;
       }
-      if (!pending) { accept(n.start, n.end); return; }
-      if (n.right) { visit(index + 1, pending); visit(n.right, pending); return; }
+      if (!pending) { this.accept(n, covered); continue; }
+      if (n.right) {
+        siblings[depth++] = n.right; siblings[depth++] = pending;
+        siblings[depth++] = index + 1; siblings[depth++] = pending;
+        continue;
+      }
+      const planes = pending & 63;
       for (let block = n.start; block < n.end; block++) {
         if (covered && covered[block + 1] !== covered[block]) continue;
         const at = block * STRIDE, data = this.data;
@@ -107,11 +127,12 @@ export class VoxelVisibilityTree {
           this.stamps[block] = position; this.positionTests++;
         }
         let reason = facing[block] === 1 ? 1 : 0;
-        if (!reason && (facing[block] !== 2 || localOffset !== Infinity)) {
+        if (planes && !reason && (facing[block] !== 2 || localOffset !== Infinity)) {
           const extent = data[at + 3] + padding;
           const margin = -extent - distances[block] * angular
             - (facing[block] === 2 ? torusBlockOffsetBound(localOffset, distances[block], extent) : 0);
-          for (let i = 0; i < 6; i++) if (pending & (1 << i)) {
+          for (let bits = planes; bits; bits &= bits - 1) {
+            const i = 31 - Math.clz32(bits & -bits);
             const p = frustum.planes[i], normal = p.normal;
             if (normal.x * data[at] + normal.y * data[at + 1] + normal.z * data[at + 2] + p.constant < margin) { reason = 2; break; }
           }
@@ -119,8 +140,7 @@ export class VoxelVisibilityTree {
         this.result[block] = reason;
         if (reason === 1) this.back++; else if (reason === 2) this.outside++; else this.selected[this.count++] = block;
       }
-    };
-    visit(0, 127);
+    }
     return this.result;
   }
 }

@@ -3,7 +3,7 @@ import { storage, vertexIndex, instanceIndex, uint, float, vec2, vec3, varying, 
 import { VOXEL_FACE_BLOCK, VOXEL_VISIBILITY_STRIDE } from './VoxelFaceVisibility.ts';
 import type { TerrainDepthPyramid } from './TerrainDepthPyramid.ts';
 import { voxelPlaneLengths, VoxelVisibilityTree } from './VoxelVisibilityTree.ts';
-import { voxelHandoffMode } from './VoxelDrawCulling.ts';
+import { voxelHandoffMode, voxelHandoffVersions } from './VoxelDrawCulling.ts';
 import { orderVoxelPages } from './VoxelDrawOrder.ts';
 import { flatViewOffset, getFlatViewWindow, getWorldProjection, getWorldProjectionRevision, torusBlockOffsetBound, torusViewOffsetBound,
   TORUS_SIZE_X, TORUS_SIZE_Z } from '../torus/TorusWorld.ts';
@@ -89,7 +89,10 @@ function pageIndex(capacity: number) {
 export const ARENA_COPY_FACES = 16 * 1024;
 // Start re-querying once this share of a reuse guard is used, and spread the
 // entries over at most this many syncs (fewer when the view changes quickly).
-const REFRESH_AHEAD = .75, REFRESH_SLICES = 8, REFRESH_MIN_SLICES = 2, REFRESH_MIN_ENTRIES = 32;
+const REFRESH_AHEAD = .75, REFRESH_SLICES = 8, REFRESH_MIN_ENTRIES = 32;
+// Charge for the per-tile query as well as the variable number of face blocks.
+// A dense group of nearby tiles can otherwise consume almost a whole refresh.
+const REFRESH_TILE_COST = 24;
 export const ARENA_COPY_MS = .75;
 const names = ['voxelOffset', 'voxelSpan', 'voxelDirection', 'voxelEmission', 'color'] as const;
 const unpackColor = wgslFn('fn voxelArenaColor(value: u32) -> vec3<f32> { return unpack4x8unorm(value).xyz; }');
@@ -118,7 +121,7 @@ function dirtyMapRange(ranges: Range[], start: number, count: number) {
   before.count = after.start + after.count - before.start;
   ranges.splice(index, 1);
 }
-type BlockTests = { data: Float32Array; position: number; coverage: number;
+type BlockTests = { data: Float32Array; position: number; coverage: number; preparedTurn?: boolean;
   distance: Float64Array; facing: Uint8Array; covered: Uint8Array;
   sphere: THREE.Sphere; view: number; planeMask: number; tree?: VoxelVisibilityTree; treeView?: number; treeCoverage?: number; treeMasked?: boolean; coveredPrefix?: Uint32Array; clusters?: VoxelVisibilityClusters };
 type Entry = Range & { mesh: VoxelFaceMesh; geometry: THREE.InstancedBufferGeometry; page: Page; allocated: number; copied: number;
@@ -133,7 +136,7 @@ type Page = { baked: boolean; mesh: VoxelFaceMesh; runs: VoxelFaceMesh[]; entrie
   map: THREE.StorageBufferAttribute; data: THREE.StorageBufferAttribute; release: Set<() => void>;
   releaseMap: Set<(attribute: THREE.StorageBufferAttribute) => void> };
 
-/** Only fading, oversized or non-arena draws need expanded vertex attributes. */
+/** Only oversized or non-arena draws need expanded vertex attributes. */
 export function unpackVoxelAttributes(data: Uint32Array, count: number, start = 0) {
   const offset = new Float32Array(count * 3), span = new Float32Array(count * 2);
   const direction = new Float32Array(count), emission = new Float32Array(count), color = new Uint8Array(count * 4);
@@ -149,8 +152,8 @@ export function unpackVoxelAttributes(data: Uint32Array, count: number, start = 
     [name, new THREE.InstancedBufferAttribute(arrays[i], sizes[i], i === 4)]));
 }
 
-/** Primary store for immutable, settled far faces. Records use 16 bytes instead
- * of 32-byte vertex attributes. Publication is bounded; incomplete/fading draws
+/** Primary store for immutable far faces. Records use 16 bytes instead
+ * of 32-byte vertex attributes. Publication is bounded; incomplete draws
  * retain their original attributes. Fully migrated sources release both their
  * CPU attributes and GPU buffers, and can reconstruct the reference path.
  * Page grouping preserves neighboring tile order and unmerged draw barriers,
@@ -171,8 +174,11 @@ export class VoxelFaceArena {
   /** Faces whose only copy is the arena (settled entries); kept incrementally. */
   private residentFaces = 0;
   private readonly sourceMembershipChanged = (event: { child: THREE.Object3D }) => {
-    if (!event.child.userData.voxelArena) this.sourcesDirty = this.maintenanceDirty = true;
+    if (event.child.userData.voxelArena) return;
+    this.changedSources.add(event.child as VoxelFaceMesh);
+    this.sourcesDirty = this.maintenanceDirty = true;
   };
+  private readonly changedSources = new Set<VoxelFaceMesh>();
   private groupedSources: VoxelFaceMesh[] = [];
   private groupedKeys: object[] = [];
   private groupedOrder: VoxelFaceMesh[] = [];
@@ -193,6 +199,7 @@ export class VoxelFaceArena {
   private coverage: THREE.DataTexture | null = null;
   private coverageVersion = -1;
   private coverageEpoch = 0;
+  private coverageTiles?: Uint32Array;
   private visibilityDirty = true;
   private visibilityEnabled = false;
   private viewEpoch = 0;
@@ -211,6 +218,9 @@ export class VoxelFaceArena {
   private refreshSlices = 0;
   private refreshBudget = Infinity;
   private refreshPending = 0;
+  private pendingCost = 0;
+  private refreshCursor = 0;
+  private drawnCoverageEpoch = -1;
   private readonly blocksScratch = new Map<Page, number>();
   private readonly runsScratch = new Map<Page, number>();
   private readonly changedScratch = new Map<Page, { start: number; end: number; ranges: Range[] }>();
@@ -226,6 +236,8 @@ export class VoxelFaceArena {
   private refreshAhead = REFRESH_AHEAD;
   private tightIdleCulling = false;
   private idleFrames = 0;
+  private warmIndex = 0;
+  private usePreparedTurn = false;
   private guardMode: GuardMode = 'motion';
   private readonly lastViewCamera = new THREE.Vector3(Infinity, Infinity, Infinity);
   private readonly lastViewFrustum = new THREE.Frustum();
@@ -269,6 +281,9 @@ export class VoxelFaceArena {
   }
   get hasPendingWork() { return this.stats.pendingSources > 0; }
 
+  /** A generation may start fading to empty without adding a new mesh. */
+  invalidateDraws() { this.visibilityDirty = true; }
+
   /** Reference controls for identical-world development comparisons. */
   setViewOptimizationsEnabled(cached: boolean) {
     if (cached === this.cachedBlockTests) return;
@@ -303,6 +318,10 @@ export class VoxelFaceArena {
     this.setViewGuard('motion', true);
   }
   getTightIdleCullingEnabled() { return this.tightIdleCulling; }
+  private get turnTranslation() { return Math.min(6, this.motionViewReuse.translation); }
+  // A prepared turn uses the next guard's facing/distance key. Negative
+  // keys prevent an intervening move or idle reset from sharing its padding.
+  private turnStamp(epoch: number) { return -epoch - 2; }
   private setViewGuard(mode: GuardMode, force = false) {
     if (this.guardMode === mode && !force) return;
     this.guardMode = mode;
@@ -312,7 +331,7 @@ export class VoxelFaceArena {
     // Keep the full angular guard so a turn doesn't refresh maps more often.
     // The first actual translation invalidates this query before drawing.
     if (mode === 'turn') {
-      this.viewReuse.translation = Math.min(6, this.motionViewReuse.translation);
+      this.viewReuse.translation = this.turnTranslation;
       this.viewReuse.padding = this.viewReuse.translation + 2;
     }
     // Facing and local-flattening exemptions both depend on padding.
@@ -455,6 +474,10 @@ export class VoxelFaceArena {
 
   setView(camera: THREE.Vector3, frustum: THREE.Frustum, coverage: THREE.DataTexture, enabled: boolean) {
     const oldEpoch = this.viewEpoch;
+    const projectionChanged = this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow();
+    const prepared = this.guardMode === 'idle' && this.warmIndex > 0 && !this.resetView
+      && !projectionChanged;
+    let tightening = false;
     if (this.tightIdleCulling) {
       const samePosition = camera.equals(this.lastViewCamera);
       const stationary = samePosition && frustum.planes.every((plane, i) => plane.equals(this.lastViewFrustum.planes[i]));
@@ -462,10 +485,16 @@ export class VoxelFaceArena {
       // Enter the turn guard only after settling. A pause of a frame or two
       // in a moving view should not repeatedly invalidate the cache.
       const turning = samePosition && this.guardMode !== 'motion';
+      // The wider moving selection already covers this exact pose. On large
+      // worlds, spread tightening across quiet frames. A change to the pose
+      // exits idle and forces the new moving query before the next draw.
+      tightening = this.idleFrames === 6 && this.guardMode !== 'idle' && this.progressiveRefresh
+        && this.residentFaces >= 4 * ARENA_COPY_FACES && this.entries.size >= 3 * REFRESH_MIN_ENTRIES
+        && enabled && this.visibilityEnabled && !this.visibilityDirty && !this.resetView && !projectionChanged && !this.occlusion;
       this.setViewGuard(this.idleFrames >= 6 ? 'idle' : turning ? 'turn' : 'motion');
       this.lastViewCamera.copy(camera); this.lastViewFrustum.copy(frustum);
     }
-    if (this.projectionRevision !== getWorldProjectionRevision() || this.flatWindow !== getFlatViewWindow()) {
+    if (projectionChanged) {
       this.flatWindow = getFlatViewWindow();
       this.projectionRevision = getWorldProjectionRevision();
       this.resetView = true;
@@ -478,7 +507,10 @@ export class VoxelFaceArena {
     const offset = getWorldProjection() === 'torus'
       && frustum.planes.every(p => Math.abs(p.normal.lengthSq() - 1) < 1e-6)
       ? torusViewOffsetBound(camera) : Infinity;
-    if (offset > this.localOffset || (this.localOffset === Infinity && offset < Infinity)) this.resetView = true;
+    if (offset > this.localOffset || (this.localOffset === Infinity && offset < Infinity)) {
+      this.resetView = true;
+      tightening = false;
+    }
     // Retain a conservative guard around the last visibility query. Ordinary
     // motion then reuses GPU maps and command bundles instead of rebuilding
     // every face-block list each frame. The padding below bounds all accepted
@@ -487,48 +519,102 @@ export class VoxelFaceArena {
     if (this.resetView || !this.coverage || empty !== this.emptyFrustum
       || this.outsideGuard(camera, frustum, this.camera, this.frustum)
       || enabled !== this.visibilityEnabled) {
+      // A prepared turn is centered on the stationary pose. Retain that
+      // exact query only while its expanded planes contain the actual view.
+      this.usePreparedTurn = prepared && this.guardMode === 'turn' && this.camera.equals(camera)
+        && enabled && this.visibilityEnabled && !empty && offset === this.localOffset
+        && !this.outsideGuard(camera, frustum, this.camera, this.frustum);
       if (!this.camera.equals(camera)) this.positionEpoch++;
       this.resetView = false;
       this.localOffset = offset + (this.guardMode === 'motion' ? 8 : 0);
-      this.camera.copy(camera); this.frustum.copy(frustum); this.viewEpoch++;
+      this.camera.copy(camera);
+      if (!this.usePreparedTurn) this.frustum.copy(frustum);
+      this.viewEpoch++;
       this.emptyFrustum = empty;
       this.visibilityEnabled = enabled; this.visibilityDirty = true;
       // A crossed guard, teleport or reset: nothing older may be drawn.
       this.staleEpoch = -1; this.guardUsed = 0;
+      if (tightening) {
+        this.staleEpoch = oldEpoch;
+        this.staleCamera.copy(camera); this.staleFrustum.copy(frustum);
+        this.staleUse = 0; this.refreshSlices = 3;
+      }
     } else if (this.staleEpoch >= 0) {
       // Entries still on the previous query are conservative only inside its guard.
       if (this.outsideGuard(camera, frustum, this.staleCamera, this.staleFrustum)) this.staleEpoch = -1;
       else {
-        // Finish before that guard runs out at the pace the view is changing.
+        // Include the current slice. A remaining distance of 1.2 frames permits
+        // this frame and the next. Crossing the guard still forces all work.
         const use = this.guardUse(camera, frustum, this.staleCamera, this.staleFrustum), rate = use - this.staleUse;
         this.staleUse = use;
-        if (rate > 0) this.refreshSlices = Math.max(1, Math.min(this.refreshSlices, Math.floor((1 - use) / rate) - 1));
+        if (rate > 0) this.refreshSlices = Math.max(1, Math.min(this.refreshSlices, Math.ceil((1 - use) / rate)));
+        this.guardUsed = this.guardUse(camera, frustum, this.camera, this.frustum);
       }
-    } else if (this.progressiveRefresh && enabled && this.guardMode !== 'idle' && this.refreshPending === 0) {
+    } else if (this.progressiveRefresh && enabled && this.idleFrames === 0 && this.refreshPending === 0) {
       const use = this.guardUse(camera, frustum, this.camera, this.frustum), rate = use - this.guardUsed;
       this.guardUsed = use;
-      // Most of the guard is used, and at this pace it lasts long enough to
-      // spread the work: re-query now and migrate entries over the next few
-      // syncs while the old lists are still valid. A view changing too fast
-      // for that (a quick turn) keeps the single refresh at the guard.
-      if (use >= this.refreshAhead && (rate <= 0 || (1 - use) / rate >= REFRESH_MIN_SLICES + 1)) {
-        this.staleCamera.copy(this.camera); this.staleFrustum.copy(this.frustum); this.staleEpoch = this.viewEpoch;
-        this.staleUse = use; this.refreshSlices = REFRESH_SLICES; this.guardUsed = 0;
-        if (!this.camera.equals(camera)) this.positionEpoch++;
-        this.camera.copy(camera); this.frustum.copy(frustum); this.viewEpoch++;
-        this.visibilityDirty = true;
+      // A sustained turn can consume the last third of the guard in just
+      // one or two frames. Start earlier for large scenes when waiting for
+      // the normal threshold would put the entire query on a single frame.
+      const remaining = rate > 0 ? (1 - use) / rate : Infinity;
+      const approaching = this.residentFaces >= ARENA_COPY_FACES && this.entries.size >= REFRESH_MIN_ENTRIES * 2
+        && use >= .45 && remaining < 3;
+      const predict = approaching && !this.occlusion && offset < Infinity;
+      const rapid = predict && rate > .25;
+      if ((use >= this.refreshAhead && remaining >= 3) || (approaching && rate <= .25 && remaining > 1) || rapid) {
+        // Even a one-frame warning lets us stage half a query now and
+        // publish the remainder before drawing the frame across the guard.
+        // For a flick, aim one angular step ahead, or two when both fit.
+        const lead = !predict ? 0 : rapid ? (use < .5 ? 2 : 1) : Math.min(.8, (1 - use) / use);
+        this.beginViewRefresh(camera, frustum, use, remaining, lead);
       }
     }
-    if (oldEpoch !== this.viewEpoch) voxelPlaneLengths(this.frustum, this.planeLengths);
+    if (oldEpoch !== this.viewEpoch) {
+      this.warmIndex = 0;
+      voxelPlaneLengths(this.frustum, this.planeLengths);
+    }
     if (this.staleEpoch >= 0 || this.refreshPending > 0) this.visibilityDirty = true;
     const version = coverage.userData.voxelVisibilityVersion ?? coverage.version;
-    if (coverage !== this.coverage || version !== this.coverageVersion) {
+    const tiles = voxelHandoffVersions(coverage, version);
+    if (coverage !== this.coverage || version !== this.coverageVersion || tiles !== this.coverageTiles) {
       const textureChanged = coverage !== this.coverage;
-      this.coverage = coverage; this.coverageVersion = version;
+      // Tile stamps are only comparable within one uninterrupted mask.
+      if (textureChanged || tiles !== this.coverageTiles || version < this.coverageVersion) {
+        for (const entry of this.entries.values()) {
+          if (entry.visibility) entry.visibility.mask = -1;
+          if (entry.blockTests) entry.blockTests.coverage = entry.blockTests.treeCoverage = -1;
+        }
+      }
+      this.coverage = coverage; this.coverageVersion = version; this.coverageTiles = tiles;
       this.coverageEpoch++;
       if (textureChanged || this.hasMaskedDrawing) this.visibilityDirty = true;
     }
     return oldEpoch !== this.viewEpoch || this.refreshPending > 0;
+  }
+
+  private beginViewRefresh(camera: THREE.Vector3, frustum: THREE.Frustum, use: number, remaining: number, lead: number) {
+    this.staleCamera.copy(this.camera); this.staleFrustum.copy(this.frustum); this.staleEpoch = this.viewEpoch;
+    this.staleUse = use; this.refreshSlices = Math.max(2, Math.min(REFRESH_SLICES, Math.ceil(remaining)));
+    this.frustum.copy(frustum); this.viewEpoch++; this.guardUsed = 0;
+    // Small translations during a turn can share the previous eye's
+    // distances and facing tests. Reserve most of the translation guard
+    // for the remaining slices and preserve camera-relative plane offsets.
+    if (!lead || this.camera.distanceToSquared(camera) > (.4 * this.viewReuse.translation) ** 2) this.camera.copy(camera);
+    if (lead) {
+      // Predict only the center of the next query, never its safety margin.
+      // Both queries must contain this frame. Check them again on every
+      // subsequent frame, including abrupt reversals and teleports.
+      for (let i = 0; i < 6; i++) {
+        const plane = this.frustum.planes[i];
+        plane.normal.lerp(this.staleFrustum.planes[i].normal, -lead).normalize();
+        plane.constant += frustum.planes[i].normal.dot(camera) - plane.normal.dot(this.camera);
+      }
+      if (this.outsideGuard(camera, frustum, this.camera, this.frustum)) {
+        this.camera.copy(camera); this.frustum.copy(frustum);
+      }
+    }
+    if (!this.camera.equals(this.staleCamera)) this.positionEpoch++;
+    this.visibilityDirty = true;
   }
 
   /** Whether a view left the reuse guard of a query: its block lists no longer
@@ -617,7 +703,7 @@ export class VoxelFaceArena {
 
   /** Rotation cannot change distance, normal-cone facing, or flat ownership.
    * Keep those exact tests until their position/coverage inputs change. */
-  private prepareBlockTests(entry: Entry, masked: boolean): BlockTests | undefined {
+  private prepareBlockTests(entry: Entry, masked: boolean, mask: number): BlockTests | undefined {
     const data = this.visibilityData(entry);
     if (!this.cachedBlockTests || !this.visibilityEnabled || !data) return;
     let cache = entry.blockTests;
@@ -668,19 +754,24 @@ export class VoxelFaceArena {
       }
       cache.position = this.positionEpoch; this.stats.positionBlockTests += count;
     }
-    if (masked && cache.coverage !== this.coverageEpoch) {
+    if (masked && cache.coverage !== mask) {
       for (let block = 0; block < count; block++) cache.covered[block] = this.coverage
         && voxelHandoffMode(this.coverage.image.data!, data, block * VOXEL_VISIBILITY_STRIDE + 8) === 2 ? 1 : 0;
       if (cache.coveredPrefix) for (let i = 0; i < count; i++) cache.coveredPrefix[i + 1] = cache.coveredPrefix[i] + cache.covered[i];
-      cache.coverage = this.coverageEpoch; this.stats.coverageBlockTests += count;
+      cache.coverage = mask; this.stats.coverageBlockTests += count;
     }
     if (cache.tree) {
-      if (cache.treeView !== this.viewEpoch || cache.treeMasked !== masked || (masked && cache.treeCoverage !== this.coverageEpoch)) {
+      if (cache.preparedTurn) {
+        cache.treeView = this.usePreparedTurn && cache.treeView === this.viewEpoch - 1 ? this.viewEpoch : -1;
+        cache.preparedTurn = false;
+      }
+      if (cache.treeView !== this.viewEpoch || cache.treeMasked !== masked || (masked && cache.treeCoverage !== mask)) {
+        const position = this.guardMode === 'turn' ? this.turnStamp(this.positionEpoch) : this.positionEpoch;
         cache.tree.select(this.camera, this.frustum, this.viewReuse.padding, this.viewReuse.angular,
-          !this.flatBlockCulling || getWorldProjection() !== 'flat', this.positionEpoch, cache.distance, cache.facing,
+          !this.flatBlockCulling || getWorldProjection() !== 'flat', position, cache.distance, cache.facing,
           masked ? cache.coveredPrefix : undefined, this.planeLengths, this.localOffset);
         this.stats.positionBlockTests += cache.tree.positionTests;
-        cache.treeView = this.viewEpoch; cache.treeCoverage = this.coverageEpoch; cache.treeMasked = masked;
+        cache.treeView = this.viewEpoch; cache.treeCoverage = mask; cache.treeMasked = masked;
       }
       return cache;
     }
@@ -746,12 +837,16 @@ export class VoxelFaceArena {
 
   private visibleBlocks(entry: Entry, masked: boolean) {
     const cached = entry.visibility;
-    if (cached && cached.masked === masked && (!masked || cached.mask === this.coverageEpoch)) {
+    const mask = masked ? this.coverageTiles?.[entry.mesh.userData.voxelTile] ?? this.coverageEpoch : -1;
+    if (cached && cached.masked === masked && cached.mask === mask) {
       if (cached.view === this.viewEpoch) return cached;
       // Still conservative inside the previous query's guard: wait for a later slice.
-      if (cached.view === this.staleEpoch && this.refreshBudget <= 0) { this.refreshPending++; return cached; }
+      if (cached.view === this.staleEpoch && this.refreshBudget <= 0) {
+        this.refreshPending++; this.pendingCost += REFRESH_TILE_COST + entry.allocated / BLOCK;
+        return cached;
+      }
     }
-    this.refreshBudget--;
+    this.refreshBudget -= REFRESH_TILE_COST + entry.allocated / BLOCK;
     const zoned = entry.page.map.itemSize === 1;
     const zone = zoned ? (entry.origin.x / 512 << ZONE_X_SHIFT) | (entry.origin.z / 512 << ZONE_Z_SHIFT) : 0;
     const result = cached ?? { map: zoned ? new Uint32Array(entry.allocated / BLOCK)
@@ -760,8 +855,8 @@ export class VoxelFaceArena {
     const previousBlocks = result.blocks;
     let changed = !cached;
     result.blocks = result.faces = result.back = result.outside = result.covered = result.occluded = 0;
-    result.view = this.viewEpoch; result.mask = this.coverageEpoch; result.masked = masked;
-    const tests = this.prepareBlockTests(entry, masked);
+    result.view = this.viewEpoch; result.mask = mask; result.masked = masked;
+    const tests = this.prepareBlockTests(entry, masked, mask);
     if (tests && this.emptyFrustum) {
       result.outside = entry.count;
       if (!cached || previousBlocks !== 0) result.revision++;
@@ -781,6 +876,23 @@ export class VoxelFaceArena {
       result.back = tree.back * BLOCK - (padding && !lastCovered && tree.result[last] === 1 ? padding : 0);
       result.outside = tree.outside * BLOCK - (padding && !lastCovered && tree.result[last] === 2 ? padding : 0);
       result.covered = masked ? tests.coveredPrefix![blocks] * BLOCK - (lastCovered ? padding : 0) : 0;
+      if (zoned && !this.occlusion) {
+        // The tree has already filtered and sorted these indices. All but
+        // the last selected block are full, so pack straight into the u32
+        // map without running the general layout/occlusion path per block.
+        const count = tree.count, selected = tree.selected, map = result.map;
+        const tail = count && selected[count - 1] === last ? padding : 0;
+        const base = zone | entry.start | (BLOCK - 1);
+        for (let i = 0; i < count; i++) {
+          const word = base + selected[i] * BLOCK - (i === count - 1 ? tail : 0);
+          if (map[i] !== word) { map[i] = word; changed = true; }
+        }
+        result.faces = count * BLOCK - tail;
+        result.blocks = count;
+        if (changed || previousBlocks !== count) result.revision++;
+        entry.visibility = result;
+        return result;
+      }
     }
     const limit = tree ? tree.count : Math.ceil(entry.count / BLOCK);
     for (let cursor = 0; cursor < limit; cursor++) {
@@ -833,7 +945,8 @@ export class VoxelFaceArena {
     const range = mesh.userData.terrainCoverage;
     return !mesh.userData.voxelArena && mesh.geometry.instanceCount > 0
       && mesh.userData.voxelArenaCompatible === true
-      && (!range || (range.x === 0 && range.y === 1))
+      && (!range || (range.x === 0 && range.y === 1)
+        || (mesh.userData.voxelTransitioning && mesh.material === mesh.userData.maskedMaterial))
       && (mesh.material === mesh.userData.opaqueMaterial || mesh.material === mesh.userData.maskedMaterial);
   }
   private createDrawingMesh(data: THREE.StorageBufferAttribute, map: THREE.StorageBufferAttribute, baked = false) {
@@ -961,7 +1074,9 @@ export class VoxelFaceArena {
       attributes: hasAttributes ? attributes : undefined, prepacked,
       versions: hasAttributes ? attributes.map(a => a.version) : [], origin: mesh.userData.voxelOrigin.clone(), invalid: false,
       releasing: false, onDispose: () => {
-        if (!entry.releasing) { entry.invalid = true; this.maintenanceDirty = true; }
+        if (!entry.releasing) {
+          entry.invalid = true; this.changedSources.add(mesh); this.maintenanceDirty = true;
+        }
       } };
     range.start += allocated; range.count -= allocated;
     if (!range.count) page.free.splice(index, 1);
@@ -1000,6 +1115,9 @@ export class VoxelFaceArena {
     }
   }
   private disposePage(page: Page) {
+    // A short-lived spill page during a fade must not pin its storage via
+    // the allocation hints of a tile that has since left the world.
+    for (let i = 0; i < this.tilePages.length; i++) if (this.tilePages[i] === page) this.tilePages[i] = undefined;
     for (const mesh of page.runs) { mesh.removeFromParent(); mesh.geometry.dispose(); }
     for (const material of new Set<THREE.Material>([page.mesh.material,
       page.mesh.userData.opaqueMaterial, page.mesh.userData.maskedMaterial, ...[...page.varyingMaterials?.values() ?? []].flat()].filter(Boolean))) material.dispose();
@@ -1025,7 +1143,6 @@ export class VoxelFaceArena {
     const materials = this.incrementalMaintenance ? this.nextMaterials
       : drawing.map(item => 'page' in item ? item.mesh.material : item.material);
     if (this.incrementalMaintenance) {
-      drawing.length = materials.length = 0;
       for (const mesh of sources) if (mesh.visible) {
         const entry = entryOf(mesh);
         drawing.push(entry && !entry.attributes && !entry.prepacked ? entry : mesh); materials.push(mesh.material);
@@ -1033,8 +1150,13 @@ export class VoxelFaceArena {
     }
     const unchanged=!this.visibilityDirty && this.previousGrouping === this.groupPageDraws && drawing.length===this.drawing.length
       && drawing.every((item,i)=>item===this.drawing[i] && materials[i] === this.drawingMaterials[i]);
+    // Streaming can replace or reorder tiles behind the idle cursor. Already
+    // prepared trees are skipped when walking the new list.
+    if (!unchanged) this.warmIndex = 0;
     this.nextDrawing = this.drawing; this.nextMaterials = this.drawingMaterials;
-    this.drawing=drawing; this.drawingMaterials=materials;
+    this.drawing = drawing; this.drawingMaterials = materials;
+    // Release retired entries even if no more updates arrive after a fade.
+    this.nextDrawing.length = this.nextMaterials.length = 0;
     this.previousGrouping = this.groupPageDraws;
     return unchanged;
   }
@@ -1044,7 +1166,28 @@ export class VoxelFaceArena {
     this.hidden.length = 0;
     this.hiddenInDrawOrder = false;
   }
-  idle() { this.stats.copyFaces = this.stats.copyMs = this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0; }
+  idle() {
+    this.stats.copyFaces = this.stats.copyMs = this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0;
+    if (this.guardMode !== 'idle' || this.visibilityDirty || !this.progressiveRefresh || !this.visibilityEnabled
+      || this.occlusion || this.residentFaces < ARENA_COPY_FACES || this.warmIndex >= this.drawing.length) return;
+    // The GPU already has the tight idle map. Use the tree's existing scratch
+    // space to prepare one wider angular query over several quiet frames.
+    // Stop after one sweep. Never allocate a second map or change a draw.
+    const deadline = performance.now() + .25;
+    const flatten = !this.flatBlockCulling || getWorldProjection() !== 'flat';
+    while (this.warmIndex < this.drawing.length) {
+      const item = this.drawing[this.warmIndex++];
+      const cache = 'page' in item ? item.blockTests : undefined;
+      if (cache?.tree && !cache.preparedTurn && cache.treeView === this.viewEpoch) {
+        cache.tree.select(this.camera, this.frustum, this.turnTranslation + 2, this.motionViewReuse.angular,
+          flatten, this.turnStamp(this.positionEpoch + 1), cache.distance, cache.facing,
+          cache.treeMasked ? cache.coveredPrefix : undefined, this.planeLengths, this.localOffset);
+        this.stats.positionBlockTests += cache.tree.positionTests;
+        cache.preparedTurn = true;
+      }
+      if (this.warmIndex % 16 === 0 && performance.now() >= deadline) break;
+    }
+  }
   /** visibilityOnly skips source adoption and bookkeeping. It still validates
    * resident entries (eligibility, count, origin), while membership changes and
    * geometry disposal mark maintenance dirty. Public/default calls validate everything. */
@@ -1067,17 +1210,25 @@ export class VoxelFaceArena {
       || (!residentsClean && this.residentEntryStale())) {
       cameraOnly = false;
       this.maintenanceDirty = false; this.stats.maintenancePasses++;
-      // Original render orders only change hands when the source list does.
+      // The voxel layer owns immutable residents. An ordinary packet can only
+      // affect added, removed or disposed slots. Keep full validation for
+      // external callers, layout changes, and partially copied attributes.
+      const changes = residentsClean && this.incrementalMaintenance && !this.hasPendingWork
+        && this.orders.size && this.changedSources.size ? this.changedSources : null;
+      const candidates = changes ? sources.filter(mesh => changes.has(mesh)) : sources;
       if (this.ordersDirty || !this.incrementalMaintenance) {
         this.ordersDirty = false;
-        for (const [mesh, order] of this.orders) if (mesh.parent !== this.root || mesh.userData.voxelArena) {
-          mesh.renderOrder = order; this.orders.delete(mesh);
+        for (const mesh of changes ?? this.orders.keys()) if (mesh.parent !== this.root || mesh.userData.voxelArena) {
+          const order = this.orders.get(mesh);
+          if (order !== undefined) { mesh.renderOrder = order; this.orders.delete(mesh); }
         }
-        for (const mesh of sources) {
+        for (const mesh of candidates) {
           if (!this.orders.has(mesh)) { this.orders.set(mesh, mesh.renderOrder); mesh.renderOrder = mesh.id; }
         }
       }
-      for (const entry of this.entries.values()) {
+      for (const source of changes ?? this.entries.keys()) {
+        const entry = this.entries.get(source);
+        if (!entry) continue;
         const mesh = entry.mesh, attributes = mesh.geometry.attributes, pending = entry.attributes;
         const settled = !pending && !entry.prepacked;
         // Pending entries must still own the attributes being copied; resident
@@ -1094,8 +1245,9 @@ export class VoxelFaceArena {
           this.remove(entry, member && !replaced && entry.count === mesh.geometry.instanceCount);
         }
       }
+      this.changedSources.clear();
       const started = performance.now(); let copied = 0, pending = 0;
-      for (const mesh of sources) {
+      for (const mesh of candidates) {
         if (!this.eligible(mesh)) continue;
         let entry = entryOf(mesh);
         if (entry && !entry.attributes && !entry.prepacked) continue;
@@ -1177,16 +1329,39 @@ export class VoxelFaceArena {
       for(const item of this.drawing) if('page' in item) {item.mesh.visible=false;this.hidden.push(item.mesh);}
       return;
     }
-    this.visibilityDirty = false;
-    Object.assign(this.stats,{visibleFaces:0,paddedFaces:0,drawnFaces:0,instancePaddingFaces:0,draws:0,sourceDraws:0,backFaces:0,outsideFaces:0,coveredFaces:0,occludedFaces:0});
     // A migration refreshes the stale entries in at most refreshSlices syncs.
     if (this.staleEpoch >= 0 && this.refreshSlices > maxRefreshSlices) {
       this.refreshSlices = Math.max(1, maxRefreshSlices);
     }
-    this.refreshBudget = this.staleEpoch >= 0
-      ? Math.max(REFRESH_MIN_ENTRIES, Math.ceil((this.refreshPending || this.entries.size) / this.refreshSlices)) : Infinity;
+    const work = this.pendingCost || this.entries.size * REFRESH_TILE_COST + this.residentFaces / BLOCK;
+    const stage = replay && this.drawnCoverageEpoch === this.coverageEpoch;
+    // The final slice must also assemble runs, compact the map and upload it.
+    // Shift a quarter slice of selection work into the earlier CPU-only frames.
+    const slices = this.refreshSlices - (stage ? .25 : 0);
+    this.refreshBudget = this.staleEpoch >= 0 && this.refreshSlices > 1
+      ? Math.max(REFRESH_MIN_ENTRIES * (REFRESH_TILE_COST + 1), work / slices) : Infinity;
     if (this.staleEpoch >= 0) this.refreshSlices = Math.max(1, this.refreshSlices - 1);
-    this.refreshPending = 0;
+    // During camera-only migration, prepare CPU selections without moving
+    // the live GPU map. The old commands cover *this* view until setView
+    // expires their guard. Publish once at the end, or immediately on a
+    // change of coverage, source membership, projection or a sudden turn.
+    if (stage && this.refreshBudget < Infinity) {
+      const budget = this.refreshBudget;
+      while (this.refreshCursor < this.hidden.length && this.refreshBudget > 0) {
+        const mesh = this.hidden[this.refreshCursor++];
+        this.visibleBlocks(entryOf(mesh)!, mesh.material === mesh.userData.maskedMaterial);
+      }
+      if (this.refreshCursor < this.hidden.length) {
+        this.refreshPending = this.hidden.length - this.refreshCursor;
+        this.pendingCost = Math.max(1, work - (budget - this.refreshBudget));
+        return;
+      }
+    }
+    this.refreshCursor = 0;
+    this.refreshPending = this.pendingCost = 0;
+    this.drawnCoverageEpoch = this.coverageEpoch;
+    this.visibilityDirty = false;
+    Object.assign(this.stats,{visibleFaces:0,paddedFaces:0,drawnFaces:0,instancePaddingFaces:0,draws:0,sourceDraws:0,backFaces:0,outsideFaces:0,coveredFaces:0,occludedFaces:0});
     const stream: (VoxelFaceMesh | THREE.Material)[] = [], streamCounts: number[] = [];
     const previousPass = this.mapPass++;
     const blocks = this.blocksScratch, runs = this.runsScratch, changed = this.changedScratch, active = this.activeScratch;
@@ -1194,6 +1369,7 @@ export class VoxelFaceArena {
     let hasMasked = false;
     let lastPage: Page | null = null, run: VoxelFaceMesh | null = null;
     let lastMaterial: THREE.Material | null = null;
+    let lastCoverage: THREE.Vector2 | undefined;
     // Both storage page and mask pipeline must match to share a draw.
     // Use two stable keys per page, retaining the same spatial dependencies.
     const groupKey = (mesh: VoxelFaceMesh) => {
@@ -1229,7 +1405,11 @@ export class VoxelFaceArena {
       // contiguous runs from the same page/material.
       if (!visible.blocks) continue;
       const drawMaterial = (masked ? page.mesh.userData.maskedMaterial : page.mesh.userData.opaqueMaterial) ?? page.mesh.material;
-      if (lastPage !== page || lastMaterial !== drawMaterial) {
+      // A fading generation keeps its packed storage. Its masked shader reads
+      // the live dither interval as a per-draw uniform, including bundle replays.
+      // Keep unrelated intervals separate even if both are currently [0, 1].
+      const coverage = mesh.userData.voxelTransitioning ? mesh.userData.terrainCoverage : undefined;
+      if (lastPage !== page || lastMaterial !== drawMaterial || lastCoverage !== coverage) {
         const index = runs.get(page) ?? 0;
         if (!page.runs[index]) {
           const runGeometry = new THREE.InstancedBufferGeometry(); runGeometry.setIndex(page.mesh.geometry.index);
@@ -1242,11 +1422,13 @@ export class VoxelFaceArena {
         run = page.runs[index]; runs.set(page, index + 1); active.add(run);
         stream.push(run, drawMaterial);
         run.material = drawMaterial;
+        run.userData.terrainCoverage = coverage;
         run.userData.voxelArenaBase = at; run.renderOrder = mesh.renderOrder; run.visible = true;
         // Remember the old count before assembling this run.
         run.userData.voxelArenaOldCount = run.userData.voxelArenaFaces ?? 0; run.userData.voxelArenaFaces = 0;
         lastPage = page;
         lastMaterial = drawMaterial;
+        lastCoverage = coverage;
       }
       const n = at + visible.blocks;
       const uploaded = entry.uploaded;
@@ -1335,7 +1517,10 @@ export class VoxelFaceArena {
     for (const page of [...this.pages]) this.disposePage(page);
     for (const [mesh, order] of this.orders) mesh.renderOrder = order;
     this.orders.clear(); this.root.needsUpdate = true;
-    this.sources = []; this.sourcesDirty = this.maintenanceDirty = true;
+    this.sources = []; this.changedSources.clear(); this.sourcesDirty = this.maintenanceDirty = true;
+    this.drawing = []; this.nextDrawing = []; this.drawingMaterials = []; this.nextMaterials = [];
+    this.groupedSources = []; this.groupedKeys = []; this.groupedOrder = [];
+    this.blocksScratch.clear(); this.runsScratch.clear(); this.changedScratch.clear(); this.activeScratch.clear();
     this.stream = []; this.streamCounts = []; this.staleEpoch = -1; this.refreshPending = 0;
     this.ordersDirty = true;
     this.surfaceProxies = new WeakMap();

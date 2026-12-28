@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three/webgpu';
 import { VoxelFaceArena, type VoxelFaceMesh } from '../src/render/VoxelFaceArena.ts';
 import { voxelBlockBackFacing } from '../src/render/VoxelFaceVisibility.ts';
+import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
 import { bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection } from '../src/torus/TorusWorld.ts';
 
 function source(count: number, x: number): VoxelFaceMesh {
@@ -352,6 +353,23 @@ test('permanent teardown does not reconstruct discarded source buffers', () => {
   assert.equal(arena.pages.length,0);assert.equal(a.geometry.getAttribute('voxelOffset'),undefined);
 });
 
+test('removing the last source releases the tile allocation hint before the next publication', () => {
+  const group = new THREE.BundleGroup(), mesh = source(65, 0);
+  mesh.userData.voxelTile = 11;
+  group.add(mesh);
+  const arena = new VoxelFaceArena(group, make);
+  try {
+    settle(arena);
+    assert.equal((arena as any).tilePages[11], arena.pages[0]);
+    group.remove(mesh);
+    settle(arena);
+    assert.equal(arena.pages.length, 0);
+    assert.equal((arena as any).tilePages[11], undefined);
+    assert.equal((arena as any).nextDrawing.length, 0);
+    assert.equal((arena as any).nextMaterials.length, 0);
+  } finally { arena.dispose(); }
+});
+
 test('visibility guards reuse maps during motion and restore faces on reversal and coverage fades', () => {
   const group = new THREE.BundleGroup(), mesh = source(32, 0);
   mesh.geometry.userData.voxelVisibility = new Float32Array([0, 0, 0, 1, 1, 0, 0, 0, 5, 6, 5, 6, 0, 0, 0, 1, 1, 0, 0, 0, 5, 6, 5, 6]);
@@ -369,6 +387,40 @@ test('visibility guards reuse maps during motion and restore faces on reversal a
     data[0] = 128; coverage.needsUpdate = true; tick(); assert.equal(arena.stats.visibleFaces, 32, 'partial coverage retains the masked far draw');
     assert.equal(mesh.geometry.getAttribute('voxelOffset'), undefined, 'coverage changes do not recreate geometry');
   } finally { arena.dispose(); coverage.dispose(); }
+});
+
+test('handoff stamps limit block tests to changed tiles and their seams, with global fallback', () => {
+  const group = new THREE.BundleGroup(), handoff = new TerrainHandoff();
+  const arena = new VoxelFaceArena(group, make), eye = new THREE.Vector3(1000, 0, 0), view = new THREE.Frustum();
+  for (const tile of [0, 1, 8]) {
+    const mesh = source(16, 0), x = tile * 128;
+    mesh.userData.voxelTile = tile << 4;
+    mesh.userData.maskedMaterial = mesh.material = new THREE.MeshStandardNodeMaterial();
+    mesh.geometry.userData.voxelVisibility = new Float32Array([0, 0, 0, 1, 1, 0, 0, 0, x + 34, x + 35, 34, 35]);
+    group.add(mesh);
+  }
+  const tick = (texture = handoff.texture) => {
+    const before = arena.stats.coverageBlockTests;
+    arena.setView(eye, view, texture, true);
+    arena.restoreSources(); arena.sync(Infinity);
+    return arena.stats.coverageBlockTests - before;
+  };
+  const next = new TerrainHandoff();
+  try {
+    assert.equal(tick(), 3);
+    handoff.setReady(2, 2, true, false);
+    assert.equal(tick(), 1); assert.equal(arena.stats.coveredFaces, 16);
+    handoff.setReady(7, 2, true, false);
+    assert.equal(tick(), 2, 'both sides of a tile edge');
+    handoff.setReady(23, 2, true, false);
+    assert.equal(tick(), 0, 'unrelated tile');
+    handoff.setReady(2, 2, false, false);
+    assert.equal(tick(), 1); assert.equal(arena.stats.coveredFaces, 0);
+    handoff.data[(2 * 1024 + 2) * 2] = 255;
+    handoff.texture.userData.voxelVisibilityVersion++;
+    assert.equal(tick(), 3, 'unstamped update'); assert.equal(arena.stats.coveredFaces, 16);
+    assert.equal(tick(next.texture), 3, 'replacement texture'); assert.equal(arena.stats.coveredFaces, 0);
+  } finally { arena.dispose(); handoff.texture.dispose(); next.texture.dispose(); }
 });
 
 function cullingFixture(cached: boolean, clustered = false) {
@@ -994,10 +1046,13 @@ function ringFixture(tiles: number, blocksPerTile = 4) {
   const camera = new THREE.PerspectiveCamera(75, 16 / 9, .1, 10000), frustum = new THREE.Frustum();
   camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
   const coverage = new THREE.DataTexture(new Uint8Array(1024 * 128 * 2), 1024, 128, THREE.RGFormat);
-  const tick = () => {
+  const tick = (cameraOnly = false) => {
     camera.updateMatrixWorld(); camera.updateProjectionMatrix();
     frustum.setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), THREE.WebGPUCoordinateSystem);
-    arena.setView(camera.position, frustum, coverage, true); arena.restoreSources(); arena.sync(Infinity);
+    const refresh = arena.setView(camera.position, frustum, coverage, true);
+    if (!cameraOnly) { arena.restoreSources(); arena.sync(Infinity); }
+    else if (refresh) arena.sync(Infinity, Infinity, true, true, undefined, true);
+    else arena.idle();
   };
   /** Every block the exact tests require at the current view must be in a drawn run's map. */
   const assertConservative = (label: string) => {
@@ -1032,6 +1087,150 @@ function ringFixture(tiles: number, blocksPerTile = 4) {
   return { arena, group, meshes, camera, coverage, tick, assertConservative, current, commands,
     dispose() { arena.dispose(); coverage.dispose(); } };
 }
+
+test('large turns stage CPU selections without touching the live map, and flush on reversal or teleport', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(56, .22, .68);
+    settle(f.arena); f.tick();
+    let staged = 0, published = 0;
+    for (let i = 1; i < 90; i++) {
+      const previous = f.commands(), version = f.group.version;
+      f.camera.rotation.y += (i < 36 ? 1 : -1) * .037;
+      if (i === 57) f.camera.position.x += 700;
+      f.tick(true);
+      if (f.current() < 128) {
+        staged++;
+        assert.equal(f.group.version, version);
+        assert.equal(f.commands(), previous);
+        assert.equal(f.arena.stats.mapUploadBytes, 0);
+      } else if (f.arena.stats.mapUploadBytes) published++;
+      if (i === 57) assert.equal(f.current(), 128);
+      f.assertConservative(`frame ${i}`);
+    }
+    assert.ok(staged > 10 && published > 5);
+  } finally { f.dispose(); }
+});
+
+test('losing near coverage reveals masked blocks immediately during a staged turn', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(56, .22, .68);
+    f.coverage.image.data![0] = 255; f.coverage.needsUpdate = true;
+    settle(f.arena); f.tick();
+    assert.ok(f.arena.stats.coveredFaces > 0);
+    for (let i = 0; i < 12 && f.current() === 128; i++) {
+      f.camera.rotation.y += .037; f.tick(true);
+    }
+    assert.ok(f.current() < 128, 'refresh is in progress');
+    f.coverage.image.data![0] = 0; f.coverage.needsUpdate = true;
+    f.tick();
+    assert.equal(f.arena.stats.coveredFaces, 0);
+    assert.ok(f.arena.stats.mapUploadBytes > 0);
+    f.assertConservative('handoff during refresh');
+    f.camera.fov = 125; f.tick(true);
+    assert.equal(f.current(), 128);
+    f.assertConservative('widened field of view');
+  } finally { f.dispose(); }
+});
+
+test('predicted planes stay conservative through a reversing turn with a torus camera', () => {
+  const f = ringFixture(128, 12);
+  const eye = new THREE.Vector3(8192, 100, 1024);
+  try {
+    setTorusViewCorrection(eye);
+    bendTorusPoint(eye.x, eye.y, eye.z, f.camera.position);
+    f.camera.lookAt(0, 0, 0);
+    f.arena.setViewReuse(56, .22, .68);
+    settle(f.arena); f.tick();
+    let predicted = 0, rapid = 0, sharedPosition = 0, required = 0;
+    for (let i = 0; i < 120; i++) {
+      eye.x += .75;
+      setTorusViewCorrection(eye);
+      bendTorusPoint(eye.x, eye.y, eye.z, f.camera.position);
+      f.camera.rotateY(i < 36 ? .037 : i < 72 ? -.037 : i < 96 ? .199 : -.199);
+      const state = f.arena as any, epoch = state.viewEpoch, position = state.positionEpoch;
+      f.tick(true);
+      if (state.viewEpoch !== epoch && state.staleEpoch !== -1 && state.localOffset < Infinity) {
+        const actual = new THREE.Frustum().setFromProjectionMatrix(
+          new THREE.Matrix4().multiplyMatrices(f.camera.projectionMatrix, f.camera.matrixWorldInverse), THREE.WebGPUCoordinateSystem);
+        if (!actual.planes[0].normal.equals(state.frustum.planes[0].normal)) predicted++;
+        if (i >= 72) rapid++;
+        if (position === state.positionEpoch && !state.camera.equals(f.camera.position)) sharedPosition++;
+      }
+      required += f.assertConservative('torus turn ' + i);
+    }
+    assert.ok(predicted > 4 && rapid > 4 && sharedPosition > 2 && required > 0);
+  } finally { setTorusViewCorrection(null); f.dispose(); }
+});
+
+test('large scenes tighten across quiet frames and invalidate immediately on resumed motion', () => {
+  const f = ringFixture(192, 24);
+  try {
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    for (let i = 0; i < 6; i++) f.tick(true);
+    assert.ok(f.arena.stats.tightIdle && f.current() > 0 && f.current() < 192);
+    assert.equal(f.arena.stats.mapUploadBytes, 0);
+    f.assertConservative('tightening');
+    f.camera.rotation.y += 1.5; f.tick(true);
+    assert.equal(f.current(), 192);
+    f.assertConservative('interruption');
+    for (let i = 0; i < 8; i++) f.tick(true);
+    assert.equal(f.current(), 192);
+    assert.ok(f.arena.stats.tightIdle);
+    f.assertConservative('settled');
+  } finally { f.dispose(); }
+});
+
+test('a turn that stops near the reuse limit waits for idle tightening instead of querying twice', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(56, .22, .68);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    for (let i = 0; i < 40; i++) f.tick(true);
+    f.camera.rotation.y += .205; f.tick(true);
+    const view = (f.arena as any).viewEpoch;
+    for (let i = 0; i < 5; i++) {
+      f.tick(true);
+      assert.equal((f.arena as any).viewEpoch, view);
+      assert.equal(f.arena.stats.mapUploadBytes, 0);
+    }
+    f.tick(true);
+    assert.equal((f.arena as any).viewEpoch, view + 1);
+    assert.ok(f.arena.stats.tightIdle);
+    f.assertConservative('stop near guard');
+  } finally { f.dispose(); }
+});
+
+test('stationary turn preparation is bounded, preserves tight draws and never survives a guard crossing', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(56, .22, .68);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    for (let i = 0; i < 6; i++) f.tick(true);
+    assert.ok(f.arena.stats.tightIdle);
+    const commands = f.commands(), version = f.group.version;
+    for (let i = 0; i < 40; i++) f.tick(true);
+    assert.equal(f.commands(), commands);
+    assert.equal(f.group.version, version);
+    const ready = f.arena.stats.positionBlockTests;
+    for (let i = 0; i < 10; i++) f.tick(true);
+    assert.equal(f.arena.stats.positionBlockTests, ready, 'finished preparation stays idle');
+    f.camera.rotation.y += .04; f.tick(true);
+    assert.equal(f.arena.stats.positionBlockTests, ready, 'the first turn consumes prepared selections');
+    f.assertConservative('prepared turn');
+    for (let i = 0; i < 40; i++) f.tick(true);
+    f.camera.rotation.y -= 2; f.tick(true);
+    assert.ok(f.arena.stats.positionBlockTests > ready);
+    f.assertConservative('sudden turn');
+    for (let i = 0; i < 40; i++) f.tick(true);
+    f.camera.position.set(650, 25, -80); f.tick(true);
+    f.assertConservative('translation');
+  } finally { f.dispose(); }
+});
 
 test('approaching a guard refreshes entries in bounded slices that stay conservative', () => {
   const f = ringFixture(256);

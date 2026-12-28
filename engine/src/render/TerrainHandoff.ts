@@ -15,6 +15,8 @@ type NearDraw = {
   farMasked: THREE.Material | THREE.Material[];
 };
 
+export type TerrainPrefetchDraw = Pick<NearDraw, 'mesh' | 'masked' | 'opaque'>;
+
 export const TERRAIN_FADE_MS = 400;
 /** Coverage lives independently of meshes, so reversing an AOI crossing does
  * not restart its fade or let standard and micro terrain disagree. */
@@ -121,6 +123,13 @@ export class TerrainHandoff {
 
   getOpaqueFastPathEnabled() { return this.opaqueFastPath; }
   setOpaqueFastPathEnabled(enabled: boolean) { this.opaqueFastPath = enabled; }
+
+  /** Only pre-warm a standard single-mesh chunk. Both materials already
+   * exist and can be prepared without changing its actual coverage. */
+  getPrefetchDraw(root: THREE.Object3D): TerrainPrefetchDraw | undefined {
+    const draws = this.roots.get(root);
+    return this.enabled.value && draws?.length === 1 ? draws[0] : undefined;
+  }
 
   hook(root: THREE.Object3D) {
     let draws = this.roots.get(root);

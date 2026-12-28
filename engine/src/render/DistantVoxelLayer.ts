@@ -10,7 +10,7 @@ import { applyVoxelMetalNodes } from './VoxelMetal.ts';
 import { VOXEL_METAL_POLISH_STEPS, VoxelMaterialIds } from '../voxel/VoxelMaterials.ts';
 import { computeBentBoundsSphere, flatViewDistance, getFlatViewWindow, getWorldProjection, hookSceneMaterials,
   projectBentSphereForView, setFlatViewOwner, type WorldProjection } from '../torus/TorusWorld.ts';
-import { voxelHandoffMode } from './VoxelDrawCulling.ts';
+import { voxelHandoffMode, voxelHandoffVersions } from './VoxelDrawCulling.ts';
 import { VoxelLodPlanner, type PackedVoxelPart, type VoxelLodTile, type VoxelLodUpdate, type VoxelLodView } from './VoxelLodPlanner.ts';
 import { createCooperativeVoxelLodPort, createWorkerVoxelLodPort, type VoxelLodPort, type VoxelLodResponse } from './VoxelLodService.ts';
 import type { SurfaceZoneSnapshot, VoxelSurfaceMip } from '../voxel/SurfaceZoneSnapshot.ts';
@@ -160,6 +160,10 @@ export class DistantVoxelLayer {
   private readonly cullFrustum = new THREE.Frustum();
   private readonly projectedBounds = new THREE.Sphere();
   private readonly drawStates = new WeakMap<SurfaceBatch, DrawState>();
+  private readonly tileBatches: (SurfaceBatch[] | undefined)[] = new Array(128 * 16);
+  private readonly cameraBatches = new Set<SurfaceBatch>();
+  private readonly transitions = new Set<SurfaceBatch>();
+  private readonly cleanup = new Set<SurfaceBatch>();
   private readonly drawOptimizations = { value: true };
   private drawCullingEnabled = true;
   private opaqueFastPath = true;
@@ -169,9 +173,9 @@ export class DistantVoxelLayer {
   private torusBackfaceCulling = false;
   private flatBlockCulling = true;
   private maskVersion = -1;
+  private maskTiles?: Uint32Array;
   private idleMaintenanceEnabled = true;
-  private nextBatchUpdate = 0;
-  private allBatchesUseArena = false;
+  private nextBatchUpdate = Infinity;
   private cullDirty = true;
   private readonly lastSpeedCamera = new THREE.Vector3(NaN, NaN, NaN);
   private lastSpeedTime = 0;
@@ -225,12 +229,7 @@ export class DistantVoxelLayer {
   getZoneReadyMask(x: number, z: number): number { return this.zones.get(`${x},${z}`)?.readyMask ?? 0; }
   get hasPendingWork() { return this.active && !this.halted && this.zones.size > 0
     && (this.dirty || this.busy || !!this.packet || this.uploads.size > 0 || !!this.arena?.hasPendingWork || this.textureReconfigure || this.synchronousPending.size > 0); }
-  get hasPendingTransitions() {
-    if (this.active) for (const zone of this.zones.values()) {
-      for (const batch of zone.batches.values()) if (batch.transitioning) return true;
-    }
-    return false;
-  }
+  get hasPendingTransitions() { return this.active && this.transitions.size > 0; }
   get preparationError(): string | null {
     return this.halted ? this.group.userData.voxelLodWorkStats.error || 'Distant voxel preparation failed.' : null;
   }
@@ -284,8 +283,8 @@ export class DistantVoxelLayer {
     this.arena?.sync(); this.arenaDirty = this.membershipDirty = false;
   }
 
-  /** Primary shared storage, with incremental publication and ordinary draws
-   * during ownership/geometry transitions. Also supports development A/B. */
+  /** Shared storage with incremental publication and per-draw fade intervals.
+   * Also supports development A/B. */
   setMergedBuffersEnabled(enabled: boolean) {
     if (enabled === !!this.arena) return;
     if (!enabled) {
@@ -299,7 +298,7 @@ export class DistantVoxelLayer {
         const mesh = new THREE.Mesh(geometry(), material(this.mask, new THREE.Vector2(0, 1),
           new THREE.Vector3(), this.drawOptimizations, true, inputs, baked));
         mesh.frustumCulled = false; mesh.matrixAutoUpdate = false; hookSceneMaterials(mesh);
-        this.group.registerStaticLeaf(mesh);
+        this.group.registerFixedLeaf(mesh);
         mesh.userData.opaqueMaterial = mesh.material;
         mesh.material = material(this.mask, new THREE.Vector2(0, 1), new THREE.Vector3(), this.drawOptimizations, false, inputs, baked);
         hookSceneMaterials(mesh); mesh.userData.maskedMaterial = mesh.material;
@@ -316,6 +315,7 @@ export class DistantVoxelLayer {
       this.arena.setTightIdleCullingEnabled(true);
       this.group.userData.voxelArenaStats = this.arena.stats; this.arena.sync();
     }
+    this.cullDirty = this.arenaDirty = true;
     this.group.needsUpdate = true;
   }
   getMergedBuffersEnabled() { return !!this.arena; }
@@ -439,20 +439,18 @@ export class DistantVoxelLayer {
   private make = (coverage: THREE.Vector2, origin: THREE.Vector3, mode: { value: number }): FaceMesh => {
     const mesh = new THREE.Mesh(geometry(), material(this.mask, coverage, origin, this.drawOptimizations, false));
     // A pooled slot can replace GPU attribute buffers without changing its face count.
-    mesh.geometry.addEventListener('dispose', () => { this.group.needsUpdate = true; });
+    mesh.geometry.addEventListener('dispose', () => { if (mesh.parent === this.group) this.group.needsUpdate = true; });
     Object.assign(mesh.userData, { voxelOrigin: origin, voxelHandoffMode: mode, voxelArenaCompatible: true });
     mesh.frustumCulled = false; mesh.matrixAutoUpdate = false; hookSceneMaterials(mesh);
-    this.group.registerStaticLeaf(mesh);
+    this.group.registerFixedLeaf(mesh);
     mesh.userData.maskedMaterial = mesh.material;
     mesh.material = material(this.mask, coverage, origin, this.drawOptimizations, true); hookSceneMaterials(mesh);
     mesh.userData.opaqueMaterial = mesh.material; mesh.material = mesh.userData.maskedMaterial;
     return mesh;
   };
 
-  /** Tiles draw as ordinary instanced meshes while they fade. The entry gate
-   * draws one empty face with each of those shared materials, so the first
-   * LOD change during play does not compile them mid-movement. Returns the
-   * function that removes the warm-up draws again. */
+  /** Warm the ordinary instanced fallback for unmerged and oversized tiles.
+   * Returns the function that removes the warm-up draws again. */
   beginProgramWarmup(): () => void {
     const meshes: FaceMesh[] = [];
     for (const solid of [true, false]) for (const bakeLayer of this.texturePool ? [0, 1] : [0]) {
@@ -596,7 +594,6 @@ export class DistantVoxelLayer {
     }
     zone.splitMask = split ? zone.splitMask | bit : zone.splitMask & ~bit;
     zone.readyMask |= bit;
-    this.nextBatchUpdate = 0;
     this.group.userData.voxelLodWorkStats.publications++;
     return true;
   }
@@ -634,11 +631,12 @@ export class DistantVoxelLayer {
         this.drawStates.set(batch, { tight: bounds, flatBounds: tile.flatBounds,
           looseFlatBounds: [x, x + 128, z, z + 128], tileIndex, maskVersion: -1,
           transitioning: false, inView: true, handoffMode: mode, projection: update.projection ?? 'torus' });
+        (this.tileBatches[tileIndex] ??= []).push(batch);
         zone.batches.set(slot, batch);
       }
       const fade = this.view.hasView && this.fastMotionFrames < 3
         && (fadeLayout || batch.top.geometry.instanceCount > 0);
-      const directArena = !synchronous && !!this.arena && !fade && !!tile.arenaRecords
+      const directArena = !synchronous && !!this.arena && !!tile.arenaRecords
         && tile.count > 0 && tile.count <= 256 * 1024;
       let attributes: Record<string, THREE.InstancedBufferAttribute> = {};
       if (!directArena && 'column' in tile) {
@@ -674,9 +672,22 @@ export class DistantVoxelLayer {
   private cullBatch(batch: SurfaceBatch, changed: boolean, frustum = this.cullFrustum) {
     const state = this.drawStates.get(batch)!;
     const transitionChanged = state.transitioning !== batch.transitioning;
+    if (transitionChanged) this.arena?.invalidateDraws();
     state.transitioning = batch.transitioning;
+    if (batch.transitioning) this.transitions.add(batch);
+    else {
+      this.transitions.delete(batch);
+      if (batch.nextUpdateTime < Infinity) {
+        this.cleanup.add(batch);
+        this.nextBatchUpdate = Math.min(this.nextBatchUpdate, batch.nextUpdateTime);
+      }
+    }
     const compatible = state.projection === getWorldProjection();
-    const blockVisibility = compatible && !!this.arena && !batch.transitioning && !!batch.top.geometry.userData.voxelVisibility;
+    // Packed generations have their own conservative bounds during a fade.
+    // Only ordinary meshes and projection fallbacks need per-camera updates.
+    const blockVisibility = compatible && !!this.arena && !!batch.top.geometry.userData.voxelVisibility;
+    if (blockVisibility || !(batch.top.geometry.instanceCount || batch.transitioning)) this.cameraBatches.delete(batch);
+    else this.cameraBatches.add(batch);
     if (!blockVisibility && (changed || transitionChanged)) {
       const bounds = compatible && this.drawCullingEnabled && !batch.transitioning ? state.tight : batch.bounds;
       // Tightening must still cover the camera-local flattening deformation.
@@ -688,9 +699,7 @@ export class DistantVoxelLayer {
     // hidden tiles too so the entry gate can finish their arena migration;
     // turning must not retire attributes or create new storage pages/shaders.
     const globalMaskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
-    const tileVersions = this.mask.userData.voxelTileVersionEpoch === globalMaskVersion
-      ? this.mask.userData.voxelTileVersions as Uint32Array | undefined
-      : undefined;
+    const tileVersions = voxelHandoffVersions(this.mask, globalMaskVersion);
     const maskVersion = tileVersions ? tileVersions[state.tileIndex] : globalMaskVersion;
     if (state.maskVersion !== maskVersion || transitionChanged) {
       // The owned DataTexture always retains the CPU mask allocated at construction.
@@ -844,59 +853,77 @@ export class DistantVoxelLayer {
     const batchNow = this.planner ? performance.now() : now;
     const visibilityChanged = this.arena?.setView(camera, frustum, this.mask, this.drawCullingEnabled);
     const maskVersion = this.mask.userData.voxelVisibilityVersion ?? this.mask.version;
-    const maskChanged = this.maskVersion !== maskVersion;
-    this.maskVersion = maskVersion;
-    const maintenanceDue = !this.idleMaintenanceEnabled || batchNow >= this.nextBatchUpdate;
-    const maintenanceWork = maskChanged || this.arenaDirty || this.membershipDirty || this.arena?.hasPendingWork || !!this.packet
-      || (this.idleMaintenanceEnabled ? maintenanceDue : this.hasPendingTransitions);
-    const visitBatches = !this.idleMaintenanceEnabled || maintenanceWork || (cullChanged && !this.allBatchesUseArena);
-    const arenaWork = visibilityChanged || maintenanceWork || (cullChanged && (!this.idleMaintenanceEnabled || !this.allBatchesUseArena));
-    // A view-only refresh can replay the merged order with its source
-    // meshes still hidden. Restore before any batch changes visibility.
-    if (arenaWork && (visitBatches || !this.allBatchesUseArena || this.synchronousPending.size)) this.arena?.restoreSources();
-    if (visitBatches) {
-      const tileVersions = this.mask.userData.voxelTileVersionEpoch === maskVersion
-        ? this.mask.userData.voxelTileVersions as Uint32Array | undefined
-        : undefined;
-      const maskOnly = Boolean(tileVersions) && maskChanged && this.allBatchesUseArena
-        && !maintenanceDue && !this.arenaDirty && !this.membershipDirty && !this.packet;
-      if (!maskOnly) { this.nextBatchUpdate = Infinity; this.allBatchesUseArena = true; }
+    const versions = voxelHandoffVersions(this.mask, maskVersion);
+    const maskReset = this.maskTiles !== versions || maskVersion < this.maskVersion;
+    const maskChanged = maskReset || this.maskVersion !== maskVersion;
+    if (maskReset) for (const zone of this.zones.values()) for (const batch of zone.batches.values())
+      this.drawStates.get(batch)!.maskVersion = -1;
+    const fullScan = !this.idleMaintenanceEnabled || this.arenaDirty;
+    let visitBatches = fullScan || maskChanged || (cullChanged && this.cameraBatches.size > 0)
+      || this.membershipDirty || !!this.arena?.hasPendingWork || !!this.packet || this.synchronousPending.size > 0;
+    if (visitBatches) this.arena?.restoreSources();
+
+    // A fade updates a live draw uniform. Only changing generations, retiring
+    // the old one or changing ownership requires revisiting the draw list.
+    if (fullScan) {
+      this.nextBatchUpdate = Infinity;
+      this.cleanup.clear();
       for (const zone of this.zones.values()) for (const batch of zone.batches.values()) {
-        const state = this.drawStates.get(batch)!;
-        if (maskOnly) {
-          if (state.maskVersion !== tileVersions![state.tileIndex]) this.cullBatch(batch, false, frustum);
-          continue;
-        }
-        const transitioning = batch.transitioning;
         batch.advance(batchNow);
-        this.nextBatchUpdate = Math.min(this.nextBatchUpdate, batch.nextUpdateTime);
-        const blockVisibility = state.projection === projection
-          && !!this.arena && !batch.transitioning && !!batch.top.geometry.userData.voxelVisibility;
-        this.allBatchesUseArena &&= blockVisibility || (!batch.top.geometry.instanceCount && !batch.transitioning);
-        const batchMaskChanged = maskChanged && (!tileVersions || state.maskVersion !== tileVersions[state.tileIndex]);
-        if ((!blockVisibility && cullChanged) || batchMaskChanged || transitioning || this.arenaDirty) this.cullBatch(batch, cullChanged, frustum);
+        this.cullBatch(batch, true, frustum);
       }
-      // Retired generations become eligible for cleanup five seconds after
-      // publication. Coalesce those deadlines without delaying active fades (0).
-      if (!maskOnly && this.nextBatchUpdate > 0) this.nextBatchUpdate = Math.ceil(this.nextBatchUpdate / 125) * 125;
+    } else {
+      for (const batch of this.transitions) {
+        const top = batch.top;
+        batch.advance(batchNow);
+        if (batch.transitioning && top === batch.top) continue;
+        if (!visitBatches) this.arena?.restoreSources();
+        visitBatches = true;
+        this.cullBatch(batch, true, frustum);
+      }
+      if (batchNow >= this.nextBatchUpdate) {
+        this.nextBatchUpdate = Infinity;
+        for (const batch of this.cleanup) {
+          if (!batch.transitioning) batch.advance(batchNow);
+          if (batch.transitioning || batch.nextUpdateTime === Infinity) this.cleanup.delete(batch);
+          else this.nextBatchUpdate = Math.min(this.nextBatchUpdate, batch.nextUpdateTime);
+        }
+      }
+      if (cullChanged) for (const batch of this.cameraBatches) this.cullBatch(batch, true, frustum);
+      if (maskChanged) {
+        // TerrainHandoff stamps the changed tile and any border neighbors.
+        // Retain a full pass for custom masks and reset/wrapped epochs.
+        if (versions && !maskReset && this.maskVersion >= 0) {
+          for (let i = 0; i < versions.length; i++) if (versions[i] > this.maskVersion) {
+            const batches = this.tileBatches[i];
+            if (batches) for (const batch of batches) this.cullBatch(batch, false, frustum);
+          }
+        } else {
+          for (const zone of this.zones.values()) for (const batch of zone.batches.values()) this.cullBatch(batch, false, frustum);
+        }
+      }
     }
+    this.maskVersion = maskVersion; this.maskTiles = versions;
+    // Slot disposal is independent of the fade clock. Coalesce nearby
+    // cleanup deadlines without advancing any generation before its time.
+    this.nextBatchUpdate = Math.ceil(this.nextBatchUpdate / 125) * 125;
     try { this.processPending(); }
     catch (error) { this.fail(String(error)); }
     for (const [key, tile] of this.synchronousPending) if (this.publish(tile, true)) this.synchronousPending.delete(key);
-    if (arenaWork || this.arenaDirty || this.membershipDirty) {
+    if (visibilityChanged || visitBatches || this.arenaDirty || this.membershipDirty) {
       // Fade progress, mask edits and publication packets alone change no
       // arena membership: the arena revalidates its resident entries itself,
       // and child add/remove (new generations, finished fades) is flagged above.
       const visibilityOnly = !this.arenaDirty && !this.membershipDirty;
-      const residentsClean = visibilityOnly && this.allBatchesUseArena;
+      const residentsClean = !this.arenaDirty && this.cameraBatches.size === 0 && this.idleMaintenanceEnabled;
       const fastFlight = this.fastMotionFrames >= 3;
       this.arena?.sync(
         fastFlight ? 2.5 : undefined,
         fastFlight ? 131072 : undefined,
         visibilityOnly,
         residentsClean,
-        fastFlight ? 2 : undefined,
-        residentsClean && !visitBatches,
+        fastFlight ? 3 : undefined,
+        residentsClean && visibilityOnly && !visitBatches,
       );
       this.arenaDirty = this.membershipDirty = false;
     }
@@ -906,7 +933,13 @@ export class DistantVoxelLayer {
   removeZone(x: number, z: number) {
     const key = `${x},${z}`, zone = this.zones.get(key);
     if (!zone) return;
-    for (const batch of zone.batches.values()) batch.dispose();
+    for (const batch of zone.batches.values()) {
+      this.cameraBatches.delete(batch); this.transitions.delete(batch); this.cleanup.delete(batch);
+      const index = this.drawStates.get(batch)!.tileIndex, list = this.tileBatches[index]!;
+      list.splice(list.indexOf(batch), 1);
+      if (!list.length) this.tileBatches[index] = undefined;
+      batch.dispose();
+    }
     if (this.sharedSources.get(zone.snapshot.voxelMips!)?.key === key) this.sharedSources.delete(zone.snapshot.voxelMips!);
     this.zones.delete(key); this.uploads.delete(key); this.planner?.remove(key);
     for (const [pending, tile] of this.synchronousPending) if (tile.key === key) this.synchronousPending.delete(pending);
@@ -938,6 +971,7 @@ export class DistantVoxelLayer {
     this.stopPort(); this.active = false; this.uploads.clear(); this.synchronousPending.clear();
     for (const zone of this.zones.values()) for (const batch of zone.batches.values()) batch.dispose();
     this.zones.clear();
+    this.cameraBatches.clear(); this.transitions.clear(); this.cleanup.clear(); this.tileBatches.fill(undefined);
     this.texturePool?.dispose(); this.texturePool = null;
   }
 }

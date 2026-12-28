@@ -1,6 +1,7 @@
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { summarizeVoxelZone } from '@entropydrop/space-engine/render/VoxelBrickBounds.ts';
 import {
+  assembleSurfaceBytes,
   decodeSurfaceCacheRecord,
   encodeSurfaceCacheRecord,
   parseSurfaceZoneSnapshot,
@@ -14,7 +15,7 @@ type SurfaceWorkerRequest =
   | {
     id: number;
     op: 'verifyAndParse';
-    bytes: Uint8Array;
+    bytes: Uint8Array | Uint8Array[];
     expectedDigest: string;
     expectedLength: number;
     keepRawBytes: boolean;
@@ -71,9 +72,9 @@ self.onmessage = async (event: MessageEvent<SurfaceWorkerRequest>) => {
       return;
     }
     if (request.op === 'verifyAndParse' || request.op === 'parseLocal') {
-      const { bytes } = request;
-      if (request.op === 'verifyAndParse'
-        && (bytes.byteLength !== request.expectedLength || await sha256HexInWorker(bytes) !== request.expectedDigest)) {
+      const bytes = request.op === 'verifyAndParse'
+        ? assembleSurfaceBytes(request.bytes, request.expectedLength) : request.bytes;
+      if (!bytes || (request.op === 'verifyAndParse' && await sha256HexInWorker(bytes) !== request.expectedDigest)) {
         self.postMessage({ id: request.id, ok: true, checksumMismatch: true });
         return;
       }

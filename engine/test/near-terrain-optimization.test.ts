@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { World } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
 import { NearTerrainBatches } from '../src/render/NearTerrainBatches.ts';
+import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
+import { cullChunks, getWorldProjection, setWorldProjection } from '../src/torus/TorusWorld.ts';
 
 function emptyResult(world: any, job: any) {
   const chunk = new Chunk(job.cx, job.cz, null);
@@ -11,6 +14,26 @@ function emptyResult(world: any, job: any) {
     blocks: chunk.blocks, terrainColors: chunk.colors, terrainMaterials: chunk.materials,
     hasUserEdits: false, terrainDetails: chunk.terrainDetails, mesh: world.mesher.buildChunkMeshData(chunk) };
 }
+
+test('prefetch queues release both materials when an invisible chunk is evicted', () => {
+  const batches = new NearTerrainBatches(new THREE.Group()), handoff = new TerrainHandoff();
+  const root = new THREE.Group(), mesh = new THREE.Mesh(new THREE.BufferGeometry(), new MeshStandardNodeMaterial());
+  root.add(mesh); root.visible = false;
+  handoff.enabled.value = true;
+  handoff.hook(root);
+  const draw = handoff.getPrefetchDraw(root);
+  assert.ok(draw && draw.masked !== draw.opaque);
+  batches.add(root, draw);
+  batches.sync(17);
+  const pending = root.parent!.userData.terrainPrefetch;
+  assert.equal(pending.cameraId, 17);
+  assert.equal(pending.masked.get(root), draw);
+  assert.equal(pending.opaque.get(root), draw);
+  assert.equal(root.visible, false);
+  batches.remove(root);
+  assert.equal(pending.masked.size + pending.opaque.size, 0);
+  handoff.texture.dispose();
+});
 
 test('prefetch stays hidden and preserves far ownership until activation; cached mesh is reused', () => {
   const world = new World(new THREE.Scene()) as any;
@@ -123,6 +146,39 @@ test('near command groups preserve transforms, invalidate visibility/materials a
   batches.setEnabled(true); material.transparent = true; batches.sync(); assert.equal(chunk.parent, root);
   material.transparent = false; batches.sync(); assert.equal(chunk.parent, region);
   batches.remove(chunk); assert.equal(chunk.parent, null); assert.equal(batches.getStats().regions, 0);
+});
+
+test('offscreen terrain keeps casting shadows and reenters both color bundles on a turn', t => {
+  const projection = getWorldProjection();
+  t.after(() => setWorldProjection(projection));
+  setWorldProjection('flat');
+  const camera = new THREE.PerspectiveCamera(70, 1, .1, 1000);
+  camera.position.set(8, 20, 8);
+  const near = new NearTerrainBatches(new THREE.Group()), micro = new NearTerrainBatches(new THREE.Group());
+  const chunk = new THREE.Group(), detail = new THREE.Mesh(), leaf = new THREE.Mesh();
+  chunk.add(leaf);
+  for (const object of [chunk, detail]) Object.assign(object.userData, { occupiedMinY: 16, occupiedMaxY: 24 });
+  near.add(chunk); micro.add(detail);
+  const world = { chunks: new Map([['0,3', { cx: 0, cz: 3, mesh: chunk }]]), nearTerrainBatches: near,
+    microVoxels: { renderMeshes: new Map([['0,3', detail]]), syncRenderCommands: () => micro.sync() } };
+  const tick = (separate = true) => {
+    camera.updateMatrixWorld();
+    cullChunks(camera, world, true, separate);
+  };
+  tick();
+  const groups = [near.getOpaqueGroup()!, micro.getOpaqueGroup()!];
+  const versions = groups.map(group => group.version);
+  assert.ok(leaf.castShadow && detail.castShadow && chunk.visible && detail.visible);
+  for (const mesh of [chunk, detail]) assert.equal(mesh.userData.shadowOnlyCamera, camera.id);
+  tick();
+  assert.deepEqual(groups.map(group => group.version), versions);
+  camera.rotation.y = Math.PI;
+  tick();
+  for (const mesh of [chunk, detail]) assert.equal(mesh.userData.shadowOnlyCamera, undefined);
+  assert.ok(groups.every((group, i) => group.version > versions[i]));
+  assert.ok(leaf.castShadow && detail.castShadow);
+  camera.rotation.y = 0; tick(); tick(false);
+  for (const mesh of [chunk, detail]) assert.equal(mesh.userData.shadowOnlyCamera, undefined);
 });
 
 test('second worker stays available for near demand while the first preloads', t => {

@@ -2748,7 +2748,8 @@ export class SceneRenderer {
     try {
       setTorusViewCorrection(this.flatCameraPosition, this.world?.terrainGen?.version === TERRAIN_GENERATOR_ASTRA);
       applyCameraBend(this.camera);
-      cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false);
+      cullChunks(this.camera, this.world, (this.renderer.shadowMap?.enabled ?? true) || this.nearFrustumCullingEnabled === false,
+        this.nearFrustumCullingEnabled && this.renderer.terrainCommandCaching);
       if (this.terrainOcclusion) {
         const target = isCinematicQuality(this.lightingQuality) ? undefined : this.emissiveBloom?.sceneTarget;
         this.world.distantSurface.voxels.setOcclusion(this.terrainOcclusion.update(this.renderer, this.world, this.camera, target));

@@ -231,8 +231,25 @@ test('shared storage survives edited generations, handoff fades, culling and zon
     assert.equal(layer.group.userData.voxelArenaStats.visibleFaces,6);
     layer.install(source(80));now=100;tick();
     assert.equal(originals().length,2);
-    assert.ok(originals().every(mesh=>mesh.visible&&mesh.geometry.getAttribute('voxelOffset')),'both fade generations use ordinary complete attributes');
+    assert.ok(originals().every(mesh => !mesh.visible && !mesh.geometry.getAttribute('voxelOffset')),
+      'both generations keep their records in shared storage');
+    const runs = layer.group.children.filter(mesh => mesh.userData.voxelArena && mesh.visible);
+    assert.equal(runs.length, 2, 'independent coverage intervals cannot share a draw');
+    assert.equal(layer.group.userData.voxelArenaStats.residentFaces, 12);
+    assert.equal(layer.group.userData.voxelArenaStats.visibleFaces, 12);
+    const incoming = originals().find(mesh => mesh !== old)!;
+    const outgoingRange = old.userData.terrainCoverage, incomingRange = incoming.userData.terrainCoverage;
+    assert.ok(runs.some(mesh => mesh.userData.terrainCoverage === outgoingRange));
+    assert.ok(runs.some(mesh => mesh.userData.terrainCoverage === incomingRange));
+    const previous = incomingRange.y;
+    now = 150; tick();
+    assert.ok(incomingRange.y > previous && incomingRange.y < 1);
+    assert.equal(incomingRange.x, 0); assert.equal(outgoingRange.x, incomingRange.y); assert.equal(outgoingRange.y, 1);
+    assert.equal(layer.group.userData.voxelArenaStats.copyFaces, 0);
+    assert.equal(layer.group.userData.voxelArenaStats.mapUploadBytes, 0);
     now=TERRAIN_FADE_MS+1;tick();assert.equal(originals().length,1);
+    assert.equal(originals()[0], incoming);
+    assert.equal(layer.group.userData.voxelArenaStats.residentFaces, 6);
     assert.equal(layer.group.userData.voxelArenaStats.visibleFaces,6);
     handoff.setReady(0,0,true,true,now);handoff.advance(now+100);tick();
     assert.equal(originals()[0].geometry.getAttribute('voxelOffset'),undefined,'ownership fading keeps immutable shared storage');

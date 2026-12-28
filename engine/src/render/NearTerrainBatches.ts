@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import { StaticTerrainGroup } from './StaticTerrainGroup.ts';
+import type { TerrainPrefetchDraw } from './TerrainHandoff.ts';
+
+export type TerrainPrefetch = {
+  cameraId?: number;
+  masked: Map<THREE.Object3D, TerrainPrefetchDraw>;
+  opaque: Map<THREE.Object3D, TerrainPrefetchDraw>;
+};
 
 type Region = { key: string; group: StaticTerrainGroup; members: number };
 type Leaf = {
@@ -16,7 +23,9 @@ type Leaf = {
 export class NearTerrainBatches {
   private enabled = true;
   private readonly regions = new Map<string, Region>();
-  private readonly members = new Map<THREE.Object3D, { region: Region; visible: boolean; leaves: Leaf[] }>();
+  private readonly members = new Map<THREE.Object3D, {
+    region: Region; visible: boolean; shadowOnlyCamera?: number; leaves: Leaf[];
+  }>();
   private retiredRecordings = 0;
   private retiredReplays = 0;
   private readonly root: THREE.Group;
@@ -28,7 +37,7 @@ export class NearTerrainBatches {
     this.root = root; this.label = label; this.after = after;
   }
 
-  add(mesh: THREE.Object3D) {
+  add(mesh: THREE.Object3D, prefetch?: TerrainPrefetchDraw) {
     if (this.members.has(mesh)) return;
     // Keep one opaque bundle per layer so WebGPU executes a single sorted
     // command stream without resetting pipeline state across spatial regions.
@@ -57,10 +66,15 @@ export class NearTerrainBatches {
       leaves.push({ mesh: leaf, visible: leaf.visible, castShadow: leaf.castShadow, geometry: leaf.geometry,
         materials: materials.map(material => ({ material, version: material.version, visible: material.visible })) });
     });
-    this.members.set(mesh, { region, visible: mesh.visible, leaves });
+    this.members.set(mesh, { region, visible: mesh.visible, shadowOnlyCamera: mesh.userData.shadowOnlyCamera, leaves });
     if (this.enabled && leaves.every(leaf => this.isOpaque(leaf.mesh))) {
       if (!mesh.matrixAutoUpdate) region.group.registerStaticLeaf(mesh);
       region.group.add(mesh);
+      if (prefetch && !mesh.visible) {
+        const queue: TerrainPrefetch = region.group.userData.terrainPrefetch ??= { masked: new Map(), opaque: new Map() };
+        queue.masked.set(mesh, prefetch);
+        queue.opaque.set(mesh, prefetch);
+      }
       if (mesh.visible) { region.group.visible = true; region.group.needsUpdate = true; }
     } else this.root.add(mesh);
   }
@@ -70,6 +84,9 @@ export class NearTerrainBatches {
     const parent = mesh.parent;
     mesh.removeFromParent();
     if (!member) return;
+    const queue: TerrainPrefetch | undefined = member.region.group.userData.terrainPrefetch;
+    queue?.masked.delete(mesh);
+    queue?.opaque.delete(mesh);
     for (const leaf of member.leaves) delete leaf.mesh.userData.staticTerrainCaster;
     this.members.delete(mesh);
     const region = member.region;
@@ -104,13 +121,17 @@ export class NearTerrainBatches {
   }
 
   /** Call after bent culling for each camera, before Three builds its lists. */
-  sync() {
+  sync(cameraId?: number) {
     if (!this.enabled) return;
-    for (const { group } of this.regions.values()) group.visible = false;
+    for (const { group } of this.regions.values()) {
+      group.visible = false;
+      if (group.userData.terrainPrefetch) group.userData.terrainPrefetch.cameraId = cameraId;
+    }
     for (const [mesh, member] of this.members) {
       let opaque = true;
-      let changed = mesh.visible !== member.visible;
+      let changed = mesh.visible !== member.visible || mesh.userData.shadowOnlyCamera !== member.shadowOnlyCamera;
       member.visible = mesh.visible;
+      member.shadowOnlyCamera = mesh.userData.shadowOnlyCamera;
       for (const state of member.leaves) {
         const leaf = state.mesh;
         leaf.userData.staticTerrainCaster = this.isOpaque(leaf);

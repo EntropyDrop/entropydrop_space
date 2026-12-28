@@ -19,6 +19,7 @@ import {
   positionViewDirection,
   pow,
   reflectVector,
+  renderGroup,
   sin,
   smoothstep,
   uniform,
@@ -34,15 +35,15 @@ import {
 } from '../voxel/VoxelMaterials.ts';
 import { voxelEmissionMask } from './VoxelEmission.ts';
 
-// Shared scene-aligned lighting frame for procedural metallic sky/cloud/horizon IBL.
-// Defaults keep standalone previews, thumbnails and unit tests well-lit without
-// requiring a live SceneRenderer tick.
-export const voxelMetalSurfaceUp = uniform(new THREE.Vector3(0, 1, 0));
-export const voxelMetalSurfaceEast = uniform(new THREE.Vector3(1, 0, 0));
-export const voxelMetalSurfaceNorth = uniform(new THREE.Vector3(0, 0, 1));
-export const voxelMetalSunDirection = uniform(new THREE.Vector3(0.5, 0.8, 0.25).normalize());
-export const voxelMetalEnvIntensity = uniform(1.0);
-export const voxelMetalTime = uniform(0.0);
+// The lighting frame and clock are shared across the view. Putting them in
+// each object's buffer forces a write for every stationary chunk on every
+// frame. Keep material IDs and other per-object values in their own group.
+export const voxelMetalSurfaceUp = uniform(new THREE.Vector3(0, 1, 0)).setGroup(renderGroup);
+export const voxelMetalSurfaceEast = uniform(new THREE.Vector3(1, 0, 0)).setGroup(renderGroup);
+export const voxelMetalSurfaceNorth = uniform(new THREE.Vector3(0, 0, 1)).setGroup(renderGroup);
+export const voxelMetalSunDirection = uniform(new THREE.Vector3(0.5, 0.8, 0.25).normalize()).setGroup(renderGroup);
+export const voxelMetalEnvIntensity = uniform(1.0).setGroup(renderGroup);
+export const voxelMetalTime = uniform(0.0).setGroup(renderGroup);
 
 const _tmpUp = new THREE.Vector3();
 const _tmpEast = new THREE.Vector3();
