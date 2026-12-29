@@ -7,6 +7,7 @@ import {
 } from '../src/worldgen/TerrainGenerator.ts';
 import { World } from '../src/voxel/World.ts';
 import { Chunk } from '../src/voxel/Chunk.ts';
+import type { GeneratedMicroPartition } from '../src/voxel/GeneratedMicroPartition.ts';
 import { indexTerrainDetails } from '../src/voxel/TerrainDetailBricks.ts';
 import { MicroVoxelLayer, MESH_QUEUE_RESORT_INTERVAL_MS, defaultMicroMeshWorkerCount } from '../src/voxel/MicroVoxelLayer.ts';
 import { buildMicroMeshSnapshot, type MicroMeshRequest, type MicroMeshSnapshot } from '../src/voxel/MicroMeshSnapshot.ts';
@@ -386,7 +387,9 @@ test('transferred chunk arrays are adopted intact and recycled generation starts
   assert.equal(chunk.colors, source.colors);
   assert.equal(chunk.materials, source.materials);
   assert.equal(chunk.colors[Chunk.getIndex(15, 255, 1)], 0x123456);
-  assert.throws(() => new Chunk(0, 0, null, { ...source, blocks: new Uint8Array(0) }), RangeError);
+  assert.throws(() => new Chunk(0, 0, null, {
+    blocks: new Uint8Array(0), colors: source.colors, materials: source.materials,
+  }), RangeError);
   chunk.resetForTerrainGeneration();
   const empty = new Chunk(1, 2, null);
   assert.deepEqual(chunk.blocks, empty.blocks);
@@ -472,6 +475,38 @@ test('indexed Skyweave detail matches editable cells and worker meshes at the wr
   assert.deepEqual(indexed.extractCellsInBox(x, y, z, x, y, z), reference.extractCellsInBox(x, y, z, x, y, z));
   assert.equal(indexed.get(x, y, z), null);
   assert.equal(indexed.getPublishedCollisionColor(x, y, z), 0xabcdef);
+});
+
+test('shared range pages preserve brick boundaries, including touching partitions on different pages', () => {
+  const cells: number[] = [];
+  for (let y = 0; y < 66; y++) for (const x of [0, 16, 32]) {
+    cells.push(x, y * 16, 0, 0x100 + y, x, y * 16 + 15, 0, 0x200 + y);
+  }
+  const { records, bricks } = indexTerrainDetails(new Uint32Array(cells))!;
+  const include = (x: number) => x < 32;
+  const layer = new MicroVoxelLayer(), reference = new MicroVoxelLayer();
+  assert.equal(layer.setPackedTerrainCells(0, 0, records, include, bricks), 264);
+  reference.setPackedTerrainCells(0, 0, records, include);
+  assert.deepEqual(new Map(layer.cells), new Map(reference.cells));
+  const parts = (layer as any).chunkCells as Map<string, GeneratedMicroPartition>;
+  assert.equal(parts.size, 132);
+  assert.equal(new Set([...parts.values()].map(p => p.ranges)).size, 3);
+  for (const p of parts.values()) {
+    assert.equal([...p.brickRuns()].length, 2);
+    assert.equal([...p.offsets()].length, 2);
+    assert.ok(p.ranges.byteLength <= 4096);
+  }
+  for (const y of [32, 64]) {
+    const below = parts.get(`1,0,${y - 1}`)!, above = parts.get(`1,0,${y}`)!;
+    assert.notEqual(below.ranges, above.ranges);
+    assert.ok(below.occludesNeighbor(above, 0, 1, 0));
+    assert.ok(above.occludesNeighbor(below, 0, -1, 0));
+    assert.equal(above.occludesNeighbor(parts.get(`0,0,${y}`)!, -1, 0, 0), false);
+  }
+  const worker = attachWorker(layer);
+  drain(layer, worker);
+  reference.updateMesh();
+  assert.deepEqual(meshData(layer), meshData(reference));
 });
 
 test('unloading and replacing generated bricks keeps collision on the last published geometry', () => {
@@ -890,4 +925,58 @@ test('one standard/micro barrier cannot block independent terrain results or gen
   assert.ok(world.crossLayerPublicationChunks.has('0,0'));
   assert.ok(world.completedTerrainWorkerJobs.includes(blocked));
   assert.equal(world.microVoxels.getPublishedCollisionColor(1, 200, 1), null);
+});
+
+test('only discarded worker meshes return to the generator and the pool remains bounded', () => {
+  const world = new World(new THREE.Scene()) as any;
+  const chunk = new Chunk(0, 0, null);
+  for (let y = 0; y < 20; y += 2) for (let z = 0; z < 16; z += 2) {
+    for (let x = 0; x < 16; x += 2) chunk.setLocalBlock(x, y, z, 1, 0x123456);
+  }
+  const worker = {
+    postMessage(data: unknown, transfer: ArrayBuffer[]) {
+      assert.ok(transfer.length);
+      structuredClone(data, { transfer });
+    },
+  };
+  world.terrainWorker = worker;
+  let live: ArrayBuffer | undefined;
+  for (let i = 0; i < 28; i++) {
+    const data = world.mesher.buildStreamedChunkMeshData(chunk);
+    world.publishChunkMesh(chunk, data);
+    live = data.positions.buffer;
+    assert.ok(live!.byteLength > 256 * 1024);
+    assert.ok(world.retiredMeshBytes <= 8 * 1024 * 1024);
+    assert.equal(world.retiredMeshBuffers.includes(live), false);
+  }
+  assert.ok(world.retiredMeshBuffers.length > 0 && world.retiredMeshBuffers.length < 27);
+  const prefix = new Uint32Array(4096).fill(0x123456);
+  const retired = new Chunk(0, 0, null, {
+    blocks: new Uint8Array(chunk.blocks.length), colors: prefix, materials: new Uint8Array(1), compactChannels: true,
+  });
+  world.postGeneration(worker, {}, retired);
+  assert.equal(prefix.byteLength, 0);
+  assert.equal(retired.blocks.byteLength, 0);
+  while (world.retiredMeshBuffers.length) world.postGeneration(worker, {}, null);
+  assert.equal(world.retiredMeshBytes, 0);
+  assert.ok(live!.byteLength > 0);
+  // A local mesh has independent attributes which may have other owners.
+  world.publishChunkMesh(chunk, world.mesher.buildChunkMeshData(chunk));
+  world.postGeneration(worker, {}, null);
+  assert.equal(live!.byteLength, 0);
+  world.disposeChunkMesh(chunk);
+  assert.equal(world.retiredMeshBytes, 0);
+});
+
+test('recycling a chunk never detaches another owner of a partial channel', () => {
+  const world = new World(new THREE.Scene()) as any;
+  const chunk = new Chunk(0, 0, null);
+  const colors = new Uint32Array(chunk.colors.length + 1);
+  const materials = new Uint8Array(chunk.materials.length + 1);
+  chunk.colors = colors.subarray(0, -1);
+  chunk.materials = materials.subarray(1);
+  const worker = { postMessage: (data: unknown, transfer: ArrayBuffer[]) => structuredClone(data, { transfer }) };
+  world.postGeneration(worker, {}, chunk);
+  assert.equal(chunk.blocks.byteLength, 0);
+  assert.ok(colors.byteLength && materials.byteLength);
 });

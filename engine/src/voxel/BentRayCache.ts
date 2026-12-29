@@ -9,6 +9,12 @@ export class BentRayCache<Value, Result> {
   private valid = false;
   private result!: Result;
   private epoch: number | undefined;
+  private samples?: RaySamples<Value>;
+
+  beginSamples() {
+    if (this.samples) return this.samples.reset();
+    return this.samples = new RaySamples<Value>();
+  }
 
   /**
    * `epoch`, when given, must change whenever anything `read` can observe
@@ -43,5 +49,58 @@ export class BentRayCache<Value, Result> {
     });
     this.key = key.slice(); this.result = clone(result); this.valid = true; this.epoch = epoch;
     return result;
+  }
+}
+
+/** Temporary numeric voxel lookups for a single aim ray. A moving ray
+ * typically touches hundreds of empty cells at adjacent heights. Reuse
+ * the table, never the contents, with a Map for dense or long rays. */
+export class RaySamples<T> {
+  private readonly keys = new Float64Array(4096).fill(-1);
+  private readonly values: (T | undefined)[] = new Array(4096);
+  private readonly used = new Uint16Array(this.keys.length);
+  private count = 0;
+  private overflow?: Map<number, T>;
+
+  reset() {
+    // Wrapped voxel IDs are non-negative, including the halo (y=-1).
+    // A full Array.fill can replace the backing store on V8. Clear the
+    // slots this ray touched, including references and cached misses.
+    while (this.count) {
+      const i = this.used[--this.count];
+      this.keys[i] = -1;
+      this.values[i] = undefined;
+    }
+    if (this.overflow?.size) this.overflow.clear();
+    return this;
+  }
+
+  private slot(key: number) {
+    // Fold the high bits of the wrapped cell index into the bucket.
+    let i = Math.imul(key ^ Math.floor(key / 4294967296), 0x9e3779b1) >>> 20;
+    for (let n = 0; n < 8; n++, i = (i + 1) & 4095) {
+      if (this.keys[i] === key || this.keys[i] === -1) return i;
+    }
+    return -1;
+  }
+
+  has(key: number) {
+    const i = this.slot(key);
+    return i >= 0 ? this.keys[i] === key : !!this.overflow?.has(key);
+  }
+
+  get(key: number) {
+    const i = this.slot(key);
+    return i < 0 ? this.overflow?.get(key) : this.keys[i] === key ? this.values[i] : undefined;
+  }
+
+  set(key: number, value: T) {
+    const i = this.slot(key);
+    if (i < 0) (this.overflow ??= new Map()).set(key, value);
+    else {
+      if (this.keys[i] === -1) this.used[this.count++] = i;
+      this.keys[i] = key;
+      this.values[i] = value;
+    }
   }
 }

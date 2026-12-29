@@ -73,6 +73,7 @@ export function startOfflineSurface(world: World, mode: OfflineSurfaceMode = 'bo
           if (zone.sampleSize === 1) fineZones.add(key); else fineZones.delete(key);
           status.fineZones = fineZones.size;
         }, undefined, {
+          streamVoxelBlobs: true,
           getZoneDemand: (x, z) => world.distantSurface.getZoneDemand(x, z),
           getDataBudgetBytes: () => world.getDistantSurfaceSettings().dataBudgetMiB * 1024 * 1024,
         });

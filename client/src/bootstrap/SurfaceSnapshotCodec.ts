@@ -13,6 +13,8 @@ export const LEGACY_SURFACE_ZONE_RECORD_BYTES = 5;
 // Seven volumetric mips in dense terrain-lab districts exceed 32 MiB. This
 // matches the server's per-zone bound; residency/download budgets still apply.
 export const MAX_SURFACE_ZONE_BYTES = 64 * 1024 * 1024;
+/** Small overviews are cheaper to return directly than to stream in pieces. */
+export const STREAM_SURFACE_BYTES = 128 * 1024;
 
 /** Fine zones can exceed 12 MiB. Join streamed pieces only inside the
  * snapshot worker, or in the fallback when no worker is available. */
@@ -88,6 +90,23 @@ export async function decodeSurfaceCacheRecord(row: SurfaceCacheRecord): Promise
 
 /** Parse and validate an EDSZ surface-zone snapshot without per-face allocations. */
 export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot {
+  return decodeSurfaceZone(bytes);
+}
+
+/** Share the same immutable bytes with the cache and LOD worker. Only
+ * validated VXL7 ranges are exposed. Regular typed decodes stay synchronous. */
+export async function parseStreamingSurfaceZone(source: SurfaceBytes) {
+  const bytes = await readSurfaceBytes(source);
+  if (typeof Blob === 'undefined' || bytes[4] !== 7 || bytes.byteLength > MAX_SURFACE_ZONE_BYTES) {
+    return { zone: decodeSurfaceZone(bytes), source };
+  }
+  const immutable = source instanceof Uint8Array
+    ? new Blob([source.buffer instanceof ArrayBuffer ? source as Uint8Array<ArrayBuffer> : source.slice()])
+    : source;
+  return { zone: decodeSurfaceZone(bytes, immutable), source: immutable };
+}
+
+function decodeSurfaceZone(bytes: Uint8Array, immutable?: Blob): SurfaceZoneSnapshot {
   if (bytes.byteLength < SURFACE_ZONE_HEADER_BYTES) {
     throw new Error('Space surface-zone snapshot is truncated.');
   }
@@ -147,6 +166,7 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
   }
   let detailChunks: DistantChunkSnapshot[] | undefined;
   let voxelMips: VoxelSurfaceMip[] | undefined;
+  let voxelBlobMips: SurfaceZoneSnapshot['voxelBlobMips'];
   if (schemaVersion >= 5) {
     detailChunks = [];
     const count = view.getUint32(offset, true);
@@ -197,7 +217,8 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
       const sizes = [1, ...SURFACE_LOD_SIZES].filter(size => size >= sampleSize!);
       if (bytes[offset + 4] !== sizes.length) throw new Error('Invalid voxel mip count.');
       offset += 8;
-      voxelMips = [];
+      if (immutable) voxelBlobMips = [];
+      else voxelMips = [];
       const monuments = terrainGeneratorVersion === TERRAIN_GENERATOR_ASTRA
         ? monumentWindows(seed,zoneX,zoneZ) : [];
       for (const cellSize of sizes) {
@@ -240,7 +261,8 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
             throw new Error('Invalid voxel face bounds.');
           }
         }
-        voxelMips.push({ cellSize, faces: bytes.slice(offset, end) });
+        if (immutable) voxelBlobMips!.push({ cellSize, faces: immutable.slice(offset, end) });
+        else voxelMips!.push({ cellSize, faces: bytes.slice(offset, end) });
         offset = end;
       }
     }
@@ -261,5 +283,6 @@ export function parseSurfaceZoneSnapshot(bytes: Uint8Array): SurfaceZoneSnapshot
     colorErrors,
     detailChunks,
     voxelMips,
+    ...(voxelBlobMips && { voxelBlobMips }),
   };
 }

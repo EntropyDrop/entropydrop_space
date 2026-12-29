@@ -13,6 +13,12 @@ import { buildVoxelVisibilityClusters, updateVoxelVisibilityClusters, type Voxel
 export type VoxelFaceMesh = THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardNodeMaterial>;
 /** Color and emission are fragment-stage nodes sharing one packed varying. */
 export type ArenaInputs = { origin: any; offset: any; span: any; direction: any; emission: any; color: any; valid: any; quad: any; bakeLayer?: any; bakeDescriptor?: any; baked?: boolean };
+
+// Preserve the original coplanar tie break across both page and direct draws.
+function sourceOrder(mesh: VoxelFaceMesh): number {
+  return mesh.userData.voxelSourceOrder ?? mesh.id;
+}
+
 const BLOCK = VOXEL_FACE_BLOCK;
 const PAGE_FACES = 256 * 1024;
 const MOTION_OFFSET_GUARD = 8;
@@ -193,8 +199,6 @@ export class VoxelFaceArena {
   private hiddenInDrawOrder = false;
   private drawing: (Entry | VoxelFaceMesh)[] = [];
   private drawingMaterials: THREE.Material[] = [];
-  private nextDrawing: (Entry | VoxelFaceMesh)[] = [];
-  private nextMaterials: THREE.Material[] = [];
   private readonly camera = new THREE.Vector3();
   private readonly frustum = new THREE.Frustum();
   private readonly planeLengths = voxelPlaneLengths(this.frustum, new Float64Array(6));
@@ -1208,28 +1212,60 @@ export class VoxelFaceArena {
   }
 
   private updateDrawing(sources: VoxelFaceMesh[]) {
-    const drawing = this.incrementalMaintenance ? this.nextDrawing : sources.filter(mesh => mesh.visible).map(mesh => {
-      const entry = entryOf(mesh); return entry && !entry.attributes && !entry.prepacked ? entry : mesh;
-    });
-    const materials = this.incrementalMaintenance ? this.nextMaterials
-      : drawing.map(item => 'page' in item ? item.mesh.material : item.material);
-    if (this.incrementalMaintenance) {
-      for (const mesh of sources) if (mesh.visible) {
-        const entry = entryOf(mesh);
-        drawing.push(entry && !entry.attributes && !entry.prepacked ? entry : mesh); materials.push(mesh.material);
-      }
+    // Compare before overwriting each slot. Shrinking drops retired meshes
+    // even if there are no further updates after the last fade.
+    const drawing = this.drawing, materials = this.drawingMaterials;
+    const previousCount = drawing.length;
+    let unchanged = !this.visibilityDirty && this.previousGrouping === this.groupPageDraws;
+    let count = 0;
+    for (const mesh of sources) if (mesh.visible) {
+      const entry = entryOf(mesh);
+      const draw = entry && !entry.attributes && !entry.prepacked ? entry : mesh;
+      if (draw !== drawing[count] || mesh.material !== materials[count]) unchanged = false;
+      drawing[count] = draw;
+      materials[count++] = mesh.material;
     }
-    const unchanged=!this.visibilityDirty && this.previousGrouping === this.groupPageDraws && drawing.length===this.drawing.length
-      && drawing.every((item,i)=>item===this.drawing[i] && materials[i] === this.drawingMaterials[i]);
+    if (count !== previousCount) unchanged = false;
+    drawing.length = materials.length = count;
     // Streaming can replace or reorder tiles behind the idle cursor. Already
     // prepared trees are skipped when walking the new list.
     if (!unchanged) this.warmIndex = 0;
-    this.nextDrawing = this.drawing; this.nextMaterials = this.drawingMaterials;
-    this.drawing = drawing; this.drawingMaterials = materials;
-    // Release retired entries even if no more updates arrive after a fade.
-    this.nextDrawing.length = this.nextMaterials.length = 0;
     this.previousGrouping = this.groupPageDraws;
     return unchanged;
+  }
+
+  private updateSources() {
+    const sources = this.sources;
+    // Retiring an invisible source can leave the visible drawing unchanged.
+    // Drop its grouping references even if sync skips the next assembly.
+    if (this.changedSources.size) {
+      this.groupedSources.length = this.groupedKeys.length = this.groupedOrder.length = 0;
+    }
+    // Child events also cover pooled meshes re-entering with an older ID.
+    // Keep the same order as a full sort without scanning and allocating a
+    // new list for every single-tile publication.
+    if (this.incrementalMaintenance && sources.length && this.changedSources.size
+      && this.changedSources.size <= 64) {
+      for (const mesh of this.changedSources) {
+        let lo = 0, hi = sources.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sourceOrder(sources[mid]) < sourceOrder(mesh)) lo = mid + 1;
+          else hi = mid;
+        }
+        const member = mesh.parent === this.root && !mesh.userData.voxelArena;
+        if (sources[lo] === mesh) {
+          if (!member) sources.splice(lo, 1);
+        } else if (member) sources.splice(lo, 0, mesh);
+      }
+    } else {
+      let count = 0;
+      for (const mesh of this.root.children as VoxelFaceMesh[]) if (!mesh.userData.voxelArena) sources[count++] = mesh;
+      sources.length = count;
+      sources.sort((a, b) => sourceOrder(a) - sourceOrder(b));
+    }
+    this.sourcesDirty = false; this.ordersDirty = true;
+    this.stats.sourceListBuilds++;
   }
 
   restoreSources() {
@@ -1271,11 +1307,7 @@ export class VoxelFaceArena {
     cameraOnly = false,
   ) {
     this.stats.mapWrites = this.stats.mapSpanBytes = this.stats.mapUploadBytes = 0;
-    if (this.sourcesDirty || !this.incrementalMaintenance) {
-      this.sources = (this.root.children as VoxelFaceMesh[]).filter(mesh => !mesh.userData.voxelArena).sort((a, b) => a.id - b.id);
-      this.sourcesDirty = false; this.ordersDirty = true;
-      this.stats.sourceListBuilds++;
-    }
+    if (this.sourcesDirty || !this.incrementalMaintenance) this.updateSources();
     const sources = this.sources;
     if (!this.incrementalMaintenance || !visibilityOnly || this.maintenanceDirty || this.hasPendingWork
       || (!residentsClean && this.residentEntryStale())) {
@@ -1294,7 +1326,7 @@ export class VoxelFaceArena {
           if (order !== undefined) { mesh.renderOrder = order; this.orders.delete(mesh); }
         }
         for (const mesh of candidates) {
-          if (!this.orders.has(mesh)) { this.orders.set(mesh, mesh.renderOrder); mesh.renderOrder = mesh.id; }
+          if (!this.orders.has(mesh)) { this.orders.set(mesh, mesh.renderOrder); mesh.renderOrder = sourceOrder(mesh); }
         }
       }
       for (const source of changes ?? this.entries.keys()) {
@@ -1391,7 +1423,8 @@ export class VoxelFaceArena {
     } else this.idle();
     // A camera-only update changes block selection but keeps source visibility,
     // materials and page assignments. Reuse the previous ordered source list.
-    const reuse = cameraOnly && this.visibilityDirty && this.previousGrouping === this.groupPageDraws;
+    const reuse = cameraOnly && this.visibilityDirty && this.previousGrouping === this.groupPageDraws
+      && (!this.groupPageDraws || this.groupedOrder.length === sources.length);
     // The ordered hidden array contains exactly the submitted sources when
     // all active meshes were merged. Any unmerged draw is an ordering barrier.
     const replay = reuse && this.hiddenInDrawOrder && this.hidden.length === this.drawing.length;
@@ -1450,15 +1483,19 @@ export class VoxelFaceArena {
     };
     if (!reuse && this.groupPageDraws && (sources.length !== this.groupedSources.length
       || sources.some((mesh, i) => mesh !== this.groupedSources[i] || groupKey(mesh) !== this.groupedKeys[i]))) {
-      this.groupedSources = sources; this.groupedKeys = sources.map(groupKey);
-      this.groupedOrder = orderVoxelPages(sources, groupKey, mesh => mesh.userData.voxelTile);
+      this.groupedSources.length = this.groupedKeys.length = sources.length;
+      for (let i = 0; i < sources.length; i++) {
+        this.groupedSources[i] = sources[i];
+        this.groupedKeys[i] = groupKey(sources[i]);
+      }
+      orderVoxelPages(sources, groupKey, mesh => mesh.userData.voxelTile, this.groupedOrder);
     }
     const drawSources = replay ? this.hidden : this.groupPageDraws ? this.groupedOrder : sources;
     const ordered = !replay && this.groupPageDraws && drawSources.some(mesh => mesh.userData.voxelTile !== undefined);
     for (let drawIndex = 0; drawIndex < drawSources.length; drawIndex++) {
       const mesh = drawSources[drawIndex];
       if (!replay) {
-        mesh.renderOrder = ordered ? sources[0].id + drawIndex : mesh.id;
+        mesh.renderOrder = ordered ? sourceOrder(sources[0]) + drawIndex : sourceOrder(mesh);
         if (!mesh.visible) continue;
       }
       const entry = entryOf(mesh);
@@ -1583,7 +1620,7 @@ export class VoxelFaceArena {
     for (const [mesh, order] of this.orders) mesh.renderOrder = order;
     this.orders.clear(); this.root.needsUpdate = true;
     this.sources = []; this.changedSources.clear(); this.sourcesDirty = this.maintenanceDirty = true;
-    this.drawing = []; this.nextDrawing = []; this.drawingMaterials = []; this.nextMaterials = [];
+    this.drawing = []; this.drawingMaterials = [];
     this.groupedSources = []; this.groupedKeys = []; this.groupedOrder = [];
     this.blocksScratch.clear(); this.runsScratch.clear(); this.changedScratch.clear(); this.activeScratch.clear();
     this.stream = []; this.streamCounts = []; this.staleEpoch = -1; this.refreshPending = 0;

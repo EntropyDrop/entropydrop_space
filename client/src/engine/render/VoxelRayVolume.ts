@@ -89,12 +89,12 @@ export class VoxelRayVolume {
         }
         let src = (y * CHUNK_SIZE_Z + dz) * CHUNK_SIZE_X;
         for (let dx = 0; dx < CHUNK_SIZE_X; dx++, src++, dst += 4) {
-          const material = chunk.materials[src];
-          if (!chunk.blocks[src] || isTranslucentVoxelMaterial(material)) {
+          const material = chunk.materialAtIndex(src);
+          if (!chunk.blockAtIndex(src) || isTranslucentVoxelMaterial(material)) {
             data[dst + 3] = 0;
             continue;
           }
-          const color = chunk.colors[src];
+          const color = chunk.colorAtIndex(src);
           data[dst] = color >>> 16;
           data[dst + 1] = color >>> 8;
           data[dst + 2] = color;

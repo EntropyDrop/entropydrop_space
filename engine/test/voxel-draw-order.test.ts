@@ -77,6 +77,7 @@ function referenceOrder<T>(sources: readonly T[], page: (source: T) => object,
 test('the allocation-free ordering matches the reference for any mix of pages, tiles and barriers', () => {
   let seed = 12345;
   const random = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const scratch: { id: number; page: object; tile?: number }[] = [];
   // Sizes shrink and grow so reused scratch storage holds stale data from larger calls.
   for (const size of [0, 1, 7, 2048, 300, 5, 900, 2048, 64]) for (let round = 0; round < 4; round++) {
     const pages = Array.from({ length: 1 + random(12) }, () => ({}));
@@ -84,6 +85,8 @@ test('the allocation-free ordering matches the reference for any mix of pages, t
     const sources = Array.from({ length: size }, (_, id) => ({ id, page: pages[random(pages.length)],
       tile: random(40) === 0 ? undefined : random(spread * 16) * (128 / spread) % 2048 }));
     const expected = referenceOrder(sources, s => s.page, s => s.tile).map(s => s.id);
-    assert.deepEqual(orderVoxelPages(sources, s => s.page, s => s.tile).map(s => s.id), expected, `size ${size}, round ${round}`);
+    const ordered = orderVoxelPages(sources, s => s.page, s => s.tile, scratch);
+    assert.equal(ordered, scratch);
+    assert.deepEqual(ordered.map(s => s.id), expected, `size ${size}, round ${round}`);
   }
 });

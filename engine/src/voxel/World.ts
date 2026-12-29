@@ -5,9 +5,9 @@ import type { PackedStandardEdit, GenerateRequest, TerrainWorkerRequest, Terrain
 import { captureDistantChunk } from '../render/DistantChunkLayer.ts';
 import type { CollisionBounds } from '../physics/CollisionGeometry.ts';
 import { getGeometryKernels } from '../wasm/GeometryKernels.ts';
-import { BentRayCache } from './BentRayCache.ts';
+import { BentRayCache, type RaySamples } from './BentRayCache.ts';
 import * as THREE from 'three';
-import { Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z } from './Chunk.ts';
+import { Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z, DENSE_CHUNK_BYTES } from './Chunk.ts';
 import { BlockTypes, DEFAULT_BLOCK_COLOR, normalizeColor } from './BlockTypes.ts';
 import { normalizeVoxelMaterialId, VoxelMaterialIds } from './VoxelMaterials.ts';
 import { TERRAIN_GENERATOR_ASTRA, TerrainGenerator } from '../worldgen/TerrainGenerator.ts';
@@ -85,6 +85,9 @@ const MAX_MICRO_MESH_CHUNKS_PER_FRAME = 64;
 const INTERACTIVE_MICRO_WORK_BUDGET_MS = 1.25;
 const MAX_CHUNK_EVICTIONS_PER_FRAME = 8;
 const MAX_RECYCLED_PROCEDURAL_CHUNKS = 64;
+const MAX_RETIRED_MESH_BUFFERS = 32;
+const MAX_RETIRED_MESH_BYTES = 8 * 1024 * 1024;
+const MAX_REUSABLE_MESH_BYTES = 1024 * 1024;
 const MAX_CACHED_NEAR_CHUNKS = 96;
 const PREFETCH_PRIORITY = 1e6;
 export const DEFAULT_RENDER_DISTANCE = 8;
@@ -264,9 +267,11 @@ export class World {
   private terrainWorkerWarmed = false;
   private parallelTerrainPrefetch = false;
   private nearCacheEnabled = true;
+  private readonly retiredMeshBuffers: ArrayBuffer[] = [];
+  private retiredMeshBytes = 0;
   private readonly nearCachedChunks = new Map<string, number>();
   private nearCacheBytes = 0;
-  private estimatedNearChunkBytes = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z * 6;
+  private estimatedNearChunkBytes = DENSE_CHUNK_BYTES;
   private lastStreamCenterTime = 0;
   private nearCacheLimitBytes = 64 * 1024 * 1024;
   private readonly streamCandidateKeys = new Set<string>();
@@ -470,6 +475,10 @@ export class World {
       const index = this.extraTerrainWorkers.findIndex(slot => slot.worker === worker);
       if (index >= 0) this.extraTerrainWorkers.splice(index, 1);
     }
+    if (!this.terrainWorker) {
+      this.retiredMeshBuffers.length = 0;
+      this.retiredMeshBytes = 0;
+    }
     console.warn(`Space terrain worker disabled: ${message}`);
   }
 
@@ -618,7 +627,7 @@ export class World {
           const wz = Math.floor((originMz + localMz) / MICRO_DIVISIONS);
           const parentKey = `${wrapX(wx)},${wy},${wrapZ(wz)}`;
           lastIncluded = !(suppressedParents.has(parent) || this.proceduralMicroTombstones.has(parentKey)
-            || chunk.blocks[parent] !== BlockTypes.AIR);
+            || chunk.blockAtIndex(parent) !== BlockTypes.AIR);
           if (lastIncluded) activeParents.add(parentKey);
           return lastIncluded;
         },
@@ -747,7 +756,7 @@ export class World {
         Math.floor((originMz + localMz) / MICRO_DIVISIONS),
       );
       lastIncluded = !(suppressedParents.has(parent) || this.proceduralMicroTombstones.has(parentKey)
-        || result.blocks![parent] !== BlockTypes.AIR);
+        || (result.blocks![parent] ?? BlockTypes.AIR) !== BlockTypes.AIR);
       if (lastIncluded) activeParents.add(parentKey);
       return lastIncluded;
     }, result.terrainDetailBricks);
@@ -942,7 +951,7 @@ export class World {
           for (let z = z0; z <= z1; z++) {
             let index = Chunk.getIndex(x0, y, z);
             for (let x = x0; x <= x1; x++, index++) {
-              if (chunk.blocks[index] !== BlockTypes.AIR && visit(x + ox, y, z + oz)) return true;
+              if (chunk.blockAtIndex(index) !== BlockTypes.AIR && visit(x + ox, y, z + oz)) return true;
             }
           }
         }
@@ -1599,7 +1608,7 @@ export class World {
     return cache.run([originBent.x, originBent.y, originBent.z, dirBent.x, dirBent.y, dirBent.z,
       maxDistance, divisions, getWorldProjectionRevision(), getTorusViewCorrectionRevision(),
       getGeometryKernels() ? 1 : 0, policy, this.aimRaycastDiscoveryOptimized === false ? 0 : 1], getValue,
-    read => this.computeBentVoxelFaces(originBent, dirBent, maxDistance, divisions, read, isOccupied),
+    read => this.computeBentVoxelFaces(originBent, dirBent, maxDistance, divisions, read, isOccupied, cache.beginSamples()),
     hit => hit ? { ...hit, cell: { ...hit.cell }, normal: { ...hit.normal }, entry: { ...hit.entry } } : null,
     readRevision);
   }
@@ -1607,6 +1616,7 @@ export class World {
   private computeBentVoxelFaces<T>(
     originBent: THREE.Vector3, dirBent: THREE.Vector3, maxDistance: number, divisions: number,
     getValue: (x: number, y: number, z: number) => T, isOccupied: (value: T) => boolean,
+    samples?: RaySamples<T>,
   ): BentRayHit<T> | null {
     const direction = dirBent.clone().normalize();
     const cellSize = 1 / divisions;
@@ -1620,7 +1630,7 @@ export class World {
     const candidates = new Map<number, BentRayCell<T>>();
     // Include air in the cache. Adjacent samples otherwise repeat most sparse
     // world lookups. This cache lives for one ray, so publication/edits stay live.
-    const values = new Map<number, T>();
+    const values = samples ?? new Map<number, T>();
     const keyOf = (x: number, y: number, z: number) => (x * (maxY + 2) + y + 1) * periodZ + z;
     const readValue = (x: number, y: number, z: number): T => {
       const key = keyOf(x, y, z);
@@ -1667,8 +1677,9 @@ export class World {
       previousX = sampleX; previousY = sampleY; previousZ = sampleZ;
     }
 
+    if (!candidates.size) return null;
     const kernels = getGeometryKernels();
-    if (kernels && candidates.size) {
+    if (kernels) {
       const faces: { cell: BentRayCell<T>; face: typeof BENT_VOXEL_RAYCAST_FACES[number] }[] = [];
       for (const cell of candidates.values()) for (const face of BENT_VOXEL_RAYCAST_FACES) {
         const [nx, ny, nz] = face.normal;
@@ -2139,8 +2150,13 @@ export class World {
       for (const attr of Object.values(geometry.attributes)) geometryBytes += attr.array.byteLength;
       geometryBytes += geometry.index?.array.byteLength ?? 0;
     });
-    nextMesh.userData.terrainResidentBytes = chunk.blocks.byteLength + chunk.colors.byteLength
-      + chunk.materials.byteLength + chunk.terrainDetails.byteLength + (chunk.terrainDetailBricks?.byteLength ?? 0) + 2 * geometryBytes;
+    // Reserve the editable footprint. Inspecting dense arrays here would
+    // expand the compact worker data on every publication.
+    nextMesh.userData.terrainResidentBytes = DENSE_CHUNK_BYTES
+      + chunk.terrainDetails.byteLength + (chunk.terrainDetailBricks?.byteLength ?? 0) + 2 * geometryBytes;
+    if (meshData.positions && meshData.positions.buffer === meshData.indices?.buffer) {
+      nextMesh.userData.terrainResidentBytes += Math.max(0, meshData.positions.buffer.byteLength - geometryBytes);
+    }
     this.estimatedNearChunkBytes += (nextMesh.userData.terrainResidentBytes - this.estimatedNearChunkBytes) / 8;
     this.distantSurface.setDetailChunkReady(chunk.cx, chunk.cz, active);
     if (previousMesh) this.disposeDetachedChunkMesh(previousMesh);
@@ -2149,7 +2165,20 @@ export class World {
   private disposeDetachedChunkMesh(mesh: THREE.Object3D) {
     this.nearTerrainBatches.remove(mesh);
     mesh.traverse((child) => {
-      if (child instanceof THREE.Mesh) child.geometry.dispose();
+      if (!(child instanceof THREE.Mesh)) return;
+      const geometry = child.geometry;
+      geometry.dispose();
+      // Only the worker publishes a single allocation shared by these
+      // attributes. Recycle it after detaching all draws, including shadows.
+      const buffer = geometry.getAttribute('position')?.array.buffer;
+      if (this.terrainWorker && this.retiredMeshBuffers.length < MAX_RETIRED_MESH_BUFFERS
+        && buffer instanceof ArrayBuffer && buffer.byteLength && buffer.byteLength <= MAX_REUSABLE_MESH_BYTES
+        && this.retiredMeshBytes + buffer.byteLength <= MAX_RETIRED_MESH_BYTES
+        && geometry.index?.array.buffer === buffer && geometry.getAttribute('normal')?.array.buffer === buffer
+        && geometry.getAttribute('color')?.array.buffer === buffer) {
+        this.retiredMeshBuffers.push(buffer);
+        this.retiredMeshBytes += buffer.byteLength;
+      }
     });
   }
 
@@ -2324,7 +2353,7 @@ export class World {
       const chunk = replacingChunk
         ?? job.recycledChunk
         ?? new Chunk(job.cx, job.cz, this, {
-          blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials,
+          blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials, compactChannels: result.compactChannels,
         });
       if (!replacingChunk) chunk.reuseAt(job.cx, job.cz, this);
       this.prepareProceduralMicroWorkerResult(job, result);
@@ -2366,7 +2395,7 @@ export class World {
     }
 
     const chunk = job.recycledChunk ?? new Chunk(job.cx, job.cz, this, {
-      blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials,
+      blocks: result.blocks, colors: result.terrainColors, materials: result.terrainMaterials, compactChannels: result.compactChannels,
     });
     chunk.reuseAt(job.cx, job.cz, this);
     chunk.installGeneratedData(
@@ -2474,24 +2503,9 @@ export class World {
         cz: job.cz,
         standardEdits: snapshot.standardEdits,
       };
-      const transfer: ArrayBuffer[] = [];
-      if (recycledChunk?.blocks.buffer.byteLength && recycledChunk?.colors.buffer.byteLength
-        && recycledChunk?.materials.buffer.byteLength
-        && recycledChunk.blocks.buffer instanceof ArrayBuffer
-        && recycledChunk.colors.buffer instanceof ArrayBuffer
-        && recycledChunk.materials.buffer instanceof ArrayBuffer) {
-        request.blocksBuffer = recycledChunk.blocks.buffer;
-        request.colorsBuffer = recycledChunk.colors.buffer;
-        request.materialsBuffer = recycledChunk.materials.buffer;
-        transfer.push(
-          recycledChunk.blocks.buffer,
-          recycledChunk.colors.buffer,
-          recycledChunk.materials.buffer,
-        );
-      }
       this.pendingTerrainSnapshots.delete(key);
       this.setTerrainWorkerJob(worker, job);
-      worker.postMessage(request, transfer);
+      this.postGeneration(worker, request, recycledChunk);
       return true;
     }
 
@@ -2560,34 +2574,49 @@ export class World {
         cz: job.cz,
         standardEdits,
       };
-      const transfer: ArrayBuffer[] = [];
-      if (recycledChunk?.blocks.buffer.byteLength && recycledChunk?.colors.buffer.byteLength
-        && recycledChunk?.materials.buffer.byteLength
-        && recycledChunk.blocks.buffer instanceof ArrayBuffer
-        && recycledChunk.colors.buffer instanceof ArrayBuffer
-        && recycledChunk.materials.buffer instanceof ArrayBuffer) {
-        request.blocksBuffer = recycledChunk.blocks.buffer;
-        request.colorsBuffer = recycledChunk.colors.buffer;
-        request.materialsBuffer = recycledChunk.materials.buffer;
-        transfer.push(
-          recycledChunk.blocks.buffer,
-          recycledChunk.colors.buffer,
-          recycledChunk.materials.buffer,
-        );
-      }
       this.setTerrainWorkerJob(worker, job);
-      worker.postMessage(request, transfer);
+      this.postGeneration(worker, request, recycledChunk);
       return true;
     }
     return false;
   }
 
+  private postGeneration(worker: Worker, request: GenerateRequest, recycled: Chunk | null) {
+    request.compactChannels = true;
+    const transfer: ArrayBuffer[] = [];
+    const mesh = this.retiredMeshBuffers.pop();
+    if (mesh) {
+      this.retiredMeshBytes -= mesh.byteLength;
+      request.meshBuffer = mesh;
+      transfer.push(mesh);
+    }
+    const blocks = recycled?.retiredBlockBuffer;
+    if (recycled && blocks) {
+      request.blocksBuffer = blocks;
+      transfer.push(request.blocksBuffer);
+      // Return the actual color storage without expanding short channels
+      // on the main thread. A one-byte default material prefix stays local.
+      const colors = recycled.retiredColorBuffer;
+      if (colors && colors !== request.blocksBuffer) {
+        request.colorsBuffer = colors;
+        transfer.push(colors);
+      }
+      if (recycled.hasDenseChannels && recycled.materials.buffer instanceof ArrayBuffer
+        && recycled.materials.byteLength === recycled.materials.buffer.byteLength
+        && recycled.materials.buffer !== request.blocksBuffer) {
+        request.materialsBuffer = recycled.materials.buffer;
+        transfer.push(request.materialsBuffer);
+      }
+    }
+    worker.postMessage(request, transfer);
+  }
+
   private dispatchChunkRemesh(worker: Worker, remeshChunk: Chunk) {
     const key = World.getChunkKey(remeshChunk.cx, remeshChunk.cz);
     const occupied = remeshChunk.getOccupiedYRange();
-    const blocks = remeshChunk.blocks.slice();
-    const colors = remeshChunk.colors.slice();
-    const materials = remeshChunk.materials.slice();
+    const blocks = remeshChunk.copyBlocks();
+    const colors = remeshChunk.copyColors();
+    const materials = remeshChunk.copyMaterials();
     const job: TerrainWorkerJob = {
       requestId: this.nextTerrainWorkerRequestId++,
       type: 'remesh',

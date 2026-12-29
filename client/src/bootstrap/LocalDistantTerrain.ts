@@ -8,8 +8,8 @@ import type {
 } from './SpaceSurfaceSnapshot.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { selectSurfaceLevels } from './SurfaceRefinement.ts';
-import { SurfaceCacheWrites, readSurfaceBytes, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
-import { parseSurfaceZoneSnapshot } from './SurfaceSnapshotCodec.ts';
+import { createSurfaceCacheWrites, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
+import { parseSurfaceZoneSnapshot, STREAM_SURFACE_BYTES } from './SurfaceSnapshotCodec.ts';
 import { parseLocalSurfaceZone } from './SurfaceSnapshotWorkerClient.ts';
 import type {
   LocalSurfaceWorkerRequest,
@@ -150,10 +150,7 @@ export function createLocalDistantTerrainRemote(
   const manifestKey = JSON.stringify(generatorVersion === TERRAIN_GENERATOR_ASTRA
     ? ['local-distant-v7', seed, generatorVersion, ASTRA_LAYOUT_REVISION]
     : ['local-distant-v7', seed, generatorVersion]);
-  const cacheWrites = new SurfaceCacheWrites<SurfaceBytes>(async (digest, bytes) => {
-    if (!(bytes instanceof Uint8Array) && byteCache.putBlob) return byteCache.putBlob(digest, bytes);
-    return byteCache.put(digest, await readSurfaceBytes(bytes));
-  });
+  const cacheWrites = createSurfaceCacheWrites(byteCache);
   const readyZones = new Map<string, LocalZoneIndexEntry>();
   const installed = new Map<string, { digest: string; sampleSize: number }>();
   const overviews = new Map<string, { digest: string; zone: SurfaceZoneSnapshot }>();
@@ -401,11 +398,17 @@ export function createLocalDistantTerrainRemote(
       const cachedOverview = overviews.get(key);
       if (cachedOverview?.digest === level.digest) return cachedOverview.zone;
     }
-    const recentBytes = recentRaw.get(key)?.get(level.digest);
-    const bytes = recentBytes ?? await byteCache.get(level.digest).catch(() => undefined);
-    if (!bytes || surfaceByteLength(bytes) !== level.byte_length) return null;
+    const recent = recentRaw.get(key)?.get(level.digest);
+    let parsed: SurfaceZoneSnapshot | undefined;
+    if (!recent && level.byte_length >= STREAM_SURFACE_BYTES) {
+      parsed = await byteCache.getLocalZone?.(level.digest, level.byte_length).catch(() => undefined);
+    }
     try {
-      const parsed = await parseLocalSurfaceZone(bytes);
+      if (!parsed) {
+        const bytes = recent ?? await byteCache.get(level.digest).catch(() => undefined);
+        if (!bytes || surfaceByteLength(bytes) !== level.byte_length) return null;
+        parsed = await parseLocalSurfaceZone(bytes);
+      }
       if (parsed.seed !== seed || parsed.terrainGeneratorVersion !== generatorVersion) return null;
       if (level.sample_size === 64) overviews.set(key, { digest: level.digest, zone: parsed });
       return parsed;

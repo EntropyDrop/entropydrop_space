@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { parseSurfaceZoneSnapshot, MAX_SURFACE_ZONE_BYTES } from '../src/bootstrap/SpaceSurfaceSnapshot.ts';
-import { assembleSurfaceBytes } from '../src/bootstrap/SurfaceSnapshotCodec.ts';
+import { assembleSurfaceBytes, parseStreamingSurfaceZone } from '../src/bootstrap/SurfaceSnapshotCodec.ts';
 import { verifyAndParseSurfaceZoneOffThread } from '../src/bootstrap/SurfaceSnapshotWorkerClient.ts';
 import { readResponseChunks, sha256Hex } from '../src/bootstrap/NetworkSafety.ts';
 import { encodeVoxelLevels } from '@entropydrop/space-engine/worldgen/VoxelSurfaceGenerator.ts';
@@ -171,14 +171,42 @@ test('v7 decodes a complete 3D mip ladder and rejects malformed faces', () => {
   assert.throws(() => parseSurfaceZoneSnapshot(noLadder), /volumetric/);
 });
 
-test('dense voxel snapshots above 32 MiB decode without removing the size bound', () => {
-  const small = fixture(), header = 36 + 64 * 64 * 8 + 8, count = 2_100_000;
+test('local voxel sources retain validated immutable level ranges for fresh bakes and disk reads', async () => {
+  const bytes = fixture(), expected = parseSurfaceZoneSnapshot(bytes);
+  const padded = new Uint8Array(bytes.length + 11);
+  padded.set(bytes, 7);
+  const { zone: fromDisk } = await parseStreamingSurfaceZone(padded.subarray(7, 7 + bytes.length));
+  const original = new Blob([bytes]);
+  const { zone: fresh, source } = await parseStreamingSurfaceZone(original);
+  assert.equal(source, original);
+  padded.fill(0);
+  for (const zone of [fresh, fromDisk]) {
+    assert.equal(zone.voxelMips, undefined);
+    assert.deepEqual(zone.heightsMicro, expected.heightsMicro);
+    const levels = await Promise.all(zone.voxelBlobMips!.map(async mip => ({
+      cellSize: mip.cellSize, faces: new Uint8Array(await mip.faces.arrayBuffer()),
+    })));
+    assert.deepEqual(levels, expected.voxelMips);
+  }
+  const corrupt = bytes.slice();
+  corrupt[36 + 64 * 64 * 8 + 8 + 8 + 10] = 6;
+  await assert.rejects(parseStreamingSurfaceZone(new Blob([corrupt])), /face bounds/);
+  await assert.rejects(parseStreamingSurfaceZone(bytes.slice(0, -1)), /Truncated/);
+});
+
+function denseFixture(count: number) {
+  const small = fixture(), header = 36 + 64 * 64 * 8 + 8;
   const facesAt = header + 8, oldEnd = facesAt + 32, faceBytes = count * 16;
   const large = new Uint8Array(small.length + faceBytes - 32);
   large.set(small.subarray(0, facesAt));
   new DataView(large.buffer).setUint32(header + 4, count, true);
   for (let i = 0; i < count; i++) large.set(small.subarray(facesAt, facesAt + 16), facesAt + i * 16);
   large.set(small.subarray(oldEnd), facesAt + faceBytes);
+  return { small, large, faceBytes };
+}
+
+test('dense voxel snapshots above 32 MiB decode without removing the size bound', () => {
+  const { small, large, faceBytes } = denseFixture(2_100_000);
   assert.ok(large.length > 32 * 1024 * 1024);
   assert.equal(parseSurfaceZoneSnapshot(large).voxelMips![0].faces.length, faceBytes);
   const oversized = new Uint8Array(MAX_SURFACE_ZONE_BYTES + 1);
@@ -228,4 +256,74 @@ test('volumetric zones never emit legacy pillars, preserve underside and hand of
   layer.removeZone(16,2);
   assert.equal(layer.voxels.group.children.length,0);
   layer.setEnabled(false);
+});
+
+test('the surface worker commits compressed offline rows without sending the payload back to the renderer', async t => {
+  const { IDBFactory } = await import('fake-indexeddb');
+  const { createSurfaceCacheStore } = await import('../src/bootstrap/SurfaceCacheStore.ts');
+  const { decodeSurfaceCacheRecord } = await import('../src/bootstrap/SurfaceSnapshotCodec.ts');
+  const oldSelf = Object.getOwnPropertyDescriptor(globalThis, 'self');
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  t.after(() => {
+    if (oldSelf) Object.defineProperty(globalThis, 'self', oldSelf);
+    else Reflect.deleteProperty(globalThis, 'self');
+    if (oldStorage) Object.defineProperty(globalThis, 'indexedDB', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  });
+  type Response = {
+    ok: boolean; stored?: boolean; row?: unknown;
+    checksumMismatch?: boolean; rawBytes?: Uint8Array; cacheBlob?: Blob;
+    zone?: Awaited<ReturnType<typeof parseStreamingSurfaceZone>>['zone'];
+  };
+  const messages: Response[] = [];
+  const port = {
+    onmessage: undefined as ((event: { data: unknown }) => Promise<void>) | undefined,
+    postMessage(message: Response, options: StructuredSerializeOptions = {}) {
+      messages.push(structuredClone(message, options));
+    },
+  };
+  Object.defineProperty(globalThis, 'self', { value: port, configurable: true });
+  Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true });
+  await import('../src/bootstrap/SurfaceSnapshotWorker.ts');
+  const bytes = fixture(), digest = await sha256Hex(bytes);
+  const send = async (data: Record<string, unknown>) => {
+    await port.onmessage!({ data: { id: 1, namespace: 'offline', digest, ...data } });
+    const message = messages.shift()!;
+    assert.equal(message.ok, true);
+    return message;
+  };
+  const written = await send({ op: 'encodeCache', bytes: new Blob([bytes]), budget: 16 * 1024 * 1024 });
+  assert.equal(written.stored, true);
+  assert.equal(written.row, undefined);
+  const stored = await createSurfaceCacheStore('offline').read(digest);
+  assert.ok(stored);
+  assert.equal(stored.codec, 'gzip');
+  assert.deepEqual(await decodeSurfaceCacheRecord(stored), bytes);
+  assert.equal(await createSurfaceCacheStore('online').read(digest), undefined);
+  const read = { op: 'readLocal', expectedLength: bytes.length };
+  assert.equal((await send({ ...read, namespace: 'online' })).zone, undefined);
+  assert.equal((await send({ ...read, expectedLength: bytes.length - 1 })).zone, undefined);
+  const zone = (await send(read)).zone!;
+  const original = parseSurfaceZoneSnapshot(bytes);
+  assert.ok(zone.voxelSummary);
+  assert.equal(zone.voxelMips, undefined);
+  assert.equal(zone.voxelBlobMips?.length, original.voxelMips?.length);
+  for (const [i, mip] of zone.voxelBlobMips!.entries()) {
+    assert.deepEqual(new Uint8Array(await mip.faces.arrayBuffer()), original.voxelMips![i].faces);
+  }
+
+  const { large } = denseFixture(8192);
+  const verify = { op: 'verifyAndParse', expectedLength: large.length, bytes: large, keepRawBytes: true,
+    streamVoxelBlobs: true, expectedDigest: await sha256Hex(large) };
+  const corrupt = await send({ ...verify, expectedDigest: digest });
+  assert.ok(corrupt.checksumMismatch && !corrupt.zone && !corrupt.cacheBlob);
+  const streamed = await send(verify);
+  assert.ok(streamed.zone?.voxelBlobMips && streamed.zone.voxelSummary);
+  assert.equal(streamed.rawBytes, undefined);
+  assert.deepEqual(new Uint8Array(await streamed.cacheBlob!.arrayBuffer()), large);
+  const cached = await send({ ...verify, keepRawBytes: false });
+  assert.ok(cached.zone?.voxelBlobMips && !cached.rawBytes && !cached.cacheBlob);
+  const normal = await send({ ...verify, bytes: large.slice(), streamVoxelBlobs: false });
+  assert.ok(normal.zone?.voxelMips && !normal.zone.voxelBlobMips && !normal.cacheBlob);
+  assert.deepEqual(normal.rawBytes, large);
 });

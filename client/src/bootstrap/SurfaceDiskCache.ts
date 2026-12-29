@@ -1,4 +1,6 @@
-import { surfaceCacheDatabaseName } from './SpaceStorageNamespace.ts';
+import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
+import { defaultSpaceStorageNamespace } from './SpaceStorageNamespace.ts';
+import { ACCOUNTING, MANIFESTS, META, STORE, TOTAL, createSurfaceCacheStore } from './SurfaceCacheStore.ts';
 import { SurfaceCacheWrites, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 import {
   encodeSurfaceCacheRecord,
@@ -7,7 +9,8 @@ import {
   type SurfaceCacheRecord,
 } from './SurfaceSnapshotCodec.ts';
 import {
-  encodeSurfaceCacheRecordOffThread,
+  prepareSurfaceCacheWrite,
+  readLocalZoneOffThread,
   decodeSurfaceCacheRecordOffThread,
 } from './SurfaceSnapshotWorkerClient.ts';
 export { encodeSurfaceCacheRecord, decodeSurfaceCacheRecord, type SurfaceCacheRecord };
@@ -16,6 +19,8 @@ export { encodeSurfaceCacheRecord, decodeSurfaceCacheRecord, type SurfaceCacheRe
  * restore terrain while revalidating; bytes are always checked by digest. */
 export interface SurfaceByteCache {
   get(digest: string): Promise<Uint8Array | undefined>;
+  /** Local bakes only. Network snapshots must still verify their digest. */
+  getLocalZone?(digest: string, expectedLength: number): Promise<SurfaceZoneSnapshot | undefined>;
   put(digest: string, bytes: Uint8Array): Promise<void>;
   putBlob?(digest: string, bytes: Blob): Promise<void>;
   remove(digest: string): Promise<void>;
@@ -24,13 +29,8 @@ export interface SurfaceByteCache {
   clearWorldSnapshots?(key: string, currentDigests: ReadonlySet<string>): Promise<void>;
 }
 
-const STORE = 'snapshots';
-const META = 'metadata';
-const ACCOUNTING = 'accounting';
-const MANIFESTS = 'manifests';
 export const MAX_SURFACE_MANIFEST_BYTES = 512 * 1024;
 const MAX_CACHED_MANIFESTS = 16;
-const TOTAL = 'bytes';
 const MiB = 1024 * 1024;
 // Match the snapshot decoder's per-zone limit, including after decompression.
 const MAX_ENTRY_BYTES = MAX_SURFACE_ZONE_BYTES;
@@ -40,8 +40,6 @@ export function surfaceDiskBudget(quota?: number): number {
   // persistent-storage permission or fill the disk unconditionally.
   return Math.max(0, Math.min(2048 * MiB, Number.isFinite(quota) ? quota! * 0.2 : 512 * MiB));
 }
-
-interface CacheMetadata { digest: string; size: number; accessed: number }
 
 function manifestDigests(serialized: string): string[] {
   try {
@@ -57,66 +55,10 @@ function manifestDigests(serialized: string): string[] {
 }
 
 export function createSurfaceDiskCache(): SurfaceByteCache {
-  let database: Promise<IDBDatabase | null> | undefined;
+  const namespace = defaultSpaceStorageNamespace();
+  const { open, transact, withTotal, read, write } = createSurfaceCacheStore(namespace);
   const touches = new Map<string, number>();
   let touchTimer: ReturnType<typeof setTimeout> | undefined;
-  const open = () => database ??= new Promise(resolve => {
-    if (typeof indexedDB === 'undefined') { resolve(null); return; }
-    try {
-      const request = indexedDB.open(surfaceCacheDatabaseName(), 3);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'digest' });
-        if (!db.objectStoreNames.contains(META)) {
-          const store = db.createObjectStore(META, { keyPath: 'digest' });
-          store.createIndex('accessed', 'accessed');
-        }
-        if (!db.objectStoreNames.contains(ACCOUNTING)) db.createObjectStore(ACCOUNTING);
-        if (!db.objectStoreNames.contains(MANIFESTS)) {
-          db.createObjectStore(MANIFESTS, { keyPath: 'key' }).createIndex('accessed', 'accessed');
-        }
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => { db.close(); database = undefined; };
-        resolve(db);
-      };
-      request.onerror = request.onblocked = () => resolve(null);
-    } catch { resolve(null); }
-  });
-  async function transact<T>(stores: string[], mode: IDBTransactionMode,
-    action: (transaction: IDBTransaction, result: (value: T) => void) => void): Promise<T | undefined> {
-    const db = await open();
-    if (!db) return undefined;
-    return new Promise(resolve => {
-      try {
-        const transaction = db.transaction(stores, mode);
-        let value: T | undefined;
-        transaction.oncomplete = () => resolve(value);
-        transaction.onerror = transaction.onabort = () => resolve(undefined);
-        action(transaction, result => { value = result; });
-      } catch { resolve(undefined); }
-    });
-  }
-  // v1 rows have no total. Scan their small metadata once, atomically with the
-  // first mutation. Later transactions (including other tabs) update the total.
-  function withTotal(transaction: IDBTransaction, apply: (total: number) => void) {
-    const accounting = transaction.objectStore(ACCOUNTING);
-    const request = accounting.get(TOTAL);
-    request.onsuccess = () => {
-      if (Number.isSafeInteger(request.result) && request.result >= 0) {
-        apply(request.result);
-        return;
-      }
-      let total = 0;
-      const cursor = transaction.objectStore(META).openCursor();
-      cursor.onsuccess = () => {
-        const entry = cursor.result;
-        if (entry) { total += Number(entry.value.size) || 0; entry.continue(); }
-        else { accounting.put(total, TOTAL); apply(total); }
-      };
-    };
-  }
   function touch(digest: string) {
     touches.set(digest, Date.now());
     if (touchTimer !== undefined) return;
@@ -143,37 +85,8 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
     try { quota = (await navigator.storage?.estimate())?.quota; } catch { /* optional */ }
     const budget = surfaceDiskBudget(quota);
     if (budget === 0) return;
-    const row = await encodeSurfaceCacheRecordOffThread(digest, bytes);
-    const storedSize = row.bytes.byteLength;
-    if (storedSize > budget) return;
-    await transact<void>([STORE, META, ACCOUNTING], 'readwrite', transaction => {
-      const store = transaction.objectStore(STORE), meta = transaction.objectStore(META);
-      const accounting = transaction.objectStore(ACCOUNTING);
-      withTotal(transaction, currentTotal => {
-        const previous = meta.get(digest);
-        previous.onsuccess = () => {
-          let total = currentTotal - (Number(previous.result?.size) || 0) + storedSize;
-          const commit = () => {
-            store.put(row);
-            meta.put({ digest, size: storedSize, accessed: Date.now() });
-            accounting.put(total, TOTAL);
-          };
-          if (total <= budget) { commit(); return; }
-          // Visit only the oldest victims needed to make room, not every key.
-          const cursor = meta.index('accessed').openCursor();
-          cursor.onsuccess = () => {
-            const entry = cursor.result;
-            if (!entry) { commit(); return; }
-            const victim = entry.value as CacheMetadata;
-            if (victim.digest !== digest) {
-              store.delete(victim.digest); entry.delete(); total -= victim.size;
-            }
-            if (total <= budget) commit();
-            else entry.continue();
-          };
-        };
-      });
-    });
+    const row = await prepareSurfaceCacheWrite(digest, bytes, namespace, budget);
+    if (row) await write(row, budget);
   });
   const cache: SurfaceByteCache = {
     async getManifest(key) {
@@ -244,12 +157,14 @@ export function createSurfaceDiskCache(): SurfaceByteCache {
       });
       if (!cleared) throw new Error('Could not clear local terrain snapshots.');
     },
+    async getLocalZone(digest, expectedLength) {
+      const zone = await readLocalZoneOffThread(namespace, digest, expectedLength);
+      if (zone) touch(digest);
+      return zone;
+    },
     async get(digest) {
       // Large blob reads use readonly transactions; LRU touches are batched.
-      const row = await transact<SurfaceCacheRecord>([STORE], 'readonly', (transaction, result) => {
-        const request = transaction.objectStore(STORE).get(digest);
-        request.onsuccess = () => result(request.result);
-      });
+      const row = await read(digest);
       if (!row) return undefined;
       const bytes = await decodeSurfaceCacheRecordOffThread(row).catch(() => undefined);
       if (!bytes) { await cache.remove(digest); return undefined; }

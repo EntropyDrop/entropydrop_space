@@ -1557,7 +1557,7 @@ export class DistantSurfaceLayer {
     ) {
       throw new Error('Surface zone does not match this world.');
     }
-    const isVolumetric = Boolean(zone.voxelMips);
+    const isVolumetric = Boolean(zone.voxelMips || zone.voxelBlobMips);
     if (!isVolumetric || this.hasHeightfieldZones()) this.ensureStorage();
     const key = `${zone.zoneX},${zone.zoneZ}`;
     const replacing = this.zones.has(key);

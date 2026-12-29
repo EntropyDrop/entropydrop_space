@@ -153,6 +153,91 @@ function geometryDigest(layer: DistantVoxelLayer) {
   return hash.digest('hex');
 }
 
+function blobSource(revision = 1, tint = 128, count = 128): SurfaceZoneSnapshot {
+  const { voxelMips, ...zone } = source(revision, tint, count);
+  return { ...zone, voxelBlobMips: voxelMips!.map(({ cellSize, faces }) => ({
+    cellSize, faces: new Blob([faces.slice()]),
+  })) };
+}
+
+test('worker and cooperative retries publish the same voxel bytes from immutable source slices', async () => {
+  const handoff = new TerrainHandoff();
+  let port: VoxelLodPort;
+  const reference = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => port = new NodeVoxelLodWorker() });
+  try {
+    const snapshot = blobSource(1, 175, 17001);
+    const first = snapshot.voxelBlobMips![0].faces;
+    assert.ok(first.size > 256 * 1024);
+    layer.install(snapshot);
+    reference.install(source(1, 175, 17001));
+    await Promise.all([drain(layer), drain(reference)]);
+    assert.ok(layer.group.children.length > 0);
+    const expected = geometryDigest(reference);
+    assert.equal(geometryDigest(layer), expected);
+    port!.onerror?.({ message: 'fixture: lost worker after a complete build' });
+    await drain(layer);
+    assert.equal(layer.group.userData.voxelLodWorkStats.backend, 'cooperative');
+    assert.equal(geometryDigest(layer), expected);
+    layer.setActive(false);
+    layer.setActive(true);
+    await drain(layer);
+    assert.equal(geometryDigest(layer), expected);
+    assert.equal((await first.arrayBuffer()).byteLength, 17001 * 16);
+  } finally { layer.dispose(); reference.dispose(); handoff.texture.dispose(); }
+});
+
+test('a rejected immutable read retries the original source and never installs a partial level', async () => {
+  const handoff = new TerrainHandoff();
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const reference = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const snapshot = blobSource();
+  const part = snapshot.voxelBlobMips![0].faces;
+  const read = part.arrayBuffer.bind(part);
+  let attempts = 0;
+  part.arrayBuffer = async () => {
+    if (!attempts++) throw new Error('fixture: transient read failure');
+    assert.equal(layer.group.children.length, 0);
+    return read();
+  };
+  try {
+    layer.install(snapshot);
+    reference.install(source());
+    await Promise.all([drain(layer), drain(reference)]);
+    assert.equal(attempts, 2);
+    assert.equal(layer.group.userData.voxelLodWorkStats.backend, 'cooperative');
+    assert.ok(reference.group.children.length);
+    assert.equal(geometryDigest(layer), geometryDigest(reference));
+  } finally { layer.dispose(); reference.dispose(); handoff.texture.dispose(); }
+});
+
+test('a slow voxel read cannot block a replacement or overwrite its result', async () => {
+  const handoff = new TerrainHandoff();
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const obsolete = blobSource(1, 41);
+  const delayed = obsolete.voxelBlobMips![0].faces;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const read = delayed.arrayBuffer.bind(delayed);
+  let started = false;
+  delayed.arrayBuffer = async () => { started = true; await gate; return read(); };
+  try {
+    layer.install(obsolete);
+    for (let i = 0; i < 6; i++) { tick(layer); await delay(4); }
+    assert.equal(started, true);
+    assert.equal(layer.group.children.length, 0);
+    layer.install(blobSource(2, 219));
+    await drain(layer);
+    assert.ok(layer.group.children.length > 0);
+    const expected = geometryDigest(layer);
+    for (const mesh of layer.group.children as THREE.Mesh[]) assert.equal(mesh.geometry.getAttribute('color').getX(0), 219 / 255);
+    finish();
+    await delay(10); tick(layer);
+    assert.equal(geometryDigest(layer), expected);
+    assert.equal(layer.hasPendingWork, false);
+  } finally { finish(); layer.dispose(); handoff.texture.dispose(); }
+});
+
 test('hidden settled tiles finish arena publication before the first camera turn', async () => {
   const handoff = new TerrainHandoff();
   const layer = new DistantVoxelLayer(handoff.texture, { synchronous: true });
@@ -268,6 +353,12 @@ test('entry warm-up draws one empty face with each source material and leaves no
     const end = layer.beginProgramWarmup();
     const warm = layer.group.children.filter(mesh => !before.includes(mesh) && !mesh.userData.voxelArena) as THREE.Mesh<THREE.InstancedBufferGeometry>[];
     assert.equal(warm.length, 2);
+    for (const key of ['position', 'normal', 'index']) {
+      const [one, two] = warm.map(({ geometry }) => key === 'index' ? geometry.index! : geometry.getAttribute(key));
+      assert.notEqual(one, two, 'individual GPU buffer ownership');
+      assert.equal(one.array, two.array, 'shared immutable quad data');
+    }
+    assert.notEqual(warm[0].geometry.getAttribute('voxelSpan').array, warm[1].geometry.getAttribute('voxelSpan').array);
     const real = before.find(mesh => mesh.userData.opaqueMaterial && !mesh.userData.voxelArena)!;
     assert.deepEqual(new Set(warm.map(mesh => mesh.material)),
       new Set([real.userData.opaqueMaterial, real.userData.maskedMaterial]), 'the materials fading tiles draw with');
@@ -330,27 +421,39 @@ test('worker creation and runtime failures fall back without abandoning pending 
   }
 });
 
-test('source transfers are bounded per frame and identical immutable sources do no work', async () => {
-  const commands: VoxelLodCommand[] = [], handoff = new TerrainHandoff();
-  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => ({
-    onmessage: null, onerror: null, postMessage(command) { commands.push(command); }, terminate() {},
-  }) });
-  const snapshot = source(1, 128, 100000);
-  try {
-    layer.install(snapshot);
-    assert.equal(commands.length, 0, 'no full snapshot clone at install time');
-    for (let i = 0; i < 50 && !commands.some(command => command.type === 'end'); i++) {
-      commands.length = 0; tick(layer);
-      const bytes = commands.reduce((sum, command) => sum + (command.type === 'part' ? command.bytes.byteLength : 0), 0);
-      assert.ok(bytes <= 512 * 1024 && bytes <= VOXEL_PUBLICATION_BUDGET_BYTES);
-      assert.ok(commands.every(command => command.type !== 'part' || command.bytes.byteLength <= 256 * 1024));
-    }
-    assert.ok(commands.some(command => command.type === 'end'));
-    commands.length = 0;
-    layer.install({ ...snapshot }); tick(layer);
-    assert.ok(!commands.some(command => command.type === 'begin'), 'same retained source skips reindexing');
-  } finally { layer.dispose(); handoff.texture.dispose(); }
-});
+for (const makeSource of [source, blobSource]) {
+  test(`${makeSource.name} transfers are bounded across mip levels and identical sources do no work`, () => {
+    const commands: VoxelLodCommand[] = [], handoff = new TerrainHandoff();
+    const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: () => ({
+      onmessage: null, onerror: null, postMessage(command) { commands.push(command); }, terminate() {},
+    }) });
+    const snapshot = makeSource(1, 128, 50001);
+    // A partial final packet from the first mip must reduce the next mip's budget.
+    if (snapshot.voxelMips) snapshot.voxelMips[1].faces = snapshot.voxelMips[0].faces;
+    else snapshot.voxelBlobMips![1].faces = snapshot.voxelBlobMips![0].faces;
+    try {
+      layer.install(snapshot);
+      assert.equal(commands.length, 0, 'no full snapshot clone at install time');
+      let sent = 0;
+      for (let i = 0; i < 50 && !commands.some(command => command.type === 'end'); i++) {
+        commands.length = 0; tick(layer);
+        let bytes = 0;
+        for (const command of commands) {
+          const size = command.type === 'part' ? command.bytes.byteLength : command.type === 'blobPart' ? command.bytes.size : 0;
+          assert.ok(size <= 256 * 1024);
+          bytes += size;
+        }
+        assert.ok(bytes <= 512 * 1024 && bytes <= VOXEL_PUBLICATION_BUDGET_BYTES);
+        sent += bytes;
+      }
+      assert.ok(commands.some(command => command.type === 'end'));
+      assert.equal(sent, (2 * 50001 + 5 * 2) * 16);
+      commands.length = 0;
+      layer.install({ ...snapshot }); tick(layer);
+      assert.ok(!commands.some(command => command.type === 'begin'), 'same retained source skips reindexing');
+    } finally { layer.dispose(); handoff.texture.dispose(); }
+  });
+}
 
 test('copying LOD ports reuse full packets without detaching or cloning neighboring source bytes', () => {
   const handoff = new TerrainHandoff(), snapshot = source(1, 128, 60001);
@@ -442,6 +545,32 @@ test('publication obeys the byte budget across frames and empty tiles clear old 
     await delay(TERRAIN_FADE_MS + 10); tick(layer);
     assert.ok(!layer.group.children.some(mesh => mesh.name.includes(':0:')), 'removed geometry fades out completely');
   } finally { layer.dispose(); handoff.texture.dispose(); }
+});
+
+test('a linked zone waits for its shared blob even after the original zone is removed', async () => {
+  const handoff = new TerrainHandoff(), snapshot = blobSource(1, 211);
+  const layer = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const reference = new DistantVoxelLayer(handoff.texture, { workerFactory: createCooperativeVoxelLodPort });
+  const delayed = snapshot.voxelBlobMips![0].faces;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const read = delayed.arrayBuffer.bind(delayed);
+  let reads = 0;
+  delayed.arrayBuffer = async () => { reads++; await gate; return read(); };
+  try {
+    layer.install({ ...snapshot, zoneX: 17 });
+    layer.install(snapshot);
+    for (let i = 0; i < 6; i++) { tick(layer); await delay(4); }
+    layer.removeZone(17, 2);
+    for (let i = 0; i < 6; i++) { tick(layer); await delay(4); }
+    assert.equal(reads, 1);
+    assert.equal(layer.group.children.length, 0);
+    finish();
+    reference.install(source(1, 211));
+    await Promise.all([drain(layer), drain(reference)]);
+    assert.ok(reference.group.children.length > 0);
+    assert.equal(geometryDigest(layer), geometryDigest(reference));
+  } finally { finish(); layer.dispose(); reference.dispose(); handoff.texture.dispose(); }
 });
 
 test('shared immutable sources survive alias removal and continue using live sources', async () => {

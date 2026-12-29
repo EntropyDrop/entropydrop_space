@@ -218,6 +218,29 @@ for (const cached of [true, false]) test(`optional torus backfaces restore stati
   } finally { arena.dispose(); coverage.dispose(); setWorldProjection('torus'); }
 });
 
+test('a late fade partner stays beside its tile in incremental and full draw lists', () => {
+  const group = new THREE.BundleGroup(), arena = new VoxelFaceArena(group, make);
+  const a = source(8, 0), b = source(8, 16), partner = source(8, 0);
+  a.userData.voxelSourceOrder = a.id + 0.5;
+  partner.userData.voxelSourceOrder = a.id;
+  const order = () => (arena as any).sources.map((mesh: VoxelFaceMesh) => mesh.id);
+  try {
+    group.add(a, b);
+    settle(arena);
+    group.add(partner);
+    settle(arena);
+    assert.deepEqual(order(), [partner.id, a.id, b.id]);
+    assert.ok(partner.renderOrder < a.renderOrder && a.renderOrder < b.renderOrder);
+    arena.incrementalMaintenance = false;
+    settle(arena);
+    assert.deepEqual(order(), [partner.id, a.id, b.id]);
+    arena.incrementalMaintenance = true;
+    group.remove(a);
+    settle(arena);
+    assert.deepEqual(order(), [partner.id, b.id]);
+  } finally { arena.dispose(); }
+});
+
 test('visibility-only updates reuse membership and residency while additions and disposal force maintenance', () => {
   const group = new THREE.BundleGroup(), a = source(65, 0), b = source(64, 512);
   group.add(a, b); const arena = new VoxelFaceArena(group, make);
@@ -353,6 +376,59 @@ test('permanent teardown does not reconstruct discarded source buffers', () => {
   assert.equal(arena.pages.length,0);assert.equal(a.geometry.getAttribute('voxelOffset'),undefined);
 });
 
+test('incremental source order matches a fresh sort after re-entry, simultaneous changes and growth', () => {
+  const group = new THREE.BundleGroup();
+  const meshes = Array.from({ length: 92 }, (_, i) => source(4, i * 16));
+  group.add(meshes[50], meshes[35]);
+  const arena = new VoxelFaceArena(group, make);
+  const verify = () => {
+    arena.restoreSources();
+    arena.sync(Infinity, Infinity, false, true);
+    const expected = meshes.filter(m => m.parent === group);
+    assert.deepEqual((arena as any).sources.map((mesh: VoxelFaceMesh) => mesh.id), expected.map(mesh => mesh.id));
+    assert.equal(arena.stats.sourceDraws, expected.length);
+  };
+  try {
+    verify();
+    group.add(meshes[2], meshes[90], meshes[39]);
+    group.remove(meshes[50]);
+    group.add(meshes[50]);
+    verify();
+    group.remove(meshes[35], meshes[2]);
+    group.add(meshes[42], meshes[4]);
+    verify();
+    // The removed resident released its CPU attributes on adoption. Re-entry
+    // supplies a new generation of faces on the same mesh.
+    meshes[35].geometry = source(4, 35 * 16).geometry;
+    group.add(...meshes.slice(5, 89).reverse());
+    verify();
+    group.remove(...meshes.slice(4, 44));
+    verify();
+    group.remove(...meshes);
+    verify();
+  } finally { arena.dispose(); }
+});
+
+test('retiring an invisible source releases its grouping references even when the visible draw is unchanged', () => {
+  const group = new THREE.BundleGroup(), a = source(8, 0), b = source(8, 16);
+  b.visible = false;
+  group.add(a, b);
+  const coverage = new THREE.DataTexture(new Uint8Array(1024 * 128 * 2), 1024, 128, THREE.RGFormat);
+  const arena = new VoxelFaceArena(group, make);
+  try {
+    settle(arena);
+    assert.ok((arena as any).groupedOrder.includes(b));
+    group.remove(b);
+    arena.restoreSources();
+    arena.sync(Infinity, Infinity, false, true);
+    assert.ok(!(arena as any).groupedSources.includes(b));
+    assert.ok(!(arena as any).groupedOrder.includes(b));
+    arena.setView(new THREE.Vector3(50, 0, 0), new THREE.Frustum(), coverage, true);
+    arena.sync(Infinity, Infinity, true, true, undefined, true);
+    assert.equal(arena.stats.sourceDraws, 1);
+  } finally { arena.dispose(); coverage.dispose(); }
+});
+
 test('removing the last source releases the tile allocation hint before the next publication', () => {
   const group = new THREE.BundleGroup(), mesh = source(65, 0);
   mesh.userData.voxelTile = 11;
@@ -365,8 +441,8 @@ test('removing the last source releases the tile allocation hint before the next
     settle(arena);
     assert.equal(arena.pages.length, 0);
     assert.equal((arena as any).tilePages[11], undefined);
-    assert.equal((arena as any).nextDrawing.length, 0);
-    assert.equal((arena as any).nextMaterials.length, 0);
+    assert.equal((arena as any).drawing.length, 0);
+    assert.equal((arena as any).drawingMaterials.length, 0);
   } finally { arena.dispose(); }
 });
 

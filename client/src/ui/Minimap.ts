@@ -261,8 +261,9 @@ export class Minimap {
     const scanTopY = hasOccupiedRange && !occupiedRange
       ? -1
       : Math.min(CHUNK_SIZE_Y - 1, occupiedRange?.max ?? CHUNK_SIZE_Y - 1);
-    const blocks = chunk.blocks instanceof Uint8Array ? chunk.blocks : null;
-    const terrainColors = chunk.colors instanceof Uint32Array ? chunk.colors : null;
+    const compact = typeof chunk.blockAtIndex === 'function';
+    const blocks = !compact && chunk.blocks instanceof Uint8Array ? chunk.blocks : null;
+    const terrainColors = !compact && chunk.colors instanceof Uint32Array ? chunk.colors : null;
 
     if (scanTopY >= 0) {
       for (let lx = 0; lx < CHUNK_SIZE_X; lx++) {
@@ -270,10 +271,10 @@ export class Minimap {
           const surfaceIndex = lz * CHUNK_SIZE_X + lx;
           for (let y = scanTopY; y >= 0; y--) {
             const blockIndex = (y * CHUNK_SIZE_Z + lz) * CHUNK_SIZE_X + lx;
-            const block = blocks ? blocks[blockIndex] : chunk.getLocalBlock(lx, y, lz);
+            const block = compact ? chunk.blockAtIndex(blockIndex) : blocks ? blocks[blockIndex] : chunk.getLocalBlock(lx, y, lz);
             if (block === 0) continue;
             heights[surfaceIndex] = y;
-            colors[surfaceIndex] = terrainColors
+            colors[surfaceIndex] = compact ? chunk.colorAtIndex(blockIndex) : terrainColors
               ? terrainColors[blockIndex]
               : chunk.getLocalColor(lx, y, lz);
             break;

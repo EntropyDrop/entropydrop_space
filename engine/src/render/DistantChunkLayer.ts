@@ -23,7 +23,7 @@ export function captureDistantChunk(chunk: Chunk, micro: MicroVoxelLayer, revisi
     let start = 0, previous = -1;
     for (let y = 0; y <= maxY + 1; y++) {
       const index = Chunk.getIndex(x, y, z);
-      const color = y <= maxY && chunk.blocks[index] ? chunk.colors[index] : -1;
+      const color = y <= maxY && chunk.blockAtIndex(index) ? chunk.colorAtIndex(index) : -1;
       if (color === previous) continue;
       if (previous >= 0) solids.push([x * 8, start * 8, z * 8, 8, (y - start) * 8, 8, previous]);
       start = y;

@@ -17,21 +17,25 @@ export class GeneratedMicroPartition {
   readonly key: string;
   readonly records: Uint32Array;
   private readonly chunkOrigin: number;
-  readonly ranges = new Uint32Array(16);
+  readonly ranges: Uint32Array;
+  readonly rangeStart: number;
   size = 0;
   materialCount = 0;
   minY = Infinity;
   maxY = -Infinity;
 
-  constructor(mx: number, my: number, mz: number, chunkMx: number, chunkMz: number, records: Uint32Array) {
+  constructor(mx: number, my: number, mz: number, chunkMx: number, chunkMz: number, records: Uint32Array,
+    ranges: Uint32Array = new Uint32Array(16), rangeStart = 0) {
     this.origin = my * PLANE + mz * ROW + mx;
     this.key = `${mx / 16},${mz / 16},${my / 16}`;
     this.chunkOrigin = chunkMz * ROW + chunkMx;
     this.records = records;
+    this.ranges = ranges;
+    this.rangeStart = rangeStart;
   }
 
   addBrick(x: number, y: number, z: number, start: number, end: number, materials: number) {
-    const range = ((x & 1) + (z & 1) * 2 + (y & 1) * 4) * 2;
+    const range = this.rangeStart + ((x & 1) + (z & 1) * 2 + (y & 1) * 4) * 2;
     this.ranges[range] = start;
     this.ranges[range + 1] = end;
     this.size += (end - start) / 4;
@@ -45,7 +49,7 @@ export class GeneratedMicroPartition {
   }
 
   private localValue(x: number, y: number, z: number): number | undefined {
-    const range = ((x >> 3) + (z >> 3) * 2 + (y >> 3) * 4) * 2;
+    const range = this.rangeStart + ((x >> 3) + (z >> 3) * 2 + (y >> 3) * 4) * 2;
     const start = this.ranges[range], end = this.ranges[range + 1];
     const slot = (x & 7) + (z & 7) * 8 + (y & 7) * 64;
     if (end - start === 512 * 4) return this.records[start + slot * 4 + 3];
@@ -74,9 +78,10 @@ export class GeneratedMicroPartition {
     const records = this.records;
     for (let r = 0; r < 16; r += 2) {
       if (Boolean(r & bit) !== positive) continue;
-      const opposite = r ^ bit;
+      const opposite = neighbor.rangeStart + (r ^ bit);
       if (neighbor.ranges[opposite] === neighbor.ranges[opposite + 1]) continue;
-      for (let i = this.ranges[r]; i < this.ranges[r + 1]; i += 4) {
+      const offset = this.rangeStart + r;
+      for (let i = this.ranges[offset]; i < this.ranges[offset + 1]; i += 4) {
         if ((records[i + axis] & 15) !== edge) continue;
         const facing = neighbor.localValue((records[i] & 15) - dx * 15,
           (records[i + 1] & 15) - dy * 15, (records[i + 2] & 15) - dz * 15);
@@ -89,13 +94,13 @@ export class GeneratedMicroPartition {
   }
 
   *brickRuns(): Generator<Uint32Array> {
-    for (let r = 0; r < this.ranges.length; r += 2) {
+    for (let r = this.rangeStart; r < this.rangeStart + 16; r += 2) {
       if (this.ranges[r + 1] > this.ranges[r]) yield this.records.subarray(this.ranges[r], this.ranges[r + 1]);
     }
   }
 
   *offsets() {
-    for (let r = 0; r < this.ranges.length; r += 2) {
+    for (let r = this.rangeStart; r < this.rangeStart + 16; r += 2) {
       for (let i = this.ranges[r]; i < this.ranges[r + 1]; i += 4) yield i;
     }
   }

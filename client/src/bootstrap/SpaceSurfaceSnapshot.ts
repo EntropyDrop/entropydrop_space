@@ -2,7 +2,7 @@ import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/Surfac
 import type { SurfaceZoneDemand } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { createSurfaceDiskCache, MAX_SURFACE_MANIFEST_BYTES, type SurfaceByteCache } from './SurfaceDiskCache.ts';
 import { selectSurfaceLevels } from './SurfaceRefinement.ts';
-import { SurfaceCacheWrites } from './SurfaceCacheWrites.ts';
+import { createSurfaceCacheWrites, type SurfaceBytes } from './SurfaceCacheWrites.ts';
 import {
   SURFACE_ZONE_SCHEMA_VERSION,
   SURFACE_ZONE_SAMPLES_PER_CHUNK_AXIS,
@@ -197,6 +197,8 @@ export interface SurfaceStreamProgress {
 }
 
 export interface SurfaceStreamOptions {
+  /** Only asynchronous consumers may receive immutable voxel face ranges. */
+  streamVoxelBlobs?: boolean;
   getDataBudgetBytes?: () => number;
   overviewOnly?: boolean;
   signal?: AbortSignal;
@@ -225,7 +227,7 @@ export function createSpaceSurfaceSnapshotRemote(
   fetchImpl: typeof fetch = fetch,
   byteCache: SurfaceByteCache = createSurfaceDiskCache(),
 ): SpaceSurfaceSnapshotRemote {
-  const cacheWrites = new SurfaceCacheWrites((digest, bytes) => byteCache.put(digest, bytes));
+  const cacheWrites = createSurfaceCacheWrites(byteCache);
   const installed = new Map<string, { sourceDigest: string; sampleSize: number; revision: number }>();
   // Fine decoded data belongs to the renderer; downloaded immutable snapshots
   // survive eviction in the optional disk cache without a second JS lattice.
@@ -317,7 +319,7 @@ export function createSpaceSurfaceSnapshotRemote(
         }
       };
       let zone: SurfaceZoneSnapshot | undefined;
-      let rawForCache: Uint8Array | undefined;
+      let rawForCache: SurfaceBytes | undefined;
       let downloaded = false;
       const cachedBytes = refreshFromNetwork ? undefined
         : await trackWork('reading', () => waitForSurfaceWork(byteCache.get(level.digest).catch(() => undefined), signal));
@@ -325,7 +327,7 @@ export function createSpaceSurfaceSnapshotRemote(
         const cachedByteLength = cachedBytes.byteLength;
         try {
           const parsed = await trackWork('verifying', () => waitForSurfaceWork(
-            verifyAndParseSurfaceZoneOffThread(cachedBytes, level.digest, level.byte_length, false),
+            verifyAndParseSurfaceZoneOffThread(cachedBytes, level.digest, level.byte_length, false, options?.streamVoxelBlobs),
             signal,
           ));
           if (parsed.checksumMismatch || !parsed.zone) {
@@ -386,7 +388,7 @@ export function createSpaceSurfaceSnapshotRemote(
           });
         }).catch(error => { throw new SurfaceSnapshotUnavailableError(error); });
         const parsed = await trackWork('verifying', () => waitForSurfaceWork(
-          verifyAndParseSurfaceZoneOffThread(downloadedBytes, level.digest, level.byte_length, true),
+          verifyAndParseSurfaceZoneOffThread(downloadedBytes, level.digest, level.byte_length, true, options?.streamVoxelBlobs),
           signal,
         ));
         if (parsed.checksumMismatch || !parsed.zone) {
@@ -396,7 +398,7 @@ export function createSpaceSurfaceSnapshotRemote(
         reportProgress();
         assertZoneIdentity(parsed.zone);
         zone = parsed.zone;
-        rawForCache = parsed.rawBytes;
+        rawForCache = parsed.cacheBlob ?? parsed.rawBytes;
       }
       // Do not keep a duplicate decoded fine lattice in JS memory. The GPU
       // working set can shrink independently without losing downloaded data.

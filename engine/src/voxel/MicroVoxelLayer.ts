@@ -813,6 +813,11 @@ export class MicroVoxelLayer {
   private installGeneratedBricks(originMx: number, originMz: number, records: Uint32Array, bricks: Uint32Array,
     include: (x: number, y: number, z: number) => boolean) {
     const partitions = new Map<number, GeneratedMicroPartition>();
+    // A single chunk can contain hundreds of tiny partitions. Pack their
+    // eight [start,end) pairs into 4 KiB pages local to this publication.
+    // A detached collision partition can keep its page, never a whole pool.
+    const partitionsPerPage = 64;
+    let ranges: Uint32Array | undefined;
     let start = 0;
     for (let i = 0; i < bricks.length; i += 3) {
       const parent = bricks[i], x = parent & 15, z = (parent >> 4) & 15, y = parent >> 8;
@@ -821,8 +826,10 @@ export class MicroVoxelLayer {
         const local = (x >> 1) + (z >> 1) * 8 + (y >> 1) * 64;
         let partition = partitions.get(local);
         if (!partition) {
+          const slot = partitions.size % partitionsPerPage;
+          if (!slot) ranges = new Uint32Array(16 * Math.min(partitionsPerPage, (bricks.length - i) / 3));
           partition = new GeneratedMicroPartition(originMx + (x >> 1) * 16, (y >> 1) * 16,
-            originMz + (z >> 1) * 16, originMx, originMz, records);
+            originMz + (z >> 1) * 16, originMx, originMz, records, ranges, slot * 16);
           partitions.set(local, partition);
         }
         partition.addBrick(x, y, z, start, end, bricks[i + 2]);
@@ -1529,7 +1536,7 @@ export class MicroVoxelLayer {
       const offsetX = dx * MICRO_MESH_CHUNK_SIZE - mx % STANDARD_CHUNK_MICRO_SIZE;
       const offsetZ = dz * MICRO_MESH_CHUNK_SIZE - mz % STANDARD_CHUNK_MICRO_SIZE;
       const records = cells.records, ranges = cells.ranges;
-      for (let r = 0; r < 16; r += 2) {
+      for (let r = cells.rangeStart; r < cells.rangeStart + 16; r += 2) {
         const start = ranges[r], end = ranges[r + 1];
         if (end <= start) continue;
         // Reject entire 1 m bricks outside the one-cell halo. Within a brick

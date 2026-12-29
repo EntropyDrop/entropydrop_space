@@ -5,6 +5,7 @@ export type VoxelLodCommand =
   | { type: 'begin'; key: string; x: number; z: number; token: number; brickBounds?: Uint16Array;
       levels: { cellSize: number; length: number }[] }
   | { type: 'part'; key: string; token: number; level: number; offset: number; bytes: Uint8Array }
+  | { type: 'blobPart'; key: string; token: number; level: number; offset: number; bytes: Blob }
   | { type: 'end'; key: string; token: number }
   | { type: 'link'; key: string; x: number; z: number; token: number; brickBounds?: Uint16Array; sourceKey: string; sourceToken: number }
   | { type: 'remove'; key: string }
@@ -49,14 +50,48 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
   sliceMs = 4, prefetch = true) {
   const planner = new VoxelLodPlanner(), receiving = new Map<string, VoxelLodSource>();
   const retained = new Map<string, VoxelLodSource>();
+  // A linked zone may outlive the source key. Gate installation on the
+  // actual shared arrays so replacements cannot redirect an old read.
+  type Reads = { pending: number; error?: Error };
+  const reads = new WeakMap<VoxelLodSource['mips'], Reads>();
+  let blocked: { state: Reads; key: string } | null = null;
   const latest = new Map<string, number>();
   const jobs: (() => Generator<void | VoxelLodUpdate, void | VoxelLodStats>)[] = [];
   let active: ReturnType<(typeof jobs)[number]> | null = null, buildId = 0;
   let packet: VoxelLodUpdate[] = [], bytes = 0, waiting = false, stopped = false;
   let transfers: ArrayBuffer[] = [], canPrefetch = false;
   let completed: VoxelLodStats | null = null, timer: ReturnType<typeof setTimeout> | null = null;
+  async function readPart(source: VoxelLodSource, level: number, offset: number, bytes: Blob) {
+    let state = reads.get(source.mips);
+    if (!state) reads.set(source.mips, state = { pending: 0 });
+    state.pending++;
+    try {
+      const data = await bytes.arrayBuffer();
+      if (!stopped) source.mips[level].faces.set(new Uint8Array(data), offset);
+    } catch (error) {
+      state.error = new Error(`Voxel source read failed: ${error}`);
+    } finally {
+      if (--state.pending === 0 && blocked?.state === state) {
+        blocked = null;
+        schedule();
+      }
+    }
+  }
+  function queueInstall(source: VoxelLodSource) {
+    jobs.push(function* () {
+      if (latest.get(source.key) !== source.token) return;
+      const state = reads.get(source.mips);
+      if (state?.pending) {
+        blocked = { state, key: source.key };
+        yield;
+      }
+      if (latest.get(source.key) !== source.token) return;
+      if (state?.error) throw state.error;
+      yield* planner.install(source);
+    });
+  }
   function schedule() {
-    if (stopped || timer !== null) return;
+    if (stopped || blocked || timer !== null) return;
     if (waiting && (!canPrefetch || completed || packet.length || !active)) return;
     timer = setTimeout(run, 0);
   }
@@ -81,6 +116,7 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
         if (!active) active = jobs.shift()?.() ?? null;
         if (!active) break;
         const result = active.next();
+        if (blocked) return;
         if (result.done === true) {
           active = null;
           if (result.value) {
@@ -108,6 +144,10 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
   return {
     handle(command: VoxelLodCommand) {
       if (stopped) return;
+      // Cancel a stale install even if its underlying Blob read is slow.
+      // The queued generator checks its token before touching the planner.
+      if ((command.type === 'begin' || command.type === 'link' || command.type === 'remove')
+        && blocked?.key === command.key) blocked = null;
       switch (command.type) {
         case 'begin':
           latest.set(command.key, command.token);
@@ -119,14 +159,17 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
           if (source?.token === command.token) source.mips[command.level].faces.set(command.bytes, command.offset);
           break;
         }
+        case 'blobPart': {
+          const source = receiving.get(command.key);
+          if (source?.token === command.token) void readPart(source, command.level, command.offset, command.bytes);
+          break;
+        }
         case 'end': {
           const source = receiving.get(command.key);
           if (source?.token === command.token) {
             receiving.delete(command.key);
             retained.set(command.key, source);
-            jobs.push(function* () {
-              if (latest.get(source.key) === source.token) yield* planner.install(source);
-            });
+            queueInstall(source);
           }
           break;
         }
@@ -139,9 +182,7 @@ export function createVoxelLodService(post: (response: VoxelLodResponse, transfe
             brickBounds: command.brickBounds, mips: original.mips };
           receiving.delete(command.key);
           latest.set(source.key, source.token); retained.set(source.key, source);
-          jobs.push(function* () {
-            if (latest.get(source.key) === source.token) yield* planner.install(source);
-          });
+          queueInstall(source);
           break;
         }
         case 'remove':

@@ -3,7 +3,7 @@ import { TERRAIN_FADE_MS } from './TerrainHandoff.ts';
 import { alignedInstanceAttribute } from './NodeMaterials.ts';
 
 type Mesh = THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardNodeMaterial>;
-type Slot = { top: Mesh; side: Mesh; coverage: THREE.Vector2; lastUsed: number };
+type Slot = { top: Mesh; side?: Mesh; coverage: THREE.Vector2; lastUsed: number };
 function releaseResources(mesh: Mesh) {
   const release = mesh.geometry.userData.releaseResources;
   delete mesh.geometry.userData.releaseResources;
@@ -82,27 +82,34 @@ export class SurfaceBatch {
   private readonly key: string;
   private readonly make: (side: boolean, coverage: THREE.Vector2) => Mesh;
   private readonly fadeMs: number;
+  private readonly layout: 'heightfield' | 'voxel';
 
   constructor(root: THREE.Object3D, key: string, bounds: THREE.Sphere,
-    make: (side: boolean, coverage: THREE.Vector2) => Mesh, fadeMs = TERRAIN_FADE_MS) {
+    make: (side: boolean, coverage: THREE.Vector2) => Mesh, fadeMs = TERRAIN_FADE_MS,
+    layout: 'heightfield' | 'voxel' = 'heightfield') {
     this.root = root; this.key = key; this.bounds = bounds.clone(); this.make = make;
+    this.layout = layout;
     this.fadeMs = Math.max(1, fadeMs);
     this.current = this.allocate();
   }
 
   get top() { return this.current.top; }
-  get side() { return this.current.side; }
+  get side() { return this.ensureSide(this.current); }
   get transitioning() { return this.previous !== null; }
   /** Idle owners can skip scans until a fade or delayed buffer cleanup is due. */
   get nextUpdateTime() { return this.previous ? 0 : this.nextCleanupAt; }
 
   /** Includes the outgoing generation while its coverage is fading. */
   forEachActiveMesh(visit: (mesh: Mesh) => void) {
-    visit(this.current.top); visit(this.current.side);
-    if (this.previous) { visit(this.previous.top); visit(this.previous.side); }
+    visit(this.current.top);
+    if (this.current.side) visit(this.current.side);
+    if (this.previous) {
+      visit(this.previous.top);
+      if (this.previous.side) visit(this.previous.side);
+    }
   }
   forEachMesh(visit: (mesh: Mesh) => void) {
-    for (const slot of this.slots) { visit(slot.top); visit(slot.side); }
+    for (const slot of this.slots) { visit(slot.top); if (slot.side) visit(slot.side); }
   }
 
   /** Worker output is already packed, immutable and revision-checked by its
@@ -111,8 +118,21 @@ export class SurfaceBatch {
   submitPrepared(attributes: Record<string, THREE.InstancedBufferAttribute>, count: number,
     animate: boolean, now = performance.now(), metadata: Record<string, unknown> = {}, fadeFromEmpty = false) {
     if (this.previous || this.pending) return false;
-    let target = this.slots.find(slot => slot !== this.current);
-    if (!target) target = this.allocate();
+    // The initial voxel slot is empty and has never been submitted. Keep
+    // a distinct outgoing slot when fading from a sibling tile's coverage.
+    let target = this.layout === 'voxel' && this.slots.length === 1
+      && !this.current.top.geometry.instanceCount && !this.current.side?.geometry.instanceCount
+      && !(animate && fadeFromEmpty) ? this.current : this.slots.find(slot => slot !== this.current);
+    if (target === this.current) {
+      // The first publication normally occupies the second slot. Keep that
+      // order even if its unused partner won't be allocated until a later fade.
+      target.top.userData.voxelSourceOrder = target.top.id + 0.5;
+    } else if (!target) {
+      target = this.allocate();
+      if (this.current.top.userData.voxelSourceOrder !== undefined) {
+        target.top.userData.voxelSourceOrder = this.current.top.id;
+      }
+    }
     releaseResources(target.top);
     target.top.geometry.dispose();
     for (const [name, attribute] of Object.entries(target.top.geometry.attributes)) {
@@ -121,7 +141,7 @@ export class SurfaceBatch {
     for (const [name, attribute] of Object.entries(attributes)) target.top.geometry.setAttribute(name, attribute);
     target.top.geometry.instanceCount = count;
     target.top.geometry.userData = metadata;
-    target.side.geometry.instanceCount = 0;
+    if (target.side) target.side.geometry.instanceCount = 0;
     target.lastUsed = now;
     this.activate(target, animate, now, fadeFromEmpty);
     return true;
@@ -129,16 +149,27 @@ export class SurfaceBatch {
 
   private allocate() {
     const coverage = new THREE.Vector2(0, 1);
-    const slot = { top: this.make(false, coverage), side: this.make(true, coverage), coverage, lastUsed: 0 };
-    slot.top.userData.terrainCoverage = slot.side.userData.terrainCoverage = coverage;
+    const slot: Slot = { top: this.make(false, coverage), coverage, lastUsed: 0 };
+    slot.top.userData.terrainCoverage = coverage;
+    // Voxel faces already contain all six directions. A separate side
+    // geometry is only needed for heightfields or explicit inspection.
+    if (this.layout === 'heightfield') this.ensureSide(slot);
     this.slots.push(slot);
     return slot;
+  }
+
+  private ensureSide(slot: Slot) {
+    if (!slot.side) {
+      slot.side = this.make(true, slot.coverage);
+      slot.side.userData.terrainCoverage = slot.coverage;
+    }
+    return slot.side;
   }
 
   submit(top: Mesh, topStart: number, topCount: number, side: Mesh, sideStart: number,
     sideCount: number, animate: boolean, now = performance.now()) {
     const same = (slot: Slot) => matches(slot.top, top, topStart, topCount)
-      && matches(slot.side, side, sideStart, sideCount);
+      && (slot.side ? matches(slot.side, side, sideStart, sideCount) : sideCount === 0);
     if (same(this.pending ?? this.current)) return false;
     if (same(this.current)) {
       if (this.pending) this.nextCleanupAt = Math.min(this.nextCleanupAt, this.pending.lastUsed + 5000);
@@ -148,7 +179,7 @@ export class SurfaceBatch {
     if (!target) target = this.allocate();
     target.lastUsed = now;
     copy(target.top, top, topStart, topCount);
-    copy(target.side, side, sideStart, sideCount);
+    if (sideCount || target.side) copy(this.ensureSide(target), side, sideStart, sideCount);
     if (this.previous) this.pending = target;
     else this.activate(target, animate, now);
     return true;
@@ -162,25 +193,33 @@ export class SurfaceBatch {
     // Volumetric batches have no side mesh; omit empty objects from Three's
     // per-frame scene traversal instead of only marking them invisible.
     if (next.top.geometry.instanceCount) this.root.add(next.top);
-    if (next.side.geometry.instanceCount) this.root.add(next.side);
+    if (next.side?.geometry.instanceCount) this.root.add(next.side);
     next.top.name = `DistantSurface:${this.key}:tops`;
-    next.side.name = `DistantSurface:${this.key}:sides`;
+    if (next.side) next.side.name = `DistantSurface:${this.key}:sides`;
     // During a whole-tile to column transition the old coverage can belong
     // to a sibling batch. All columns must use the same dither interval.
-    if (animate && (fadeFromEmpty || old.top.geometry.instanceCount || old.side.geometry.instanceCount)) {
+    if (old !== next && animate && (fadeFromEmpty || old.top.geometry.instanceCount || old.side?.geometry.instanceCount)) {
       this.previous = old;
       this.startedAt = now;
       next.coverage.set(0, 0);
       old.top.name = `DistantSurface:${this.key}:previous-tops`;
-      old.side.name = `DistantSurface:${this.key}:previous-sides`;
+      if (old.side) old.side.name = `DistantSurface:${this.key}:previous-sides`;
     } else {
-      this.root.remove(old.top, old.side);
-      releaseResources(old.top); releaseResources(old.side);
+      if (old !== next) this.retire(old);
       next.coverage.set(0, 1);
-      this.nextCleanupAt = Math.min(this.nextCleanupAt, old.lastUsed + 5000);
     }
     this.visibilityDirty = true;
     this.setVisible(this.visible);
+  }
+
+  private retire(slot: Slot) {
+    this.root.remove(slot.top);
+    releaseResources(slot.top);
+    if (slot.side) {
+      this.root.remove(slot.side);
+      releaseResources(slot.side);
+    }
+    this.nextCleanupAt = Math.min(this.nextCleanupAt, slot.lastUsed + 5000);
   }
 
   advance(now = performance.now()) {
@@ -192,9 +231,7 @@ export class SurfaceBatch {
     this.current.coverage.set(0, t);
     this.previous.coverage.set(t, 1);
     if (linear < 1) return;
-    this.root.remove(this.previous.top, this.previous.side);
-    releaseResources(this.previous.top); releaseResources(this.previous.side);
-    this.nextCleanupAt = Math.min(this.nextCleanupAt, this.previous.lastUsed + 5000);
+    this.retire(this.previous);
     this.previous = null;
     if (this.pending) this.activate(this.pending, this.visible, now);
   }
@@ -208,7 +245,7 @@ export class SurfaceBatch {
         continue;
       }
       for (const mesh of [slot.top, slot.side]) {
-        if (!mesh.geometry.instanceCount) continue;
+        if (!mesh?.geometry.instanceCount) continue;
         releaseResources(mesh);
         mesh.geometry.dispose();
         for (const [name, attribute] of Object.entries(mesh.geometry.attributes)) {
@@ -226,12 +263,13 @@ export class SurfaceBatch {
     this.visibilityDirty = false;
     for (const slot of [this.current, this.previous]) if (slot) {
       slot.top.visible = visible && slot.top.geometry.instanceCount > 0;
-      slot.side.visible = visible && slot.side.geometry.instanceCount > 0;
+      if (slot.side) slot.side.visible = visible && slot.side.geometry.instanceCount > 0;
     }
   }
 
   dispose() {
     for (const slot of this.slots) for (const mesh of [slot.top, slot.side]) {
+      if (!mesh) continue;
       this.root.remove(mesh);
       releaseResources(mesh);
       mesh.geometry.dispose();

@@ -1,3 +1,4 @@
+import type { SpaceStorageNamespace } from './SpaceStorageNamespace.ts';
 import type { SurfaceZoneSnapshot } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { sha256Hex } from './NetworkSafety.ts';
 import { readSurfaceBytes, surfaceByteLength, type SurfaceBytes } from './SurfaceCacheWrites.ts';
@@ -82,19 +83,25 @@ function transferableBuffer(bytes: Uint8Array): Transferable[] {
     : [];
 }
 
-/** Encode a cache row in the worker when available (no caller buffer detachment). */
-export async function encodeSurfaceCacheRecordOffThread(
+/** Keep compressed buffers in the worker through IndexedDB commit. A row
+ * is returned only when the page still needs to perform the write. */
+export async function prepareSurfaceCacheWrite(
   digest: string,
   bytes: SurfaceBytes,
-): Promise<SurfaceCacheRecord> {
+  namespace: SpaceStorageNamespace,
+  budget: number,
+): Promise<SurfaceCacheRecord | undefined> {
   if (surfaceByteLength(bytes) < 1024 || typeof CompressionStream !== 'function'
     || typeof DecompressionStream !== 'function') {
     return { digest, bytes: await readSurfaceBytes(bytes), encodingVersion: 1 };
   }
-  const request = callWorker<{ row: SurfaceCacheRecord }>({ op: 'encodeCache', digest, bytes });
+  const request = callWorker<{ stored: true } | { row: SurfaceCacheRecord }>({
+    op: 'encodeCache', digest, bytes, namespace, budget,
+  });
   if (!request) return encodeSurfaceCacheRecord(digest, bytes);
   try {
-    return (await request).row;
+    const result = await request;
+    return 'row' in result ? result.row : undefined;
   } catch {
     return encodeSurfaceCacheRecord(digest, bytes);
   }
@@ -119,6 +126,25 @@ export interface VerifiedSurfaceZoneResult {
   checksumMismatch: boolean;
   zone?: SurfaceZoneSnapshot;
   rawBytes?: Uint8Array;
+  cacheBlob?: Blob;
+}
+
+/** Read, decompress and parse a local level in one worker turn. Missing
+ * storage, older rows and worker loss retry through the normal byte reader. */
+export async function readLocalZoneOffThread(
+  namespace: SpaceStorageNamespace,
+  digest: string,
+  expectedLength: number,
+): Promise<SurfaceZoneSnapshot | undefined> {
+  const request = callWorker<{ zone?: SurfaceZoneSnapshot }>({
+    op: 'readLocal', namespace, digest, expectedLength,
+  });
+  if (!request) return;
+  try {
+    return (await request).zone;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Share a fresh bake's Blob with the cache writer and expand it only inside
@@ -145,6 +171,7 @@ export async function verifyAndParseSurfaceZoneOffThread(
   expectedDigest: string,
   expectedLength: number,
   keepRawBytes: boolean,
+  streamVoxelBlobs = false,
 ): Promise<VerifiedSurfaceZoneResult> {
   // Only transfer complete buffers. Copy views into pooled storage before
   // posting so other consumers keep their data and unused capacity stays put.
@@ -158,6 +185,7 @@ export async function verifyAndParseSurfaceZoneOffThread(
     expectedDigest,
     expectedLength,
     keepRawBytes,
+    streamVoxelBlobs,
   }, transfer);
   if (request) return request;
   const bytes = assembleSurfaceBytes(payload, expectedLength);

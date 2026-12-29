@@ -13,6 +13,13 @@ export async function readSurfaceBytes(bytes: SurfaceBytes) {
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(await bytes.arrayBuffer());
 }
 
+export function createSurfaceCacheWrites(cache: Pick<import('./SurfaceDiskCache.ts').SurfaceByteCache, 'put' | 'putBlob'>) {
+  return new SurfaceCacheWrites<SurfaceBytes>(async (digest, bytes) => {
+    if (!(bytes instanceof Uint8Array) && cache.putBlob) return cache.putBlob(digest, bytes);
+    return cache.put(digest, await readSurfaceBytes(bytes));
+  });
+}
+
 export class SurfaceCacheWrites<T extends SurfaceBytes = Uint8Array> {
   private readonly pending = new Map<string, Promise<void>>();
   private tail = Promise.resolve();

@@ -360,24 +360,35 @@ export class LowPolyMesher {
 
   /** Three sorts even meshes with custom frustum culling. Do the two vertex
    * scans here so a whole incoming strip never computes bounds on first draw. */
-  buildStreamedChunkMeshData(chunk: Chunk): ChunkMeshData {
+  buildStreamedChunkMeshData(chunk: Chunk, recycled?: ArrayBuffer): ChunkMeshData {
     const data = this.buildChunkMeshData(chunk);
-    if (data.positions?.length) {
-      // Transferred buffers move between threads without a copy. Expand the
-      // compact kernel output here, before Three uploads the incoming strip.
-      if (!(data.positions instanceof Float32Array)) data.positions = new Float32Array(data.positions);
-      if (data.normals) {
-        const packed = data.normals;
-        const padded = new Int8Array(packed.length / 3 * 4);
-        for (let i = 0, dest = 0; i < packed.length; i += 3, dest += 4) {
-          padded[dest] = packed[i]; padded[dest + 1] = packed[i + 1]; padded[dest + 2] = packed[i + 2];
-        }
-        data.normals = padded;
-        data.normalItemSize = 4;
+    if (data.positions?.length && data.indices && data.normals && data.colors) {
+      // One transferable allocation for all four WebGPU-ready views. A
+      // retired mesh can have a different number of quads. Keep the views
+      // tight, including the index count used by Three's draw and sort.
+      const vertices = data.positions.length / 3;
+      const bytes = vertices * 20 + data.indices.length * 4;
+      const buffer = recycled && recycled.byteLength >= bytes && recycled.byteLength <= bytes * 1.125
+        ? recycled : new ArrayBuffer(bytes);
+      const positions = new Float32Array(buffer, 0, data.positions.length);
+      const normals = new Int8Array(buffer, vertices * 12, vertices * 4);
+      const colors = new Uint8Array(buffer, vertices * 16, vertices * 4);
+      const indices = new Uint32Array(buffer, vertices * 20, data.indices.length);
+      positions.set(data.positions);
+      const packed = data.normals;
+      for (let i = 0, dest = 0; i < packed.length; i += 3, dest += 4) {
+        normals[dest] = packed[i]; normals[dest + 1] = packed[i + 1];
+        normals[dest + 2] = packed[i + 2]; normals[dest + 3] = 0;
       }
+      colors.set(data.colors);
       // r183 widens 16-bit indices at first upload. The mesher emits only
       // triangles and switches to 32 bits before vertex 65535 is reachable.
-      if (data.indices instanceof Uint16Array) data.indices = new Uint32Array(data.indices);
+      indices.set(data.indices);
+      data.positions = positions;
+      data.normals = normals;
+      data.normalItemSize = 4;
+      data.colors = colors;
+      data.indices = indices;
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
       geometry.computeBoundingSphere();

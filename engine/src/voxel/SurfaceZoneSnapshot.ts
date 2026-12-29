@@ -17,6 +17,9 @@ export interface SurfaceZoneSnapshot {
   detailChunks?: DistantChunkSnapshot[];
   /** v7: closed 3D surface meshes at every available voxel resolution. */
   voxelMips?: VoxelSurfaceMip[];
+  /** Worker-decoded local VXL7 levels. Immutable byte ranges can be
+   * replayed after a worker restart without keeping face arrays on the page. */
+  voxelBlobMips?: { cellSize: number; faces: Blob }[];
   /** Optional derived data prepared by the decoder. Never serialized in EDSZ. */
   voxelSummary?: { low: number; high: number; bounds?: Uint16Array };
 }

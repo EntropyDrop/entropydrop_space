@@ -29,11 +29,17 @@ export const VOXEL_GPU_BYTES_PER_FACE = 32;
 export const VOXEL_RESIDENT_BYTES_PER_FACE = 48;
 export const voxelFaceBudget = (mib: number) => Math.floor(mib * 1024 * 1024 / VOXEL_RESIDENT_BYTES_PER_FACE);
 
+// The fallback quad never changes. Share only its CPU arrays. Each
+// geometry still owns its GPU attributes and can dispose them independently.
+const quadPositions = new Float32Array([0,0,0, 1,0,0, 1,1,0, 0,1,0]);
+const quadNormals = new Float32Array([0,1,0, 0,1,0, 0,1,0, 0,1,0]);
+const quadIndices = new Uint16Array([0,1,2,0,2,3]);
 function geometry() {
   const result = new THREE.InstancedBufferGeometry();
-  result.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 1,0,0, 1,1,0, 0,1,0], 3));
-  result.setAttribute('normal', new THREE.Float32BufferAttribute([0,1,0, 0,1,0, 0,1,0, 0,1,0], 3));
-  result.setIndex([0,1,2,0,2,3]); result.instanceCount = 0;
+  result.setAttribute('position', new THREE.BufferAttribute(quadPositions, 3));
+  result.setAttribute('normal', new THREE.BufferAttribute(quadNormals, 3));
+  result.setIndex(new THREE.BufferAttribute(quadIndices, 1));
+  result.instanceCount = 0;
   return result;
 }
 const opaqueMaterials = new WeakMap<THREE.DataTexture, THREE.MeshStandardNodeMaterial>();
@@ -142,8 +148,13 @@ const material = createVoxelSurfaceMaterial;
 export const VOXEL_PUBLICATION_BUDGET_MS = 1.25;
 export const VOXEL_PUBLICATION_BUDGET_BYTES = 1024 * 1024;
 const SOURCE_PART_BYTES = 256 * 1024;
+const SOURCE_BUDGET_BYTES = 512 * 1024;
+type SourceMips = VoxelSurfaceMip[] | NonNullable<SurfaceZoneSnapshot['voxelBlobMips']>;
+function faceBytes(mip: SourceMips[number]) {
+  return mip.faces instanceof Uint8Array ? mip.faces.byteLength : mip.faces.size;
+}
 type VoxelSource = Pick<SurfaceZoneSnapshot, 'zoneX' | 'zoneZ' | 'seed' | 'terrainGeneratorVersion'
-  | 'sourceTerrainRevision' | 'voxelMips'>;
+  | 'sourceTerrainRevision'> & { voxelMips: SourceMips };
 type RenderZone = { snapshot: VoxelSource; brickBounds?: Uint16Array; token: number; readyMask: number; splitMask: number; batches: Map<number, SurfaceBatch> };
 type SourceUpload = { zone: RenderZone; level: number; offset: number; started: boolean };
 type DrawState = { tight: THREE.Sphere; flatBounds: readonly number[]; looseFlatBounds: readonly number[];
@@ -185,7 +196,7 @@ export class DistantVoxelLayer {
   private readonly view: VoxelLodView = { camera: [0, 0, 0], focal: 720, area: 16,
     distance: 32768, faceBudget: MAX_VOXEL_LOD_FACES, hasView: false, projection: getWorldProjection() };
   private readonly uploads = new Map<string, SourceUpload>();
-  private readonly sharedSources = new Map<VoxelSurfaceMip[], { key: string; token: number }>();
+  private readonly sharedSources = new Map<SourceMips, { key: string; token: number }>();
   private packet: { id: number; tiles: (VoxelLodUpdate | null)[]; deferred?: boolean } | null = null;
   private readonly synchronous: boolean;
   private readonly planner: VoxelLodPlanner | null;
@@ -482,17 +493,19 @@ export class DistantVoxelLayer {
   install(snapshot: SurfaceZoneSnapshot, brickBounds = snapshot.voxelSummary?.bounds) {
     const key = `${snapshot.zoneX},${snapshot.zoneZ}`, previous = this.zones.get(key);
     if (previous && snapshot.sourceTerrainRevision < previous.snapshot.sourceTerrainRevision) return;
+    const voxelMips = snapshot.voxelMips ?? snapshot.voxelBlobMips;
+    if (!voxelMips || (this.planner && !snapshot.voxelMips)) throw Error('Invalid synchronous voxel source');
     const old = previous?.snapshot, oldBounds = previous?.brickBounds;
     if (old && old.sourceTerrainRevision === snapshot.sourceTerrainRevision && old.seed === snapshot.seed
       && old.terrainGeneratorVersion === snapshot.terrainGeneratorVersion
-      && old.voxelMips?.length === snapshot.voxelMips?.length
-      && old.voxelMips!.every((mip, i) => mip.cellSize === snapshot.voxelMips![i].cellSize
-        && mip.faces === snapshot.voxelMips![i].faces)
+      && old.voxelMips.length === voxelMips.length
+      && old.voxelMips.every((mip, i) => mip.cellSize === voxelMips[i].cellSize
+        && mip.faces === voxelMips[i].faces)
       && (oldBounds === brickBounds || (oldBounds && brickBounds && oldBounds.length === brickBounds.length
         && oldBounds.every((value, i) => value === brickBounds[i])))) return;
     // Retain the immutable face levels and compact bounds. Release decoded
     // height/colour arrays and any authored chunk snapshots.
-    const { zoneX, zoneZ, seed, terrainGeneratorVersion, sourceTerrainRevision, voxelMips } = snapshot;
+    const { zoneX, zoneZ, seed, terrainGeneratorVersion, sourceTerrainRevision } = snapshot;
     const zone: RenderZone = { snapshot: { zoneX, zoneZ, seed, terrainGeneratorVersion, sourceTerrainRevision, voxelMips },
       brickBounds, token: ++this.nextToken,
       readyMask: previous?.readyMask ?? 0, splitMask: previous?.splitMask ?? 0, batches: previous?.batches ?? new Map() };
@@ -630,7 +643,7 @@ export class DistantVoxelLayer {
             const mesh = this.make(coverage, origin, mode);
             mesh.userData.voxelTile = tileIndex;
             return mesh;
-          }, 200);
+          }, 200, 'voxel');
         this.drawStates.set(batch, { tight: bounds, flatBounds: tile.flatBounds,
           looseFlatBounds: [x, x + 128, z, z + 128], tileIndex, maskVersion: -1,
           transitioning: false, inView: true, handoffMode: mode, projection: update.projection ?? 'torus' });
@@ -756,7 +769,7 @@ export class DistantVoxelLayer {
     // Keep both backing storage and the synchronous copy bounded. Posting a
     // subarray would also clone the rest of its (possibly multi-MiB) buffer.
     while (this.uploads.size && performance.now() < deadline
-      && sourceBytes < 512 * 1024 && sourceBytes + publicationBytes < VOXEL_PUBLICATION_BUDGET_BYTES) {
+      && sourceBytes < SOURCE_BUDGET_BYTES && sourceBytes + publicationBytes < VOXEL_PUBLICATION_BUDGET_BYTES) {
       const [key, upload] = this.uploads.entries().next().value!;
       const { snapshot, token } = upload.zone, mips = snapshot.voxelMips!;
       if (!upload.started) {
@@ -764,7 +777,8 @@ export class DistantVoxelLayer {
         // each individual snapshot even when the coarse faces are identical.
         const { brickBounds } = upload.zone;
         const bytes = brickBounds?.byteLength ?? 0;
-        if (sourceBytes + publicationBytes + bytes > VOXEL_PUBLICATION_BUDGET_BYTES) break;
+        if (sourceBytes + publicationBytes + bytes > VOXEL_PUBLICATION_BUDGET_BYTES
+          || (sourceBytes > 0 && sourceBytes + bytes > SOURCE_BUDGET_BYTES)) break;
         sourceBytes += bytes;
         const shared = this.sharedSources.get(mips);
         if (shared) {
@@ -774,20 +788,25 @@ export class DistantVoxelLayer {
           this.hasWorkerSources = true; this.dirty = true; continue;
         }
         port.postMessage({ type: 'begin', key, x: snapshot.zoneX, z: snapshot.zoneZ, token, brickBounds,
-          levels: mips.map(mip => ({ cellSize: mip.cellSize, length: mip.faces.length })) });
+          levels: mips.map(mip => ({ cellSize: mip.cellSize, length: faceBytes(mip) })) });
         upload.started = true;
-        if (sourceBytes + publicationBytes === VOXEL_PUBLICATION_BUDGET_BYTES) break;
+        if (sourceBytes >= SOURCE_BUDGET_BYTES || sourceBytes + publicationBytes === VOXEL_PUBLICATION_BUDGET_BYTES) break;
       }
       if (upload.level >= mips.length) {
         port.postMessage({ type: 'end', key, token }); this.uploads.delete(key);
         this.sharedSources.set(mips, { key, token });
         this.hasWorkerSources = true; this.dirty = true; continue;
       }
-      const mip = mips[upload.level];
-      const count = Math.min(SOURCE_PART_BYTES, mip.faces.length - upload.offset,
+      const mip = mips[upload.level], length = faceBytes(mip);
+      const count = Math.min(SOURCE_PART_BYTES, length - upload.offset, SOURCE_BUDGET_BYTES - sourceBytes,
         VOXEL_PUBLICATION_BUDGET_BYTES - sourceBytes - publicationBytes);
       const offset = upload.offset;
-      if (port.copiesSourceParts && count === SOURCE_PART_BYTES) {
+      if (!(mip.faces instanceof Uint8Array)) {
+        // Deliver the same bounded byte ranges without materializing an
+        // ArrayBuffer on the render thread. Keep the original for retries.
+        const bytes = count === length ? mip.faces : mip.faces.slice(offset, offset + count);
+        if (count) port.postMessage({ type: 'blobPart', key, token, level: upload.level, offset, bytes });
+      } else if (port.copiesSourceParts && count === SOURCE_PART_BYTES) {
         const bytes = this.sourceScratch ??= new Uint8Array(SOURCE_PART_BYTES);
         bytes.set(mip.faces.subarray(offset, offset + count));
         port.postMessage({ type: 'part', key, token, level: upload.level, offset, bytes });
@@ -799,7 +818,7 @@ export class DistantVoxelLayer {
       }
       // A real worker detaches bytes during postMessage; retain the pre-transfer count.
       sourceBytes += count; upload.offset += count;
-      if (upload.offset === mip.faces.length) { upload.level++; upload.offset = 0; }
+      if (upload.offset === length) { upload.level++; upload.offset = 0; }
     }
     if (!this.busy && this.hasWorkerSources && this.dirty) {
       this.busy = true; this.dirty = false;

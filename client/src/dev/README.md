@@ -334,6 +334,9 @@ The [chunk crossing report](../../docs/reports/performance-chunk-crossings-2026-
 also covers runs with controller input and cold offline saves.
 The [GC and neighbor mesh report](../../docs/reports/performance-chunk-gc-2026-12-28.md)
 compares the same terrain before and after the streaming changes.
+The [Ultra major GC report](../../docs/reports/performance-major-gc-2026-12-28.md)
+measures main-thread pauses during repeated flights and cold offline starts,
+then checks retained memory, collision data and distant geometry separately.
 
 ## WebGPU bottleneck investigation (2026-10-03)
 
