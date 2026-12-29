@@ -2,8 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { benchmarkElementVisible, assertGpuBenchmarkEnvironment } from '../src/dev/GpuBenchmarkEnvironment.ts';
 import { sceneReplayRoles } from '../src/dev/GpuSceneReplay.ts';
-import { routePose, summarizeCrossings } from '../src/dev/TurnPerformanceBenchmark.ts';
-import { summarizeCadence, summarizeGC } from '../tools/benchmark-gc.ts';
+import { queueCompletionProbe, routePose, summarizeCrossings } from '../src/dev/TurnPerformanceBenchmark.ts';
+import { motionTraceEvent, summarizeCadence, summarizeGC } from '../tools/benchmark-gc.ts';
+
+test('queue completion stays with the submitted callback and waits for the last notification', async () => {
+  const release: (() => void)[] = [];
+  let clock = 0;
+  const probe = queueCompletionProbe({
+    onSubmittedWorkDone: () => new Promise<void>(resolve => release.push(resolve)),
+  }, () => clock);
+  const samples: Record<string, number>[] = [{ cpu: 4 }, { cpu: 3 }, { cpu: 2 }];
+  probe.record(0);
+  probe.record(10);
+  probe.record(20);
+  assert.equal(release.length, 3);
+  const done = probe.finish(samples);
+  clock = 25;
+  release[1](); await Promise.resolve();
+  clock = 26;
+  release[0](); await Promise.resolve();
+  clock = 45;
+  release[2]();
+  const results = await done;
+  assert.deepEqual(samples.map(s => s.completionMs), [26, 15, 25]);
+  assert.equal(results.count, 3);
+  assert.equal(results.over60Hz, 2);
+  assert.equal(results.over25ms, 1);
+});
+
+test('queue completion rejects missing, impossible and failed measurements', async () => {
+  const probe = queueCompletionProbe({ onSubmittedWorkDone: async () => {} }, () => 10);
+  await assert.rejects(probe.finish([{ cpu: 2 }]), /do not match/);
+  probe.record(9);
+  await assert.rejects(probe.finish([{ cpu: 2 }]), /do not match/);
+  await assert.rejects(probe.finish([{}]), /do not match/);
+  const failed = queueCompletionProbe({ onSubmittedWorkDone: async () => { throw Error('Device lost'); } });
+  failed.record(0);
+  await assert.rejects(failed.finish([{ cpu: 1 }]), /completion failed/);
+});
 
 test('motion diagnostics distinguish a cadence change from isolated long gaps at either rate', () => {
   const samples = Array.from({ length: 161 }, (_, i) => ({ gap: i <= 80 ? 16.6 : 33.3, gcMs: 0 }));
@@ -35,6 +71,54 @@ test('motion GC diagnostics match pauses to the next gap and exclude workers, wa
   assert.throws(() => summarizeGC(events.filter(e => e.ts !== 0), samples), /markers/);
   assert.deepEqual(summarizeGC([mark(0), mark(10)], samples.slice(0, 2)).major,
     { count: 0, totalMs: 0, p95Ms: 0, maxMs: 0 });
+});
+
+test('trace spans are clipped, split at frame starts and counted only once when nested', () => {
+  const mark = (ts: number) => ({ ts, pid: 3, tid: 5, name: 'space-benchmark-frame' });
+  const span = (name: string, ts: number, dur: number) => ({ ...mark(ts), name, ph: 'X', dur });
+  const samples = [0, 10, 10, 10].map(gap => ({ gap, gcMs: 0, taskMs: 0, gcActivityMs: 0 }));
+  const report = summarizeGC([
+    mark(0), mark(10000), mark(20000), mark(30000), span('task', -1500, 31500),
+    span('MajorGC', -1000, 3000), span('MinorGC', 9000, 3000), span('gc-scope', 9500, 5000),
+    span('gc-task', 11000, 5000), span('task', 13000, 2000), span('MajorGC', 29000, 12000),
+  ], samples, true);
+  assert.deepEqual(samples.slice(1).map(s => s.gcMs), [3, 2, 1]);
+  assert.deepEqual(samples.slice(1).map(s => s.gcActivityMs), [3, 6, 1]);
+  assert.deepEqual(samples.slice(1).map(s => s.taskMs), [10, 10, 10]);
+  assert.equal(report.major.totalMs, 3);
+  assert.equal(report.withoutGCActivity?.intervals, 0);
+  assert.equal(report.withoutGCActivity?.longest, null);
+});
+
+test('task diagnostics apply the local refresh threshold before filtering out GC activity', () => {
+  const samples = Array.from({ length: 161 }, (_, i) => ({ gap: i <= 80 ? 8.3 : 16.6, gcMs: 0, gcActivityMs: 0 }));
+  samples[2].gap = samples[5].gap = samples[126].gap = 18;
+  samples[5].gcActivityMs = .1;
+  samples[99].gap = 29;
+  samples[99].gcActivityMs = samples[99].gcMs = 2;
+  assert.deepEqual(summarizeCadence(samples), {
+    intervals: 160, blockMedianMs: [8.3, 16.6], longGaps: 3, longGapsWithGC: 1, longGapsWithoutGCActivity: 1,
+  });
+  assert.equal(motionTraceEvent('RunTask', 'v8::internal::Heap::StartIncrementalMarking'), 'gc-task');
+  assert.equal(motionTraceEvent('Memory.GC.CollectGarbage'), 'gc-scope');
+});
+
+test('task trace excludes native sweeping and associates the preceding callback with a long gap', () => {
+  const mark = (ts: number) => ({ ts, pid: 3, tid: 5, name: 'space-benchmark-frame' });
+  const task = (ts: number, dur: number, source?: string) => ({
+    ...mark(ts), name: motionTraceEvent('ThreadControllerImpl::RunTask', source)!, ph: 'X', dur,
+  });
+  const samples = [{ gap: 0, cpu: 20 }, { gap: 40, cpu: 4 }, { gap: 31, cpu: 29 }, { gap: 30, cpu: 45 }];
+  const events = [mark(0), mark(40000), mark(71000), mark(101000),
+    task(0, 30000, 'cppgc::internal::Sweeper::IncrementalSweepTask::Post'),
+    task(40000, 7500), { ...task(43000, 1000, 'v8::internal::MinorGCJob::TryScheduleTask()'), tid: 9 },
+    task(71000, 29500), { ...mark(75000), name: motionTraceEvent('V8.GCIncrementalMarking')!, ph: 'X', dur: 10 }];
+  assert.deepEqual(summarizeGC(events, samples, true).withoutGCActivity, {
+    intervals: 1, over25ms: 1, gapMs: { p99: 31, p999: 31, max: 31 },
+    callbackMs: { p99: 4, p999: 4, max: 4 }, longest: { startIndex: 1, taskMs: 7.5, callbackMs: 4 },
+  });
+  const markers = events.filter(e => e.name === 'space-benchmark-frame');
+  assert.throws(() => summarizeGC(markers, samples, true), /No main-thread tasks/);
 });
 
 test('the turn route alternates rapid yaw with 45 frames of exact stillness', () => {

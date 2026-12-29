@@ -5,10 +5,33 @@ import type { TerrainPrefetchDraw } from './TerrainHandoff.ts';
 export type TerrainPrefetch = {
   cameraId?: number;
   masked: Map<THREE.Object3D, TerrainPrefetchDraw>;
-  opaque: Map<THREE.Object3D, TerrainPrefetchDraw>;
+  nextOpaque?: [root: THREE.Object3D, draw: TerrainPrefetchDraw];
 };
 
-type Region = { key: string; group: StaticTerrainGroup; members: number };
+/** A nearby caster can enter or leave the shadow pass while remaining
+ * outside one camera's color list. Keep Three's version correct for every
+ * other view, including a preview that has not drawn for several frames. */
+class NearTerrainGroup extends StaticTerrainGroup {
+  private excludedCamera?: number;
+  private unchangedFrom = -1;
+  private unchangedThrough = -1;
+
+  invalidateExcept(cameraId: number) {
+    if (cameraId !== this.excludedCamera || this.version !== this.unchangedThrough) {
+      this.excludedCamera = cameraId;
+      this.unchangedFrom = this.version;
+    }
+    this.needsUpdate = true;
+    this.unchangedThrough = this.version;
+  }
+
+  canReplayFor(cameraId: number, version: number) {
+    return cameraId === this.excludedCamera && this.version === this.unchangedThrough
+      && version >= this.unchangedFrom && version < this.version;
+  }
+}
+
+type Region = { key: string; group: NearTerrainGroup; members: number };
 type Leaf = {
   mesh: THREE.Mesh;
   visible: boolean;
@@ -44,7 +67,7 @@ export class NearTerrainBatches {
     const key = 'opaque';
     let region = this.regions.get(key);
     if (!region) {
-      const group = new StaticTerrainGroup();
+      const group = new NearTerrainGroup();
       group.name = `${this.label}:${key}`;
       group.userData.spaceOpaqueTerrain = true;
       this.root.add(group);
@@ -71,9 +94,8 @@ export class NearTerrainBatches {
       if (!mesh.matrixAutoUpdate) region.group.registerStaticLeaf(mesh);
       region.group.add(mesh);
       if (prefetch && !mesh.visible) {
-        const queue: TerrainPrefetch = region.group.userData.terrainPrefetch ??= { masked: new Map(), opaque: new Map() };
+        const queue: TerrainPrefetch = region.group.userData.terrainPrefetch ??= { masked: new Map() };
         queue.masked.set(mesh, prefetch);
-        queue.opaque.set(mesh, prefetch);
       }
       if (mesh.visible) { region.group.visible = true; region.group.needsUpdate = true; }
     } else this.root.add(mesh);
@@ -86,7 +108,7 @@ export class NearTerrainBatches {
     if (!member) return;
     const queue: TerrainPrefetch | undefined = member.region.group.userData.terrainPrefetch;
     queue?.masked.delete(mesh);
-    queue?.opaque.delete(mesh);
+    if (queue?.nextOpaque?.[0] === mesh) queue.nextOpaque = undefined;
     for (const leaf of member.leaves) delete leaf.mesh.userData.staticTerrainCaster;
     this.members.delete(mesh);
     const region = member.region;
@@ -130,9 +152,8 @@ export class NearTerrainBatches {
     // Avoid allocating an entry tuple per resident mesh on every view.
     this.members.forEach((member, mesh) => {
       let opaque = true;
-      let changed = mesh.visible !== member.visible || mesh.userData.shadowOnlyCamera !== member.shadowOnlyCamera;
-      member.visible = mesh.visible;
-      member.shadowOnlyCamera = mesh.userData.shadowOnlyCamera;
+      const shadowOnlyCamera = mesh.userData.shadowOnlyCamera;
+      let changed = mesh.visible !== member.visible || shadowOnlyCamera !== member.shadowOnlyCamera;
       for (const state of member.leaves) {
         const leaf = state.mesh;
         leaf.userData.staticTerrainCaster = this.isOpaque(leaf);
@@ -162,7 +183,16 @@ export class NearTerrainBatches {
         member.region.group.needsUpdate = true;
       }
       if (opaque && mesh.visible) member.region.group.visible = true;
-      if (changed && parent === member.region.group) member.region.group.needsUpdate = true;
+      if (changed && parent === member.region.group) {
+        // The root must be absent from the same color list both before and
+        // after this update. A turn that reveals it always invalidates.
+        const excluded = member.visible ? member.shadowOnlyCamera : shadowOnlyCamera;
+        if (excluded !== undefined && (!mesh.visible || shadowOnlyCamera === excluded)) {
+          member.region.group.invalidateExcept(excluded);
+        } else member.region.group.needsUpdate = true;
+      }
+      member.visible = mesh.visible;
+      member.shadowOnlyCamera = shadowOnlyCamera;
     });
   }
 

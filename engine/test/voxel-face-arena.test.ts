@@ -4,7 +4,7 @@ import * as THREE from 'three/webgpu';
 import { VoxelFaceArena, type VoxelFaceMesh } from '../src/render/VoxelFaceArena.ts';
 import { voxelBlockBackFacing } from '../src/render/VoxelFaceVisibility.ts';
 import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
-import { bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection } from '../src/torus/TorusWorld.ts';
+import { bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection, torusViewOffsetBound } from '../src/torus/TorusWorld.ts';
 
 function source(count: number, x: number): VoxelFaceMesh {
   const geometry = new THREE.InstancedBufferGeometry();
@@ -1356,6 +1356,80 @@ test('approaching a guard refreshes entries in bounded slices that stay conserva
     assert.equal((f.arena as any).viewEpoch, reference, 'the reference path waits for the guard');
     f.camera.position.x = 32; f.tick(); assert.equal(f.current(), 256, 'and then refreshes everything at once');
   } finally { f.dispose(); }
+});
+
+test('staged refresh visits separated parts of the draw list and finishes a partial strip', () => {
+  const f = ringFixture(271, 12);
+  try {
+    settle(f.arena); f.tick();
+    const state = f.arena as any;
+    const previous = f.commands();
+    for (let x = 1; x <= 24; x++) { f.camera.position.x = x; f.tick(true); }
+    assert.ok(f.current() > 0 && f.current() < 271);
+    assert.equal(f.commands(), previous);
+    const fresh = (mesh: VoxelFaceMesh) => state.entries.get(mesh).visibility.view === state.viewEpoch;
+    assert.ok(state.hidden.slice(0, 64).some(fresh));
+    assert.ok(state.hidden.slice(192, 256).some(fresh), 'dense neighbors should not occupy one entire slice');
+    for (let x = 25; x < 32; x++) {
+      f.camera.position.x = x; f.tick(true);
+      f.assertConservative('refresh with a remainder');
+    }
+    assert.equal(f.current(), 271);
+  } finally { f.dispose(); }
+});
+
+test('flight renews the torus displacement guard before a smooth translation consumes it', () => {
+  const f = ringFixture(192, 12), eye = new THREE.Vector3();
+  try {
+    f.arena.setViewReuse(56, .22, .68);
+    settle(f.arena);
+    f.camera.rotation.y = -Math.PI / 2;
+    const state = f.arena as any;
+    let initialBound = 0, migrations = 0;
+    for (let step = 0; step <= 160; step++) {
+      eye.set(8200 + step, 185, 1032 - step);
+      setTorusViewCorrection(eye);
+      bendTorusPoint(eye.x, eye.y, eye.z, f.camera.position);
+      const before = state.viewEpoch;
+      f.tick(true);
+      if (!step) initialBound = state.localOffset;
+      else if (state.viewEpoch !== before) {
+        assert.ok(f.current() < 192, `unexpected full refresh at step ${step}`);
+        migrations++;
+      }
+      assert.ok(torusViewOffsetBound(f.camera.position) <= state.localOffset);
+    }
+    assert.ok(migrations > 3 && torusViewOffsetBound(f.camera.position) > initialBound);
+    assert.ok(f.assertConservative('continuous flight') > 0);
+  } finally { setTorusViewCorrection(null); f.dispose(); }
+});
+
+test('a vertical jump can exhaust only the stale displacement guard during a migration', () => {
+  const f = ringFixture(192, 12), eye = new THREE.Vector3(8296, 185, 936);
+  try {
+    f.arena.setViewReuse(56, .22, .5);
+    settle(f.arena);
+    f.camera.rotation.y = -Math.PI / 2;
+    const state = f.arena as any;
+    const move = (y: number) => {
+      eye.y = y;
+      setTorusViewCorrection(eye);
+      bendTorusPoint(eye.x, eye.y, eye.z, f.camera.position);
+      f.tick(true);
+    };
+    move(185);
+    const firstBound = state.localOffset, firstPosition = f.camera.position.clone();
+    for (let y = 186; y < 225 && f.current() === 192; y++) move(y);
+    assert.ok(f.current() < 192);
+    const epoch = state.viewEpoch;
+    move(235);
+    const offset = torusViewOffsetBound(f.camera.position);
+    assert.ok(offset > firstBound && offset < state.localOffset);
+    assert.ok(firstPosition.distanceTo(f.camera.position) < 56);
+    assert.equal(state.viewEpoch, epoch, 'the new query still covers the eye');
+    assert.equal(f.current(), 192, 'no draw may retain the stale bound');
+    assert.ok(f.assertConservative('accelerated climb') > 0);
+  } finally { setTorusViewCorrection(null); f.dispose(); }
 });
 
 test('a view that outruns a migration refreshes the remaining entries at once', () => {

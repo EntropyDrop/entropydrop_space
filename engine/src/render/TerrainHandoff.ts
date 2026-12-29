@@ -152,7 +152,7 @@ export class TerrainHandoff {
    * exist and can be prepared without changing its actual coverage. */
   getPrefetchDraw(root: THREE.Object3D): TerrainPrefetchDraw | undefined {
     const draws = this.roots.get(root);
-    return this.enabled.value && draws?.length === 1 ? draws[0] : undefined;
+    return draws?.length === 1 ? draws[0] : undefined;
   }
 
   private prepareDraws(root: THREE.Object3D) {

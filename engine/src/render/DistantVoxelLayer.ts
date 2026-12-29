@@ -959,7 +959,8 @@ export class DistantVoxelLayer {
         fastFlight ? 131072 : undefined,
         visibilityOnly,
         residentsClean,
-        fastFlight ? 3 : undefined,
+        // Even in a sprint, let the remaining camera guard set the limit.
+        undefined,
         residentsClean && visibilityOnly && !visitBatches,
       );
       this.arenaDirty = this.membershipDirty = false;

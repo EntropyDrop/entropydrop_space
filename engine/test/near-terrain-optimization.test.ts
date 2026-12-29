@@ -9,7 +9,10 @@ import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
 import { cullChunks, getWorldProjection, setWorldProjection } from '../src/torus/TorusWorld.ts';
 
 function emptyResult(world: any, job: any) {
-  const chunk = new Chunk(job.cx, job.cz, null);
+  return terrainResult(world, job, new Chunk(job.cx, job.cz, null));
+}
+
+function terrainResult(world: any, job: any, chunk: Chunk) {
   return { ok: true, type: 'generate', requestId: job.requestId, cx: job.cx, cz: job.cz,
     blocks: chunk.blocks, terrainColors: chunk.colors, terrainMaterials: chunk.materials,
     hasUserEdits: false, terrainDetails: chunk.terrainDetails, mesh: world.mesher.buildChunkMeshData(chunk) };
@@ -28,11 +31,27 @@ test('prefetch queues release both materials when an invisible chunk is evicted'
   const pending = root.parent!.userData.terrainPrefetch;
   assert.equal(pending.cameraId, 17);
   assert.equal(pending.masked.get(root), draw);
-  assert.equal(pending.opaque.get(root), draw);
   assert.equal(root.visible, false);
   batches.remove(root);
-  assert.equal(pending.masked.size + pending.opaque.size, 0);
+  assert.equal(pending.masked.size, 0);
+  assert.equal(pending.nextOpaque, undefined);
   handoff.texture.dispose();
+});
+
+test('the initial hidden strip honors the selected mode before the first handoff update', () => {
+  for (const enabled of [true, false]) {
+    const world = new World(new THREE.Scene()) as any;
+    world.setDistantSurfaceEnabled(enabled);
+    world.setRenderDistance(3, 3); world.updateChunksAround(0, 0, false);
+    const job = { type: 'generate', key: '4,0', cx: 4, cz: 0 };
+    const chunk = new Chunk(job.cx, job.cz, null);
+    chunk.setLocalBlock(1, 1, 1, 1);
+    world.completedTerrainWorkerJobs.push({ job, result: terrainResult(world, job, chunk) });
+    assert.ok(world.publishCompletedTerrainWorkerJob());
+    const mesh = world.getChunk(4, 0).mesh;
+    assert.equal(mesh.visible, false);
+    assert.equal(!!mesh.parent.userData.terrainPrefetch?.masked.has(mesh), enabled);
+  }
 });
 
 test('prefetch stays hidden and preserves far ownership until activation; cached mesh is reused', () => {
@@ -179,6 +198,31 @@ test('offscreen terrain keeps casting shadows and reenters both color bundles on
   assert.ok(leaf.castShadow && detail.castShadow);
   camera.rotation.y = 0; tick(); tick(false);
   for (const mesh of [chunk, detail]) assert.equal(mesh.userData.shadowOnlyCamera, undefined);
+});
+
+test('color margins update on separate frames and never postpone a newly visible chunk', t => {
+  const projection = getWorldProjection();
+  t.after(() => setWorldProjection(projection));
+  setWorldProjection('flat');
+  const camera = new THREE.OrthographicCamera(-8, 8, 8, -8, .1, 100);
+  const terrain = new THREE.Mesh(), detail = new THREE.Mesh();
+  for (const mesh of [terrain, detail]) Object.assign(mesh.userData, { occupiedMinY: 0, occupiedMaxY: 8 });
+  const world = { chunks: new Map([['1,0', { cx: 1, cz: 0, mesh: terrain }]]),
+    microVoxels: { renderMeshes: new Map([['1,0', detail]]) } };
+  const tick = (x: number) => {
+    camera.position.set(x, 4, 32);
+    camera.updateMatrixWorld();
+    cullChunks(camera, world, true, true);
+    assert.ok(terrain.castShadow && detail.castShadow);
+    return [terrain, detail].map(mesh => mesh.visible && mesh.userData.shadowOnlyCamera !== camera.id);
+  };
+  assert.deepEqual(tick(1), [false, false]);
+  // Both boxes are outside the frustum but within its 2 m advance margin.
+  assert.deepEqual(tick(5.75), [false, false]);
+  assert.deepEqual(tick(5.75), [false, false]);
+  assert.deepEqual(tick(5.75), [false, true]);
+  assert.deepEqual(tick(9), [true, true], 'the main layer must enter before its next scheduled update');
+  assert.deepEqual(tick(1), [false, false]);
 });
 
 test('second worker stays available for near demand while the first preloads', t => {

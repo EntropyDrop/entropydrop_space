@@ -750,6 +750,7 @@ const _cullingRawSphere = new THREE.Sphere();
 const _cullingViewSphere = new THREE.Sphere();
 const _cullingViewBounds = { cx: 0, cy: 0, cz: 0, radius: 0 };
 const TERRAIN_SHADOW_CASTER_DISTANCE = 64;
+const colorCullPhase = new WeakMap<THREE.Camera, number>();
 
 function projectedCullingBounds(bs: BentSphereBounds) {
   _cullingRawSphere.center.set(bs.cx, bs.cy, bs.cz);
@@ -812,7 +813,7 @@ function chunkBoxVisible(bounds: BentSphereBounds, margin: number) {
 }
 
 function setTerrainVisibility(mesh: THREE.Object3D, camera: THREE.Camera, raw: BentSphereBounds, bounds: BentSphereBounds,
-  retainLocalShadowCasters: boolean, separateShadowCasters: boolean) {
+  retainLocalShadowCasters: boolean, separateShadowCasters: boolean, refreshMargin: boolean) {
   // Parent visibility also gates the directional-light pass. Preserve exactly
   // the old caster ring, but let the color camera skip its offscreen members.
   // A camera ID avoids hiding a caster from shadow, mirror or preview views.
@@ -823,9 +824,13 @@ function setTerrainVisibility(mesh: THREE.Object3D, camera: THREE.Camera, raw: B
   if (visible && separateShadowCasters) {
     // Wrapped flat views choose a periodic image in the shader. Keep the
     // existing projected sphere for those and for custom bounds.
-    if (raw.halfSize && !flatWindow)
-      inView = chunkBoxVisible(raw, mesh.visible && mesh.userData.shadowOnlyCamera !== camera.id ? 4 : 0);
-    else if (local) inView = inTerrainFrustum(bounds, mesh.visible);
+    if (raw.halfSize && !flatWindow) {
+      // Reconcile the middle of the existing 0–4 m hysteresis band
+      // periodically. Nearby edge crossings then share a recording.
+      // Every call still admits a box touching the frustum immediately.
+      const drawn = mesh.visible && mesh.userData.shadowOnlyCamera !== camera.id;
+      inView = chunkBoxVisible(raw, refreshMargin ? 2 : drawn ? 4 : 0);
+    } else if (local) inView = inTerrainFrustum(bounds, mesh.visible);
   }
   mesh.visible = visible;
   mesh.userData.shadowOnlyCamera = visible && !inView ? camera.id : undefined;
@@ -850,6 +855,10 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
   _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   _frustum.setFromProjectionMatrix(_projScreen, camera.coordinateSystem);
   if (separateShadowCasters && _viewEnabled.value) updateFlattenedPlanes();
+  // At sprint speed the camera travels about 2 m in six frames. Offset
+  // the two color bundles so their optional edge updates land apart.
+  const phase = separateShadowCasters ? colorCullPhase.get(camera) ?? 0 : -1;
+  if (separateShadowCasters) colorCullPhase.set(camera, (phase + 1) % 6);
   // Each view visits hundreds of standard and micro meshes. Visit Map
   // entries directly without allocating a [key, value] pair for each one.
   world.chunks.forEach((chunk, chunkKey) => {
@@ -876,7 +885,7 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
     }
 
     const projected = projectedCullingBounds(bs);
-    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters);
+    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters, phase === 0);
     const prevCast = mesh.userData?.lastCastShadow === true;
     const castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, prevCast);
     setSubtreeCastShadow(mesh, castShadow);
@@ -918,7 +927,7 @@ export function cullChunks(camera: THREE.Camera, world: CullingWorld | null | un
       mesh.userData.bentSphereRevision = worldProjectionRevision;
     }
     const projected = projectedCullingBounds(bs);
-    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters);
+    setTerrainVisibility(mesh, camera, bs, projected, retainLocalShadowCasters, separateShadowCasters, phase === 3);
     mesh.castShadow = mesh.visible && isLocalShadowCaster(camera, flatWindow ? projected : bs, mesh.castShadow);
   });
   world.microVoxels?.syncRenderCommands?.();

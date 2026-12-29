@@ -9,12 +9,41 @@ import { frameMetrics } from './FrameMetrics.ts';
 
 export type TurnProbeOptions = { durationMs?: number; gpu?: boolean; motion?: 'sweep' | 'rapid' | 'fixed';
   route?: { kind: 'cruise' | 'flight' | 'turns' | 'crossings'; frames: number };
-  hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean; traceGC?: boolean;
+  hide?: 'far' | 'near' | 'sky'; scale?: number; timeline?: boolean; traceGC?: boolean; completion?: boolean;
   /** Only for synchronous render-state switches. CSS/compositor changes have
    * asynchronous effects and must use separate, settled runs instead. */
   variant?: { label: string; enabled: boolean; orderSeed?: number; set(enabled: boolean): void } };
 
 const turnAngles = [0, Math.PI / 4, -Math.PI / 4, 3 * Math.PI / 4, 0];
+
+/** Observe each submission without waiting inside the animation loop.
+ * Includes the game callback, queue backlog and delivery of the JS promise. */
+export function queueCompletionProbe(queue: { onSubmittedWorkDone(): Promise<void> }, now = () => performance.now()) {
+  const pending: Promise<void>[] = [], elapsed: number[] = [];
+  let failure: Error | undefined;
+  async function observe(index: number, start: number) {
+    try {
+      await queue.onSubmittedWorkDone();
+      elapsed[index] = now() - start;
+    } catch (cause) {
+      // A completion request can fail before finish() is called, including on the last draw.
+      failure ??= new Error('GPU queue completion failed.', { cause });
+    }
+  }
+  return {
+    record(start: number) { pending.push(observe(pending.length, start)); },
+    async finish(samples: Record<string, number>[]) {
+      await Promise.all(pending);
+      if (failure) throw failure;
+      if (!samples.length || samples.length !== pending.length
+        || samples.some((s, i) => !Number.isFinite(s.cpu) || s.cpu < 0 || !Number.isFinite(elapsed[i]) || elapsed[i] < s.cpu))
+        throw Error('Queue completions do not match the measured callbacks.');
+      for (let i = 0; i < samples.length; i++) samples[i].completionMs = elapsed[i];
+      return { ...summarize(elapsed), over60Hz: elapsed.filter(ms => ms > 1000 / 60).length,
+        over25ms: elapsed.filter(ms => ms > 25).length };
+    },
+  };
+}
 
 /** CPU cost belongs to the current callback. A missed deadline shows up
  * in the following gap. Include both frames when work spans two draws. */
@@ -66,6 +95,9 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
   const scene = game.sceneRenderer, renderer = scene.renderer, backend = renderer.backend;
   const layer = game.world.distantSurface.voxels, arena = layer.arena;
   const { route } = options, surface = (window as any).offlineSurfaceStatus;
+  if (options.completion && (!route || typeof backend.device?.queue?.onSubmittedWorkDone !== 'function'))
+    throw Error('Queue completion requires a motion route and a WebGPU queue.');
+  const completion = options.completion ? queueCompletionProbe(backend.device.queue) : undefined;
   if (route && (!Number.isInteger(route.frames) || route.frames < 240 || route.frames > 3600
     || !surface?.complete || surface.paused || !arena || options.variant || options.hide))
     throw Error('Use a loaded offline world and 240-3600 frames for a movement route.');
@@ -188,6 +220,7 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
         const cpuStart = route ? performance.now() : now;
         try { original(...args); } catch (error) { reject(error); return; }
         const cpu = performance.now() - cpuStart;
+        if (started) completion?.record(cpuStart);
         if (sampleGpu) {
           const capture = !!started, sampleAt = elapsed, sampleYaw = game.controller.yaw;
           if (timeline) {
@@ -257,10 +290,12 @@ export async function sampleTurn(game: any, label: string, options: TurnProbeOpt
       }));
     });
     await pending;
+    const queueCompletion = completion && await completion.finish(samples);
     assertGpuBenchmarkEnvironment();
     if (route && (route.kind === 'cruise' || route.kind === 'flight') && !samples.some(s => s.publishedBytes > 0))
       throw Error('The route did not exercise LOD publication.');
     return { ...outcome, environment, gpuError, gpuRows,
+      ...(queueCompletion && { queueCompletion }),
       ...(route?.kind === 'crossings' && { crossings: summarizeCrossings(samples) }),
       ...(route && { samples, cadence: frameMetrics(metrics.frame), origin: origin!.position.toArray(), yaw: saved.yaw, pitch: saved.pitch,
         over25ms: metrics.frame.filter(ms => ms > 25).length,

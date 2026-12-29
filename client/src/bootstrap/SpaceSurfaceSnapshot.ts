@@ -450,39 +450,40 @@ export function createSpaceSurfaceSnapshotRemote(
     const pass = async (overview: boolean) => {
       details = newDetails(overview ? 'overview' : 'detail');
       details.availableZones = manifest.zones.length;
+      const pending: { entry: SurfaceZoneManifestEntry; target: SurfaceLodManifestEntry }[] = [];
       for (const { entry } of zones) {
         const key = `${entry.zone_x},${entry.zone_z}`;
+        // Refresh installed zones directly at their requested resolution.
+        // A temporary coarse replacement would cause a visible flash.
+        if (overview && (!options || installed.has(key))) continue;
         const level = overview ? overviewLevel(entry) : targets.get(key);
-        if (!level || (overview && (!options || installed.has(key)))) continue;
+        if (!level) continue;
         const current = installed.get(key);
         if (current && (current.revision > entry.revision
           || (current.sourceDigest === entry.digest && current.sampleSize === level.sample_size))) continue;
+        pending.push({ entry, target: level });
         details.totalFiles++;
         details.totalBytes += level.byte_length;
       }
       reportProgress();
+      // Avoid a promise and continuation per unchanged zone on every poll.
+      if (!pending.length) return;
       let cursor = 0;
       let failed = false;
       const worker = async () => {
-        while (cursor < zones.length && !failed) {
-          const { entry } = zones[cursor++];
-          const key = `${entry.zone_x},${entry.zone_z}`;
-          if (overview) {
-            const coarse = overviewLevel(entry);
-            // Refresh existing zones directly at their requested resolution;
-            // inserting a new overview first causes a visible 64m flash.
-            if (!options || !coarse || installed.has(key)) continue;
+        while (cursor < pending.length && !failed) {
+          const { entry, target } = pending[cursor++];
+          if (overview && options) {
             if (options.overviewOnly && cacheOnly) {
               for (const level of levelsFor(entry)) if (await install(entry, level)) break;
             } else {
-              try { await install(entry, coarse); }
+              try { await install(entry, target); }
               catch (error) {
                 signal?.throwIfAborted();
                 if (!options.overviewOnly || !(error instanceof SurfaceSnapshotUnavailableError)) throw error;
               }
             }
           } else {
-            const target = targets.get(key)!;
             if (cacheOnly) {
               // Missing fine bytes should still restore the best available
               // coarser mip, including when its 64m overview was evicted.
@@ -497,7 +498,7 @@ export function createSpaceSurfaceSnapshotRemote(
       // Drain every worker before retrying so a failed pass cannot leave
       // late responses installing an older revision over the next pass.
       const results = await Promise.allSettled(Array.from(
-        { length: Math.min(SURFACE_DOWNLOAD_CONCURRENCY, zones.length) },
+        { length: Math.min(SURFACE_DOWNLOAD_CONCURRENCY, pending.length) },
         () => worker().catch(error => { failed = true; throw error; }),
       ));
       const error = results.find(result => result.status === 'rejected');

@@ -74,6 +74,31 @@ function referenceOrder<T>(sources: readonly T[], page: (source: T) => object,
   segment(sources.length); return result;
 }
 
+test('out-of-grid tile IDs partition the draw order like an untagged source', () => {
+  const page = {};
+  for (const invalid of [2048, -1, 2 ** 32, NaN, 1.5]) {
+    const tiles = [0, invalid, 3, 4];
+    assert.deepEqual(orderVoxelPages(tiles, () => page, id => id), tiles);
+  }
+});
+
+test('repeated seam neighbors share dependencies without overflowing the nine child slots per tile', () => {
+  const pages = [{}, {}, {}];
+  const tiles: (number | undefined)[] = [];
+  for (const center of [0, 2047, 291]) {
+    tiles.push(center);
+    for (const dx of [-1, 0, 1]) for (const dz of [-1, 0, 1]) {
+      if (!dx && !dz) continue;
+      const neighbor = (((center >> 4) + dx + 128) % 128) * 16 + ((center & 15) + dz + 16) % 16;
+      for (let repeat = 0; repeat < 20; repeat++) tiles.push(neighbor, 895);
+    }
+    tiles.push(center, undefined);
+  }
+  const draws = tiles.map((tile, id) => ({ id, tile, page: pages[id % 3] }));
+  const expected = referenceOrder(draws, s => s.page, s => s.tile);
+  assert.deepEqual(orderVoxelPages(draws, s => s.page, s => s.tile), expected);
+});
+
 test('the allocation-free ordering matches the reference for any mix of pages, tiles and barriers', () => {
   let seed = 12345;
   const random = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };

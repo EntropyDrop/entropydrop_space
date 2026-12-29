@@ -1,18 +1,24 @@
 import { REVISION } from 'three/webgpu';
 import type { TerrainPrefetch } from '@entropydrop/space-engine/render/NearTerrainBatches.ts';
 
-/** A whole strip of prefetched chunks can enter together. Prepare one
- * material variant after normal submission, using the same lights and
- * render context as the next draw. No command or geometry is submitted. */
+/** A strip can enter together. Prepare one new masked binding and the
+ * previous chunk's opaque variant each frame, so continuous prefetch
+ * cannot starve the second stage. Neither submits a draw command. */
 function prepareTerrainBinding(renderer: any, bundle: any, scene: any, lights: any, queue: TerrainPrefetch) {
   if (queue.cameraId !== bundle.camera.id || !bundle.camera.isPerspectiveCamera
     || typeof renderer._createObjectPipeline !== 'function') return;
-  // The masked variant is needed first. Opaque follows after the handoff.
-  const variant = queue.masked.size ? 'masked' : 'opaque';
-  const pending = queue[variant];
-  if (!pending.size) return;
-  const [root, draw] = pending.entries().next().value!;
-  pending.delete(root);
+  const opaque = queue.nextOpaque;
+  const masked = queue.masked.entries().next().value;
+  queue.nextOpaque = masked;
+  if (masked) {
+    queue.masked.delete(masked[0]);
+    prepareVariant(renderer, bundle, scene, lights, masked, 'masked');
+  }
+  if (opaque) prepareVariant(renderer, bundle, scene, lights, opaque, 'opaque');
+}
+
+function prepareVariant(renderer: any, bundle: any, scene: any, lights: any,
+  [root, draw]: NonNullable<TerrainPrefetch['nextOpaque']>, variant: 'masked' | 'opaque') {
   const { mesh } = draw, material = draw[variant];
   if (root.parent !== bundle.bundleGroup || !mesh.userData.staticTerrainCaster
     || (root.visible && mesh.material === material)) return;
@@ -42,13 +48,12 @@ export function installOpaqueTerrainBundles(renderer: any) {
   // terrain caster only while projecting the exact camera that rejected it.
   // Unsupported renderers still submit the complete local ring.
   const projectObject = renderer._projectObject;
-  if (typeof projectObject === 'function') {
-    renderer._projectObject = function(object: any, camera: any, groupOrder: number, list: any, clipping: any) {
-      if (object.visible === false || (object.userData.shadowOnlyCamera !== undefined
-        && object.userData.shadowOnlyCamera === camera.id)) return;
-      return projectObject.call(this, object, camera, groupOrder, list, clipping);
-    };
+  function projectTerrain(this: any, object: any, camera: any, groupOrder: number, list: any, clipping: any) {
+    if (object.visible === false || (object.userData.shadowOnlyCamera !== undefined
+      && object.userData.shadowOnlyCamera === camera.id)) return;
+    return projectObject.call(this, object, camera, groupOrder, list, clipping);
   }
+  if (typeof projectObject === 'function') renderer._projectObject = projectTerrain;
   let activeRecord: { nestedCalls: number; nestedTriangles: number } | null = null;
   if (typeof renderScene === 'function') {
     renderer._renderScene = function(...args: any[]) {
@@ -83,7 +88,8 @@ export function installOpaqueTerrainBundles(renderer: any) {
       return;
     }
     const data = this.backend.get(this._bundles.get(group, bundle.camera));
-    const key = [context.id, context.sampleCount, context.width, context.height,
+    const filtersCasters = this._projectObject === projectTerrain;
+    const key = [context.id, context.sampleCount, context.width, context.height, filtersCasters,
       this.toneMapping, this.outputColorSpace, this.opaque, this.shadowMap.enabled, this.shadowMap.type,
       lights.getCacheKey(), scene.environment?.id,
       ...(context.textures?.map((texture: any) => `${texture.id}:${texture.version}`) ?? []),
@@ -92,6 +98,12 @@ export function installOpaqueTerrainBundles(renderer: any) {
         return map ? `${map.texture.id}:${map.depthTexture?.id}:${map.width}:${map.height}` : '';
       })].join('/');
     if (data.spaceContextKey !== key) { group.needsUpdate = true; data.spaceContextKey = key; }
+    else if (filtersCasters && data.version !== group.version
+      && data.renderContexts?.has(context) && group.canReplayFor?.(bundle.camera.id, data.version)) {
+      // Only advance this camera's native cache past consecutive changes
+      // excluded by _projectObject. Replay still refreshes live uniforms.
+      data.version = group.version;
+    }
     const record = data.version !== group.version || !data.renderContexts?.has(context);
     if (record) bundle.renderList.sort(this._opaqueSort, this._transparentSort);
     const stats = this.info.render, calls = stats.drawCalls, triangles = stats.triangles;
@@ -112,7 +124,7 @@ export function installOpaqueTerrainBundles(renderer: any) {
       stats.drawCalls += data.spaceDraws.calls; stats.triangles += data.spaceDraws.triangles;
     }
     const prefetch = group.userData.terrainPrefetch;
-    if (prefetch && (prefetch.masked.size || prefetch.opaque.size)) prepareTerrainBinding(this, bundle, scene, lights, prefetch);
+    if (prefetch && (prefetch.masked.size || prefetch.nextOpaque)) prepareTerrainBinding(this, bundle, scene, lights, prefetch);
     group.userData.commandCacheStats ??= { recordings: 0, replays: 0 };
     group.userData.commandCacheStats[record ? 'recordings' : 'replays']++;
   };

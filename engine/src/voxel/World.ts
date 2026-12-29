@@ -2140,7 +2140,10 @@ export class World {
     // observe an empty transition state.
     const active = this.activeChunkKeys.has(World.getChunkKey(chunk.cx, chunk.cz));
     nextMesh.visible = active;
-    this.nearTerrainBatches.add(nextMesh, active ? undefined : this.distantSurface.handoff.getPrefetchDraw(nextMesh));
+    // The first hidden strip can publish before updateHandoffs copies the
+    // layer setting into the shader uniform. Use the selected mode here.
+    this.nearTerrainBatches.add(nextMesh, active || !this.distantSurface.isEnabled()
+      ? undefined : this.distantSurface.handoff.getPrefetchDraw(nextMesh));
     chunk.mesh = nextMesh;
     chunk.publishedDataVersion = dataVersion;
     let geometryBytes = 0;

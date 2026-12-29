@@ -481,10 +481,16 @@ export function createLocalDistantTerrainRemote(
     }
 
     const targets = streamOptions?.overviewOnly && !survey ? null : selectTargets(streamOptions);
-    const orderedEntries = [...readyZones.values()].sort(
-      (a, b) => (priorities.get(zoneKey(a.zone_x, a.zone_z)) ?? Infinity)
-        - (priorities.get(zoneKey(b.zone_x, b.zone_z)) ?? Infinity),
-    );
+    // Most polls move only a few districts to a different level. Sort and
+    // build fallback lists only for zones that need an installation.
+    const pending = [];
+    for (const [key, entry] of readyZones) {
+      const current = installed.get(key);
+      const desired = targets?.get(key) ?? levelsCoarseToFine(entry)[0];
+      if (current && current.digest === desired.digest && current.sampleSize === desired.sample_size) continue;
+      pending.push({ key, entry, desired, priority: priorities.get(key) ?? Infinity });
+    }
+    pending.sort((a, b) => a.priority - b.priority);
 
     const makeDetails = (phase: SurfaceStreamProgressDetails['phase'], completedFiles: number, totalFiles: number): SurfaceStreamProgressDetails => ({
       phase,
@@ -505,16 +511,10 @@ export function createLocalDistantTerrainRemote(
 
     let loaded = 0;
     let evicted = false;
-    for (const entry of orderedEntries) {
+    for (const { key, entry, desired } of pending) {
       signal?.throwIfAborted();
-      const key = zoneKey(entry.zone_x, entry.zone_z);
       const levels = levelsCoarseToFine(entry);
       const current = installed.get(key);
-      const desired = targets?.get(key) ?? levels[0];
-      if (current && current.digest === desired.digest && current.sampleSize === desired.sample_size) {
-        continue;
-      }
-
       // Try desired level first, falling back to coarser cached levels if browser LRU evicted fine bytes.
       const candidates = !targets
         ? levels

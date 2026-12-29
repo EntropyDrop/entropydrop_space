@@ -275,6 +275,8 @@ npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 -
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.5 --motion turns --out /tmp/ultra-turns.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --out /tmp/ultra-crossings.json
 npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --cpu-rate 2 --gc --out /tmp/ultra-crossings-gc.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --cpu-rate 2 --tasks --out /tmp/ultra-crossings-tasks.json
+npm run bench:render -- --profile ultra --world copper-metropolis --pitch=-0.45 --motion crossings --frames 960 --completion --out /tmp/ultra-crossings-queue.json
 ```
 
 The offline world and terrain worker settle for three seconds before measurement.
@@ -327,9 +329,38 @@ N − 1 complete intervals for N samples. Starting with the second sample,
 `run.cadence.longGapsWithGC` counts overlaps with the relative threshold.
 Overlap alone cannot establish which work delayed a frame.
 
+Use `--tasks` instead of `--gc` to investigate intervals with no recorded
+main-thread GC activity. This includes the collection measurements above.
+It adds `taskMs` for elapsed time covered by main-thread tasks and
+`gcActivityMs` for the union of collections, incremental GC scopes and
+recognized GC tasks, including native heap sweeping. Nested spans count
+once and a span crossing a frame boundary is split between the two gaps.
+`run.cadence.longGapsWithoutGCActivity` uses the same local refresh
+threshold and counts only gaps with zero observed activity.
+`run.gc.withoutGCActivity` reports the remaining interval count, count
+above 25 ms, gap and callback percentiles and the longest gap's starting
+sample index. Compare `samples[i].cpu` to `samples[i + 1].gap` and
+`samples[i + 1].taskMs`. These durations overlap. Uncovered time can
+include waiting for the next refresh or browser scheduling delays.
+
+With `--completion`, each measured callback requests a WebGPU queue
+notification after the game submits its work. The next frame can start
+while earlier requests are pending. Only the final summary waits for all
+notifications. `samples[i].completionMs` runs from the start of the game
+callback to delivery of its notification. It includes CPU work, queue
+backlog, GPU work and browser scheduling. It can exceed a frame interval
+and does not measure when the frame was displayed. `run.queueCompletion`
+summarizes all N callbacks with `over60Hz` and `over25ms` counts. Repeat
+without this flag to check the cost of notifications. Combining it with
+`--tasks` still assigns GC activity to the N − 1 callback intervals only.
+
 The [Ultra motion report](../../docs/reports/performance-ultra-motion-2026-12-28.md)
 compares these routes on three worlds and includes an independent check
 of GPU throughput.
+The [follow-up on hitches during terrain streaming](../../docs/reports/performance-non-gc-2026-12-29.md)
+compares the offline release and the development fixture with and without
+tracing. It separates callback work from gaps between callbacks and shows
+when terrain command recordings coincide with long frames.
 The [chunk crossing report](../../docs/reports/performance-chunk-crossings-2026-12-28.md)
 also covers runs with controller input and cold offline saves.
 The [GC and neighbor mesh report](../../docs/reports/performance-chunk-gc-2026-12-28.md)

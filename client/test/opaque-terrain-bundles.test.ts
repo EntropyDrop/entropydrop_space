@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { NearTerrainBatches } from '@entropydrop/space-engine/render/NearTerrainBatches.ts';
 import { installOpaqueTerrainBundles } from '../src/engine/render/OpaqueTerrainBundles.ts';
 
-function fixture() {
+function fixture(terrain?: THREE.Group) {
   const events: string[] = [], native = {}, data: any = {}, pass: any = {
     renderBundles: [], currentSets: { pipeline: 'old' },
     currentPass: { executeBundles(items: unknown[]) { assert.equal(items.length, 1); events.push('execute'); } },
   };
   const context: any = { id: 1, width: 100, height: 100, sampleCount: 1, textures: [] };
-  const group: any = { version: 0, userData: { spaceOpaqueTerrain: true }, set needsUpdate(value: boolean) { if (value) this.version++; } };
+  const group: any = terrain ?? { version: 0, userData: { spaceOpaqueTerrain: true }, set needsUpdate(value: boolean) { if (value) this.version++; } };
   const lights: any = { getCacheKey: () => 1, getLights: () => [] };
   const bundle: any = { bundleGroup: group, camera: {}, renderList: {
     opaque: [{}], transparent: [], transparentDoublePass: [], sort() { events.push('sort'); },
@@ -47,7 +49,51 @@ test('only the camera that rejected a nearby caster omits it from its color list
   assert.deepEqual(events, ['28/terrain', '29/terrain', '27/avatar']);
 });
 
-test('prefetched terrain prepares one variant per view with the normal opaque binding key', () => {
+test('only consecutive changes outside the same color view can reuse its recording', () => {
+  const batches = new NearTerrainBatches(new THREE.Group());
+  const visible = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+  const caster = new THREE.Mesh();
+  caster.visible = false;
+  batches.add(visible); batches.add(caster);
+  const group = batches.getOpaqueGroup()!;
+  const main = fixture(group), preview = fixture(group);
+  main.bundle.camera.id = 27; preview.bundle.camera.id = 28;
+  main.frame(); preview.frame(); main.frame();
+  const draw = (view = main) => {
+    view.events.length = 0;
+    view.frame();
+    return view.events.includes('record');
+  };
+  const setCaster = (visible: boolean, cameraId?: number) => {
+    caster.visible = visible;
+    caster.userData.shadowOnlyCamera = cameraId;
+    batches.sync(27);
+  };
+  setCaster(true, 27); setCaster(false); setCaster(true, 27);
+  assert.equal(draw(), false);
+  assert.deepEqual(main.events, ['update-uniforms', 'execute', 'transparent']);
+  assert.equal(draw(preview), true, 'the other camera sees the new caster');
+
+  setCaster(false);
+  visible.material.needsUpdate = true;
+  batches.sync(27);
+  setCaster(true, 27);
+  assert.equal(draw(), true, 'a visible material change breaks the sequence');
+  setCaster(false); main.context.width++;
+  assert.equal(draw(), true, 'a resized target still needs new commands');
+  setCaster(true, 27); setCaster(true, 28);
+  assert.equal(draw(), true, 'a different camera now rejects the caster');
+  setCaster(true, 27); setCaster(true);
+  assert.equal(draw(), true, 'a turn brought the caster back into view');
+  setCaster(false);
+  assert.equal(draw(), true, 'the last submitted list included this draw');
+  main.renderer._projectObject = () => {};
+  assert.equal(draw(), true, 'changing the projection hook invalidates the cached list');
+  setCaster(true, 27);
+  assert.equal(draw(), true, 'without the filter this caster belongs to the main list');
+});
+
+test('prefetched terrain stages each material in the right view with the normal opaque binding key', () => {
   const { renderer, bundle, group, lights, context, frame } = fixture();
   const root = { visible: false, parent: group };
   const part = { count: 6, materialIndex: 0 };
@@ -56,7 +102,7 @@ test('prefetched terrain prepares one variant per view with the normal opaque bi
   const slot = { visible: true }, opaque = { visible: true };
   const draw = { mesh, masked: [slot, { visible: true, transparent: true }], opaque };
   const queue = group.userData.terrainPrefetch = { cameraId: 9,
-    masked: new Map([[root, draw]]), opaque: new Map([[root, draw]]) };
+    masked: new Map([[root, draw]]) };
   const calls: unknown[][] = [];
   renderer._createObjectPipeline = (...args: unknown[]) => calls.push(args);
   context.clippingContext = {};
@@ -68,12 +114,35 @@ test('prefetched terrain prepares one variant per view with the normal opaque bi
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], [mesh, slot, {}, bundle.camera, lights, part, context.clippingContext, null]);
   assert.equal(queue.masked.size, 0);
-  assert.equal(queue.opaque.size, 1);
+  assert.equal(group.userData.terrainPrefetch.nextOpaque[0], root);
   frame(); frame();
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1], [mesh, opaque, {}, bundle.camera, lights, null, context.clippingContext, null]);
   assert.equal(root.visible, false);
   assert.deepEqual(renderer.info.render, { drawCalls: 2, triangles: 20 });
+});
+
+test('continuous terrain prefetch prepares the prior opaque binding and drops evicted work', () => {
+  const batches = new NearTerrainBatches(new THREE.Group());
+  batches.add(new THREE.Mesh());
+  const { renderer, bundle, frame } = fixture(batches.getOpaqueGroup()!);
+  bundle.camera = { isPerspectiveCamera: true, id: 7 };
+  const calls: string[] = [];
+  renderer._createObjectPipeline = (_mesh: THREE.Mesh, material: THREE.Material) => calls.push(material.name);
+  const add = (id: number) => {
+    const mesh = new THREE.Mesh();
+    mesh.visible = false;
+    batches.add(mesh, { mesh, masked: new THREE.MeshBasicMaterial({ name: 'masked' + id }),
+      opaque: new THREE.MeshBasicMaterial({ name: 'opaque' + id }) });
+    return mesh;
+  };
+  add(1); const second = add(2); add(3);
+  batches.sync(7);
+  frame(); frame();
+  assert.deepEqual(calls, ['masked1', 'masked2', 'opaque1']);
+  batches.remove(second);
+  frame(); frame(); frame();
+  assert.deepEqual(calls, ['masked1', 'masked2', 'opaque1', 'masked3', 'opaque3']);
 });
 
 test('terrain replay updates uniforms, executes before transparency and counts executed draws', () => {

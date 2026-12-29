@@ -1,7 +1,7 @@
 // Scratch storage reused across calls: ordering runs whenever a far tile is
 // published or retired, for a couple of thousand sources at a time.
-let tiles = new Int32Array(0), dependencies = new Uint16Array(0), parents = new Int32Array(0);
-let offsets = new Int32Array(0), children = new Int32Array(0), next = new Int32Array(0);
+let tiles = new Int32Array(0), dependencies = new Uint8Array(0);
+let counts = new Uint8Array(0), children = new Int32Array(0), next = new Int32Array(0);
 const last = new Int32Array(128 * 16);
 
 /** Group storage pages while retaining the original order of neighboring tiles.
@@ -15,30 +15,38 @@ export function orderVoxelPages<T>(sources: readonly T[], page: (source: T) => o
     // Source tiles often arrive one at a time during flight. Grow the scratch
     // as a unit instead of replacing the arrays on every new high-water mark.
     const capacity = Math.max(total, tiles.length + Math.ceil(tiles.length / 2), 64);
-    tiles = new Int32Array(capacity); next = new Int32Array(capacity); dependencies = new Uint16Array(capacity);
-    parents = new Int32Array(capacity * 9); offsets = new Int32Array(capacity + 1); children = new Int32Array(capacity * 9);
+    tiles = new Int32Array(capacity); next = new Int32Array(capacity); dependencies = new Uint8Array(capacity);
+    counts = new Uint8Array(capacity); children = new Int32Array(capacity * 9);
   }
-  for (let i = 0; i < total; i++) tiles[i] = tile(sources[i]) ?? -1;
+  for (let i = 0; i < total; i++) {
+    const cell = tile(sources[i]);
+    tiles[i] = cell !== undefined && Number.isInteger(cell) && cell >= 0 && cell < last.length ? cell : -1;
+  }
   let begin = 0;
   const segment = (end: number) => {
     const length = end - begin;
     if (!length) return;
-    // An earlier source in the same or a neighboring tile must stay earlier.
-    // Each source has at most nine such parents (one per cell); record them,
-    // then lay the reverse edges out contiguously, in source order.
-    last.fill(-1); offsets.fill(0, 0, length + 1);
+    // Earlier draws in the same cell form a chain. Its previous draw
+    // already depends on every earlier neighbor, so only link neighbors
+    // that appeared since then. Each parent can now unblock at most one
+    // child per adjacent cell plus one in its own. Keep children in source
+    // order so the page queues receive the same tie breaks.
+    last.fill(-1); counts.fill(0, 0, length);
     for (let i = 0; i < length; i++) {
       const cell = tiles[begin + i], x = cell >> 4, z = cell & 15;
+      const first = Math.max(0, last[cell]);
       let count = 0;
-      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-        const previous = last[((x + dx + 128) % 128) * 16 + (z + dz + 16) % 16];
-        if (previous >= 0) { parents[i * 9 + count++] = previous; offsets[previous + 1]++; }
+      for (let dx = -1; dx <= 1; dx++) {
+        const base = ((x + dx) & 127) << 4;
+        for (let dz = -1; dz <= 1; dz++) {
+          const previous = last[base | ((z + dz) & 15)];
+          if (previous < first) continue;
+          children[previous * 9 + counts[previous]++] = i;
+          count++;
+        }
       }
       dependencies[i] = count; last[cell] = i;
     }
-    for (let i = 0; i < length; i++) offsets[i + 1] += offsets[i];
-    for (let i = 0; i < length; i++) for (let k = 0; k < dependencies[i]; k++) children[offsets[parents[i * 9 + k]]++] = i;
-    // The fill advanced every offset to its range's end: range p is [offsets[p - 1], offsets[p]).
     // A source becomes ready once. Link it into its page's FIFO in the
     // shared scratch space instead of growing arrays of thousands of IDs.
     type Queue = { head: number; tail: number };
@@ -68,7 +76,7 @@ export function orderVoxelPages<T>(sources: readonly T[], page: (source: T) => o
       const index: number = queue!.head;
       queue!.head = next[index];
       result[draw] = sources[begin + index];
-      for (let at = index ? offsets[index - 1] : 0; at < offsets[index]; at++) {
+      for (let at = index * 9, end = at + counts[index]; at < end; at++) {
         const child = children[at];
         if (--dependencies[child] === 0) ready(child);
       }

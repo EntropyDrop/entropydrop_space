@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
   batches: { type: 'string', default: '120' }, steps: { type: 'string', default: '24' },
   profile: { type: 'string' },
   motion: { type: 'string' }, frames: { type: 'string' }, 'cpu-rate': { type: 'string' },
-  gc: { type: 'boolean' },
+  gc: { type: 'boolean' }, tasks: { type: 'boolean' }, completion: { type: 'boolean' },
   pitch: { type: 'string', default: '0.2' },
   dpr: { type: 'string', default: '2' }, channel: { type: 'string', default: 'chrome' },
 } });
@@ -33,6 +33,8 @@ if (options.help) {
   --frames N                      240-3600 live frames, default 720
   --cpu-rate N                    Chrome CPU slowdown for live motion, 1-6, default 1
   --gc                            Trace main-thread GC during motion (adds profiling overhead)
+  --tasks                         Include GC, incremental work and browser tasks for hitch diagnosis
+  --completion                    Observe WebGPU queue completion after each motion callback
   --reference-maps                Compare the previous single upload span
   --screen-error                  Use complexity-aware screen error
   --gpu-auto                      Check automatic GPU timing before fixed-scale runs
@@ -55,8 +57,8 @@ if (options.motion !== undefined) {
   if (!['cruise', 'flight', 'turns', 'crossings'].includes(options.motion) || !Number.isInteger(frames) || frames < 240 || frames > 3600
     || !Number.isFinite(rate) || rate < 1 || rate > 6 || options['gpu-auto'] || options.hiz || options.shadows !== 'off')
     throw Error('Use --motion cruise, flight, turns or crossings with 240-3600 frames, --cpu-rate 1-6 and no manual GPU overrides.');
-} else if (options.frames !== undefined || options['cpu-rate'] !== undefined || options.gc) {
-  throw Error('Use --frames, --cpu-rate and --gc with --motion.');
+} else if (options.frames !== undefined || options['cpu-rate'] !== undefined || options.gc || options.tasks || options.completion) {
+  throw Error('Use --frames, --cpu-rate, --gc, --tasks and --completion with --motion.');
 }
 if (options.profile !== undefined && (!['auto', 'low', 'medium', 'high', 'ultra', 'ultra-rt'].includes(options.profile)
   || options['screen-error'] || options.shadows !== 'off' || options['gpu-auto'] || options.hiz))
@@ -87,10 +89,10 @@ try {
   await page.waitForFunction(() => window.offlineSurfaceStatus?.complete || window.offlineSurfaceStatus?.error,
     undefined, { timeout: 180000 });
   let finishGC;
-  if (rate > 1 || options.gc) {
+  if (rate > 1 || options.gc || options.tasks) {
     const cdp = await page.context().newCDPSession(page);
     if (rate > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate });
-    if (options.gc) finishGC = await startGCTrace(cdp);
+    if (options.gc || options.tasks) finishGC = await startGCTrace(cdp, options.tasks);
   }
   const result = await page.evaluate(async options => {
     const { measureRenderThroughput } = await import('/space/app/src/dev/RenderThroughput.ts');
@@ -127,7 +129,7 @@ try {
     if (options.motion) {
       const { sampleTurn } = await import('/space/app/src/dev/TurnPerformanceBenchmark.ts');
       const route = { kind: options.motion, frames: Number(options.frames ?? 720) };
-      const run = await sampleTurn(game, options.world, { route, traceGC: options.gc,
+      const run = await sampleTurn(game, options.world, { route, traceGC: options.gc || options.tasks, completion: options.completion,
         scale: scene.getResolutionScaleState().scale });
       return { ...config, run, cpuRate: Number(options['cpu-rate'] ?? 1), pitch: Number(options.pitch),
         settings: game.world.getDistantSurfaceSettings(), zones: offlineSurfaceStatus.installed };
