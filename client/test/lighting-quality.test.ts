@@ -6,8 +6,10 @@ import {
   bendDirection,
 } from '@entropydrop/space-engine/torus/TorusWorld.ts';
 import { AdaptiveResolutionController } from '../src/engine/render/AdaptiveResolution.ts';
+import { CinematicEffects } from '../src/engine/render/CinematicEffects.ts';
 import { EmissiveBloom } from '../src/engine/render/EmissiveBloom.ts';
 import { SceneRenderer } from '../src/engine/render/SceneRenderer.ts';
+import { ATOMIC_WORLD_LOOK, DEFAULT_WORLD_LOOK, SKY_STYLE, type WorldLook } from '../src/engine/render/WorldLook.ts';
 import {
   LIGHTING_QUALITY_LEVELS, LIGHTING_QUALITY_SETTING_KEY, isCinematicQuality, normalizeLightingQuality,
 } from '../src/engine/render/LightingQuality.ts';
@@ -18,24 +20,57 @@ function lightingRenderer(maxTextureSize = 8192) {
   renderer.scene = new THREE.Scene();
   renderer.renderer = {
     shadowMap: { enabled: true, needsUpdate: false },
+    setClearColor() {},
     maxTextureSize,
   } as any;
   renderer.shadowsEnabled = true;
   renderer.lightingQuality = 'medium';
-  renderer.skyDomeUniforms = {
-    uGradientStrength: { value: 0 },
-    uSunGlow: { value: 0 },
-    uSkyColor: { value: new THREE.Color() },
-    uCinematic: { value: 0 },
-    uSurfaceUp: { value: new THREE.Vector3(0, 1, 0) },
-    uEast: { value: new THREE.Vector3(1, 0, 0) },
-    uNorth: { value: new THREE.Vector3(0, 0, 1) },
-    uTime: { value: 0 },
-  };
+  renderer.skyColorDay = new THREE.Color();
+  renderer.setupSkyDome();
   renderer.setupLighting();
   renderer.setLightingQuality('medium');
   return renderer;
 }
+
+test('changing worlds restores daylight sky and fog, with clouds off on Low', () => {
+  const renderer = lightingRenderer();
+  const sky = renderer.skyDomeUniforms;
+  const fog = renderer.scene.fog = new THREE.FogExp2(renderer.skyColorDay);
+  for (const look of [DEFAULT_WORLD_LOOK, ATOMIC_WORLD_LOOK, DEFAULT_WORLD_LOOK]) {
+    renderer.applyWorldLook(look);
+    assert.equal(sky.uStyled.value, SKY_STYLE[look.skyStyle]);
+    assert.deepEqual(sky.uZenith.value.toArray(), look.zenith);
+    assert.deepEqual(sky.uHorizon.value.toArray(), look.horizon);
+    assert.equal(sky.uCloudCover.value, look.cloudCover);
+    assert.equal(sky.uCloudScale.value, look.cloudScale);
+    assert.equal(sky.uSkyColor.value.getHex(), look.skyColor);
+    assert.equal(fog.color.getHex(), look.skyColor);
+    assert.equal(fog.density, look.fogDensity);
+  }
+  renderer.setLightingQuality('low');
+  assert.equal(sky.uDaylightClouds.value, 0);
+  renderer.setLightingQuality('medium');
+  assert.ok(sky.uDaylightClouds.value);
+});
+
+test('standard and Ultra rendering reset both halo and surface brightness across world looks', t => {
+  t.mock.method(EmissiveBloom.prototype, 'render', () => {});
+  t.mock.method(CinematicEffects.prototype, 'render', () => {});
+  const renderer = lightingRenderer();
+  const dimmedLook: WorldLook = { ...DEFAULT_WORLD_LOOK, bloomScale: 0.24, emissionScale: 0.48 };
+  for (const quality of ['medium', 'ultra'] as const) {
+    renderer.setLightingQuality(quality);
+    for (const look of [dimmedLook, ATOMIC_WORLD_LOOK, DEFAULT_WORLD_LOOK]) {
+      renderer.applyWorldLook(look);
+      renderer['renderWorld']();
+      const effects = quality === 'ultra' ? renderer.cinematicEffects : renderer['emissiveBloom'];
+      assert.ok(effects);
+      assert.equal(effects.bloomScale.value, look.bloomScale ?? 1);
+      assert.equal(effects.emissionScale.value, look.emissionScale ?? 1);
+    }
+  }
+  renderer.cinematicEffects?.dispose();
+});
 
 test('lighting defaults are safe for missing, invalid and prototype-key preferences', () => {
   for (const value of [undefined, null, '', 'extreme', '__proto__', 'constructor', 4096]) {

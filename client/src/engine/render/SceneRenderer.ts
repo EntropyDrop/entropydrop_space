@@ -45,9 +45,9 @@ import { LakeSurface } from './LakeSurface.ts';
 import { CinematicEffects } from './CinematicEffects.ts';
 import { EmissiveBloom } from './EmissiveBloom.ts';
 import { ShadowMapCache, snapShadowToTexels } from './ShadowMapCache.ts';
-import { createSkyMaterial } from './CinematicSky.ts';
+import { createSkyMaterial, createSkyUniforms } from './CinematicSky.ts';
 import { UnloadedChunkPlaceholderLayer } from './UnloadedChunkPlaceholderLayer.ts';
-import { DEFAULT_WORLD_LOOK, worldLookFor, type WorldLook } from './WorldLook.ts';
+import { DEFAULT_WORLD_LOOK, SKY_STYLE, worldLookFor, type WorldLook } from './WorldLook.ts';
 import {
   DEFAULT_LIGHTING_QUALITY, LIGHTING_PRESETS, isCinematicQuality, normalizeLightingQuality,
   type LightingQuality,
@@ -288,7 +288,7 @@ export class SceneRenderer {
   declare bentFillDirection: THREE.Vector3;
   declare materialScanCountdown: number;
   declare skyDome: THREE.Mesh;
-  declare skyDomeUniforms: Record<string, { value: any }>;
+  declare skyDomeUniforms: ReturnType<typeof createSkyUniforms>;
   declare unloadedChunkPlaceholders: UnloadedChunkPlaceholderLayer;
   declare playerAppearance: PlayerAppearance;
   private lake: LakeSurface | null = null;
@@ -455,26 +455,7 @@ export class SceneRenderer {
     const RADIUS = 9900;
     const geometry = new THREE.SphereGeometry(RADIUS, 32, 16);
 
-    this.skyDomeUniforms = {
-      uSkyColor: { value: new THREE.Color('#74b9ff') },
-      uHoleColor: { value: new THREE.Color('#3f7fc4') },
-      uLimbColor: { value: new THREE.Color('#bfe3ff') },
-      uHoleDir: { value: new THREE.Vector3(1, 0, 0) },
-      uSunDir: { value: new THREE.Vector3(0, 1, 0) },
-      uGradientStrength: { value: 0.55 },
-      uSunGlow: { value: 0 },
-      uCinematic: { value: 0 },
-      uSurfaceUp: { value: new THREE.Vector3(0, 1, 0) },
-      uEast: { value: new THREE.Vector3(1, 0, 0) },
-      uNorth: { value: new THREE.Vector3(0, 0, 1) },
-      uTime: { value: 0 },
-      uStyled: { value: 0 },
-      uZenith: { value: new THREE.Vector3(...DEFAULT_WORLD_LOOK.zenith) },
-      uHorizon: { value: new THREE.Vector3(...DEFAULT_WORLD_LOOK.horizon) },
-      uCloudCover: { value: DEFAULT_WORLD_LOOK.cloudCover },
-      uCloudScale: { value: DEFAULT_WORLD_LOOK.cloudScale },
-    };
-
+    this.skyDomeUniforms = createSkyUniforms();
     const material = createSkyMaterial(this.skyDomeUniforms);
 
     this.skyDome = new THREE.Mesh(geometry, material);
@@ -1878,6 +1859,7 @@ export class SceneRenderer {
     this.skyDomeUniforms.uGradientStrength.value = preset.skyGradient;
     this.skyDomeUniforms.uSunGlow.value = preset.sunGlow;
     this.skyDomeUniforms.uCinematic.value = cinematic ? 1 : 0;
+    this.skyDomeUniforms.uDaylightClouds.value = this.lightingQuality === 'low' ? 0 : 1;
     // Targets are allocated lazily on the next Ultra frame and released when
     // leaving the preset.
     if (this.cinematicEffects && (!cinematic || !!this.cinematicEffects.distantSun !== !!look.distantShadows
@@ -2430,7 +2412,7 @@ export class SceneRenderer {
     sky.uSkyColor.value.copy(this.skyColorDay);
     sky.uHoleColor.value.setHex(look.holeColor);
     sky.uLimbColor.value.setHex(look.limbColor);
-    sky.uStyled.value = look.cloudBanks ? 2 : look.styledSky ? 1 : 0;
+    sky.uStyled.value = SKY_STYLE[look.skyStyle];
     sky.uZenith.value.set(...look.zenith);
     sky.uHorizon.value.set(...look.horizon);
     sky.uCloudCover.value = look.cloudCover;
@@ -2467,6 +2449,8 @@ export class SceneRenderer {
     } else {
       this.emissiveBloom ??= new EmissiveBloom(this.renderer, this.sceneMsaaSamples ?? 4);
       this.emissiveBloom.saturation.value = look.saturation;
+      this.emissiveBloom.bloomScale.value = look.bloomScale ?? 1;
+      this.emissiveBloom.emissionScale.value = look.emissionScale ?? 1;
       this.emissiveBloom.render(this.scene, this.camera, this.lightingQuality !== 'low');
     }
   }

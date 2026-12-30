@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>Space Metal Voxel Mirror &amp; SSR Preview</title>
 <style>
 body { margin: 16px; color: #e7edf3; background: #14202a; font: 14px system-ui; }
@@ -19,7 +20,7 @@ import * as THREE from 'three/webgpu';
 import { SpaceRenderer } from '../src/engine/render/SpaceRenderer.ts';
 import { EmissiveBloom } from '../src/engine/render/EmissiveBloom.ts';
 import { CinematicEffects } from '../src/engine/render/CinematicEffects.ts';
-import { createSkyMaterial } from '../src/engine/render/CinematicSky.ts';
+import { createSkyMaterial, createSkyUniforms } from '../src/engine/render/CinematicSky.ts';
 import { Chunk } from '@entropydrop/space-engine/voxel/Chunk.ts';
 import { LowPolyMesher } from '@entropydrop/space-engine/mesher/LowPolyMesher.ts';
 import { setVoxelMetalLighting, createVoxelMetalMaterial } from '@entropydrop/space-engine/render/VoxelMetal.ts';
@@ -57,20 +58,10 @@ const upDir = new THREE.Vector3(0, 1, 0);
 const eastDir = new THREE.Vector3(1, 0, 0);
 const northDir = new THREE.Vector3(0, 0, 1);
 
-const skyUniforms = {
-  uSkyColor: { value: new THREE.Color('#74b9ff') },
-  uHoleColor: { value: new THREE.Color('#4a8fd8') },
-  uLimbColor: { value: new THREE.Color('#ffe0b5') },
-  uHoleDir: { value: new THREE.Vector3(0, 1, 0) },
-  uSunDir: { value: sunDir.clone() },
-  uGradientStrength: { value: 0.72 },
-  uSunGlow: { value: 0.25 },
-  uCinematic: { value: 1 },
-  uSurfaceUp: { value: upDir.clone() },
-  uEast: { value: eastDir.clone() },
-  uNorth: { value: northDir.clone() },
-  uTime: { value: 12.0 },
-};
+const skyUniforms = createSkyUniforms();
+skyUniforms.uSunDir.value.copy(sunDir);
+skyUniforms.uCinematic.value = 1;
+skyUniforms.uTime.value = 12;
 const skyDome = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 20), createSkyMaterial(skyUniforms));
 skyDome.renderOrder = -100;
 scene.add(skyDome);

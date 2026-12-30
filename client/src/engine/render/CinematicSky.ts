@@ -1,6 +1,7 @@
-import { BackSide, MeshBasicNodeMaterial, NoBlending } from 'three/webgpu';
-import { Fn, If, vec2, vec3, float, uniform, reference, positionGeometry, varying,
+import { BackSide, Color, DataTexture, LinearFilter, MeshBasicNodeMaterial, NoBlending, RedFormat, RepeatWrapping, Vector3 } from 'three/webgpu';
+import { Fn, If, vec2, vec3, float, uniform, reference, texture, positionGeometry, varying,
   dot, fract, floor, mix, min, max, pow, sqrt, smoothstep, clamp } from 'three/tsl';
+import { DEFAULT_WORLD_LOOK, SKY_STYLE } from './WorldLook.ts';
 
 // Sin-free polynomial hashes avoid transcendental SFU stalls on full-screen sky passes.
 const cloudHash12 = Fn(([pIn]: [any]) => {
@@ -22,11 +23,35 @@ const cloudNoise = Fn(([point]: [any]) => {
     mix(cloudHash12(cell.add(vec2(0, 1))), cloudHash12(cell.add(1)), f.x), f.y);
 });
 
-const cloudFbm = (point: any, octaves = 5) => {
+// A single 64 KiB lattice replaces four hashes per noise lookup on the
+// daylight dome. Only random values are stored. Wind, light and cloud shapes
+// are evaluated continuously in the local sky frame.
+function skyNoise(material: MeshBasicNodeMaterial) {
+  const size = 256, data = new Uint8Array(size * size);
+  let seed = 0x532b814f;
+  for (let i = 0; i < data.length; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    data[i] = seed >>> 24;
+  }
+  const lattice = new DataTexture(data, size, size, RedFormat);
+  lattice.wrapS = lattice.wrapT = RepeatWrapping;
+  lattice.minFilter = lattice.magFilter = LinearFilter;
+  lattice.needsUpdate = true;
+  material.addEventListener('dispose', () => lattice.dispose());
+  return (p: any) => {
+    const cell = floor(p), f = fract(p);
+    const uv = cell.add(f.mul(f).mul(float(3).sub(f.mul(2)))).add(.5).div(size);
+    return texture(lattice, uv, float(0)).r;
+  };
+}
+
+const cloudFbm = (point: any, octaves = 5, noise: (p: any) => any = cloudNoise) => {
   const p = vec2(point).toVar(), value = float(0).toVar();
   let weight = .5;
   for (let i = 0; i < octaves; i++) {
-    value.addAssign(cloudNoise(p).mul(weight));
+    value.addAssign(noise(p).mul(weight));
     p.assign(vec2(p.x.mul(1.6).add(p.y.mul(1.2)), p.x.mul(-1.2).add(p.y.mul(1.6))).add(vec2(11.3, 7.1)));
     weight *= .5;
   }
@@ -45,10 +70,33 @@ const cloudBillow = Fn(([point]: [any]) => {
   return clamp(float(1).sub(sqrt(best).mul(1.25)), 0, 1);
 });
 
+export function createSkyUniforms() {
+  return {
+    uSkyColor: { value: new Color(DEFAULT_WORLD_LOOK.skyColor) },
+    uHoleColor: { value: new Color(DEFAULT_WORLD_LOOK.holeColor) },
+    uLimbColor: { value: new Color(DEFAULT_WORLD_LOOK.limbColor) },
+    uHoleDir: { value: new Vector3(1, 0, 0) },
+    uSunDir: { value: new Vector3(0, 1, 0) },
+    uGradientStrength: { value: 0.55 },
+    uSunGlow: { value: 0 },
+    uCinematic: { value: 0 },
+    uSurfaceUp: { value: new Vector3(0, 1, 0) },
+    uEast: { value: new Vector3(1, 0, 0) },
+    uNorth: { value: new Vector3(0, 0, 1) },
+    uTime: { value: 0 },
+    uStyled: { value: SKY_STYLE.daylight as number },
+    uDaylightClouds: { value: 1 },
+    uZenith: { value: new Vector3(...DEFAULT_WORLD_LOOK.zenith) },
+    uHorizon: { value: new Vector3(...DEFAULT_WORLD_LOOK.horizon) },
+    uCloudCover: { value: DEFAULT_WORLD_LOOK.cloudCover },
+    uCloudScale: { value: DEFAULT_WORLD_LOOK.cloudScale },
+  };
+}
+
 /** Procedural clouds and both sky quality modes share the scene HDR pipeline. */
-export function createSkyMaterial(values: Record<string, { value: any }>) {
-  const v = (key: string) => vec3(uniform(values[key].value));
-  const f = (key: string) => float(reference('value', 'float', values[key]));
+export function createSkyMaterial(values: ReturnType<typeof createSkyUniforms>) {
+  const v = ({ value }: { value: Vector3 | Color }) => value instanceof Color ? vec3(uniform(value)) : uniform(value);
+  const f = (entry: { value: number }) => float(reference('value', 'float', entry));
   // Draw right after opaque terrain bundles (via transparent queue with NoBlending and
   // negative renderOrder) so hardware Early-Z skips terrain-occluded sky fragments while
   // keeping cleared depth = 1.0 intact for HDR sun shafts and atmosphere reconstruction.
@@ -60,37 +108,37 @@ export function createSkyMaterial(values: Record<string, { value: any }>) {
     depthWrite: false,
     fog: false,
   });
+  const noise = skyNoise(material);
+  const fbm = (point: any, octaves: number) => cloudFbm(point, octaves, noise);
   material.colorNode = Fn(() => {
-    const dir = varying(positionGeometry.normalize()).normalize(), sun = v('uSunDir');
-    const sunDot = max(dot(dir, sun), 0), height = dot(dir, v('uSurfaceUp'));
-    const color = mix(v('uSkyColor'), v('uHoleColor'), smoothstep(.15, .95, dot(dir, v('uHoleDir'))).mul(f('uGradientStrength'))).toVar();
-    color.assign(mix(color, v('uLimbColor'), smoothstep(.25, .9, dot(dir, sun)).mul(f('uGradientStrength')).mul(.5)));
-    color.addAssign(vec3(1, .78, .48).mul(pow(sunDot, 32).add(pow(sunDot, 256))).mul(f('uSunGlow')));
-    If(f('uStyled').greaterThan(.5), () => {
+    const dir = varying(positionGeometry.normalize()).normalize(), sun = v(values.uSunDir), up = v(values.uSurfaceUp);
+    const sunDot = clamp(dot(dir, sun), 0, 1), height = dot(dir, up);
+    const style = f(values.uStyled), color = vec3(0).toVar();
+    If(style.equal(SKY_STYLE.cumulus).or(style.equal(SKY_STYLE.banks)), () => {
       // World-styled daylight: deep zenith, luminous horizon and towering fair-weather cumulus.
-      color.assign(mix(v('uHorizon'), v('uZenith'), pow(clamp(height, 0, 1), .55)));
-      color.assign(mix(color, mix(v('uHorizon'), v('uZenith'), .35), smoothstep(0, -.5, height)));
+      color.assign(mix(v(values.uHorizon), v(values.uZenith), pow(clamp(height, 0, 1), .55)));
+      color.assign(mix(color, mix(v(values.uHorizon), v(values.uZenith), .35), smoothstep(0, -.5, height)));
       color.addAssign(vec3(1, .72, .42).mul(pow(sunDot, 6)).mul(.16));
       color.addAssign(vec3(1, .8, .56).mul(pow(sunDot, 80)).mul(.9));
       color.addAssign(vec3(1, .9, .7).mul(smoothstep(.9994, .9998, sunDot)).mul(10));
-      If(f('uStyled').greaterThan(1.5).and(height.greaterThan(.005)), () => {
+      If(style.equal(SKY_STYLE.banks).and(height.greaterThan(.005)), () => {
         // Project onto the sky dome instead of a horizontal sheet. The
         // angular scale stays finite at the horizon and the banks retain
         // vertical relief when viewed from the opposite side of the lake.
-        const east = v('uEast'), north = v('uNorth'), time = f('uTime');
+        const east = v(values.uEast), north = v(values.uNorth), time = f(values.uTime);
         const local = vec2(dot(dir,east), dot(dir,north));
         const wind = vec2(time.mul(.003),time.mul(-.006));
-        const p = local.div(height.add(.92)).mul(f('uCloudScale').mul(8.7)).add(wind).add(vec2(16.5, 4.5));
+        const p = local.div(height.add(.92)).mul(f(values.uCloudScale).mul(8.7)).add(wind).add(vec2(16.5, 4.5));
         const towardsLight = local.mul(-.68).add(vec2(dot(sun,east),dot(sun,north)).mul(.43));
         const envelope = (q: any) => cloudFbm(q.mul(.87), 4).mul(.72)
           .add(cloudBillow(q.mul(1.7)).mul(.16)).add(cloudNoise(q.mul(.43)).mul(.12));
         const band = smoothstep(.075,.2,height).oneMinus().mul(.085);
-        const shape = envelope(p).add(band).sub(f('uCloudCover'));
+        const shape = envelope(p).add(band).sub(f(values.uCloudCover));
         If(shape.greaterThan(-.13), () => {
           const detail = cloudFbm(p.mul(6.4).add(16), 5);
           const density = shape.add(detail.sub(.5).mul(.3));
           const mask = smoothstep(-.025,.061,density).mul(smoothstep(.012,.1,height));
-          const sunward = envelope(p.add(towardsLight.mul(.14))).add(band).sub(f('uCloudCover'));
+          const sunward = envelope(p.add(towardsLight.mul(.14))).add(band).sub(f(values.uCloudCover));
           const lit = clamp(density.sub(sunward).mul(5.9).add(.49), 0, 1);
           const silver = smoothstep(-.04,.082,sunward).oneMinus().mul(.7);
           const bright = mix(vec3(.46,.56,.74), vec3(1.92,1.87,1.82), lit);
@@ -101,11 +149,11 @@ export function createSkyMaterial(values: Record<string, { value: any }>) {
         const mist = smoothstep(.58,.8,cloudFbm(p.mul(vec2(5,1.5)).add(wind).add(41),4));
         color.assign(mix(color,vec3(1.18,1.3,1.56),mist.mul(.29)));
       }).ElseIf(height.greaterThan(.012), () => {
-        const time = f('uTime'), east = v('uEast'), north = v('uNorth');
+        const time = f(values.uTime), east = v(values.uEast), north = v(values.uNorth);
         const wind = vec2(time.mul(.004), time.mul(.0015));
         const plane = vec2(dot(dir, east), dot(dir, north)).div(max(height, .012));
-        const cloudUv = plane.mul(f('uCloudScale')).add(wind);
-        const cover = f('uCloudCover'), bias = cover.mul(.5).add(.72);
+        const cloudUv = plane.mul(f(values.uCloudScale)).add(wind);
+        const cover = f(values.uCloudCover), bias = cover.mul(.5).add(.72);
         const baseNoise = cloudNoise(cloudUv.mul(.55).add(vec2(3.7, 8.1))).mul(.9).sub(bias);
         const density = float(-1).toVar();
         If(baseNoise.greaterThan(-.78), () => {
@@ -130,32 +178,71 @@ export function createSkyMaterial(values: Record<string, { value: any }>) {
           cloudColor.addAssign(vec3(1, .78, .5).mul(pow(sunDot, 10)).mul(.3));
           // Distant clouds melt into the horizon haze.
           const fade = smoothstep(.012, .22, height);
-          color.assign(mix(color, mix(v('uHorizon').mul(1.1), cloudColor, fade), cloud.mul(.96)));
+          color.assign(mix(color, mix(v(values.uHorizon).mul(1.1), cloudColor, fade), cloud.mul(.96)));
         });
       });
-    }).ElseIf(f('uCinematic').greaterThan(.5), () => {
-      color.assign(mix(vec3(.35, .58, .94), vec3(.018, .09, .34), pow(max(height, 0), .45)));
+    }).ElseIf(f(values.uCinematic).greaterThan(.5), () => {
+      color.assign(mix(v(values.uHorizon), v(values.uZenith), pow(max(height,0),.42).mul(smoothstep(0,.075,height))));
       color.addAssign(vec3(1, .56, .22).mul(pow(sunDot, 8)).mul(.26));
       color.addAssign(vec3(1, .69, .35).mul(pow(sunDot, 96)).mul(1.35));
       color.addAssign(vec3(1, .86, .59).mul(smoothstep(.99945, .99978, sunDot)).mul(12));
-      If(height.greaterThan(.015), () => {
-        const time = f('uTime'), east = v('uEast'), north = v('uNorth');
+      // Both cloud layers have zero opacity below this elevation.
+      If(height.greaterThan(.08), () => {
+        const time = f(values.uTime), east = v(values.uEast), north = v(values.uNorth);
         const wind = vec2(time.mul(.008), time.mul(.003));
-        const cloudUv = vec2(dot(dir, east), dot(dir, north)).div(max(height, .015)).mul(1.65).add(wind);
-        const broad = cloudNoise(cloudUv.mul(.42).add(13));
-        const density = cloudFbm(cloudUv, 5).mul(.78).add(broad.mul(.22));
+        const cloudUv = vec2(dot(dir, east), dot(dir, north)).div(height).mul(f(values.uCloudScale)).add(wind);
+        const broad = noise(cloudUv.mul(.42).add(13));
+        const density = fbm(cloudUv, 5).mul(.78).add(broad.mul(.22));
         // Skip self-shadowing FBM on clear-sky pixels where cloud opacity is zero.
         If(density.greaterThan(.48), () => {
-          const cloud = smoothstep(.48, .69, density).mul(smoothstep(.08, .24, height));
-          const lit = cloudFbm(cloudUv.add(vec2(dot(sun, east), dot(sun, north)).mul(.16)), 3).mul(.78).add(broad.mul(.22));
+          const cloud = smoothstep(.48, .63, density).mul(smoothstep(.08, .24, height));
+          const lit = fbm(cloudUv.add(vec2(dot(sun, east), dot(sun, north)).mul(.16)), 3).mul(.78).add(broad.mul(.22));
           const silver = clamp(density.sub(lit).mul(7).add(.35), 0, 1);
-          const cloudColor = mix(vec3(.38, .49, .65), vec3(1.3, 1.26, 1.16), silver)
+          const cloudColor = mix(vec3(.26, .4, .63), vec3(1.62, 1.55, 1.4), silver)
             .add(vec3(1, .69, .36).mul(pow(sunDot, 16)).mul(cloud.oneMinus()).mul(.8));
           color.assign(mix(color, cloudColor, cloud.mul(.96)));
         });
-        const wisps = smoothstep(.62, .79, cloudFbm(cloudUv.mul(vec2(.5, 2.4)).add(wind.mul(.6)).add(29), 3));
+        const wisps = smoothstep(.62, .79, fbm(cloudUv.mul(vec2(.5, 2.4)).add(wind.mul(.6)).add(29), 3));
         color.assign(mix(color, vec3(1.25, 1.3, 1.4), wisps.mul(.22).mul(smoothstep(.08, .3, height))));
       });
+    }).Else(() => {
+      // Daylight on the standard presets. Preserve the torus hole cue while
+      // giving the sky a brighter horizon and a blue falloff below the islands.
+      const strength = f(values.uGradientStrength);
+      const hole = smoothstep(.15,.95,dot(dir,v(values.uHoleDir))).mul(strength);
+      const lower = mix(v(values.uSkyColor),v(values.uHoleColor),hole);
+      const horizon = mix(lower,v(values.uLimbColor),smoothstep(-.65,0,height).mul(.42));
+      color.assign(mix(horizon, v(values.uZenith), pow(clamp(height,0,1),.39).mul(smoothstep(0,.095,height))));
+      color.addAssign(vec3(1,.64,.32).mul(pow(sunDot,7)).mul(.18));
+      color.addAssign(vec3(1,.76,.45).mul(pow(sunDot,85)).mul(f(values.uSunGlow).mul(6)));
+      color.addAssign(vec3(1,.9,.65).mul(smoothstep(.99937,.99963,sunDot)).mul(6));
+      If(f(values.uDaylightClouds).greaterThan(.5).and(height.greaterThan(.055)), () => {
+        // A finite projection keeps the smallest wisps from aliasing at the
+        // horizon. Sample the coarse field again toward the light for relief.
+        const east = v(values.uEast), north = v(values.uNorth);
+        const wind = vec2(.008,.003).mul(f(values.uTime));
+        const p = vec2(dot(dir,east),dot(dir,north)).div(height.add(.34)).mul(f(values.uCloudScale).mul(1.75)).add(wind);
+        const field = fbm(p,4).add(noise(p.mul(19)).sub(.5).mul(.064));
+        const mask = smoothstep(f(values.uCloudCover),f(values.uCloudCover).add(.057),field)
+          .mul(smoothstep(.055,.25,height));
+        If(mask.greaterThan(0), () => {
+          const offset = vec2(dot(sun,east),dot(sun,north)).mul(.18);
+          // The two-octave sum carries 4/5 of the density field's weight.
+          const light = clamp(field.sub(fbm(p.add(offset),2).mul(1.25)).mul(4).add(.27),0,1);
+          const shade = mix(vec3(.23,.39,.64),vec3(1.56,1.47,1.32),light);
+          const rim = smoothstep(.5,.61,field).oneMinus().mul(pow(sunDot,6));
+          color.assign(mix(color,shade.add(vec3(1,.76,.5).mul(rim)),mask.mul(.89)));
+        });
+      });
+    });
+    // Below the floating terrain, let the sky fall away into a soft cloud
+    // deck. The downward projection fades out well before the horizon.
+    If(style.equal(SKY_STYLE.daylight).and(f(values.uDaylightClouds).greaterThan(.5)).and(height.lessThan(-.035)), () => {
+      const local = vec2(dot(dir,v(values.uEast)),dot(dir,v(values.uNorth)));
+      const p = local.mul(2.4).div(height.negate().add(.2)).add(vec2(.004,.0015).mul(f(values.uTime)));
+      const mist = smoothstep(.36,.68,fbm(p.add(27),5));
+      const sea = mix(vec3(.056,.21,.56),vec3(.94,1.15,1.37),mist);
+      color.assign(mix(color,sea,smoothstep(.035,.52,height.negate()).mul(.68)));
     });
     return color;
   })();

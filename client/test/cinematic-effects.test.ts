@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { CinematicEffects } from '../src/engine/render/CinematicEffects.ts';
+import { DEFAULT_WORLD_LOOK, type WorldLook } from '../src/engine/render/WorldLook.ts';
+
+test('a reused atmosphere restores daylight haze and sun shafts after a custom look', () => {
+  const effects = new CinematicEffects();
+  const colors = () => [effects.hazeColor, effects.sunHazeColor, effects.shaftColor].map(color => color.value.toArray());
+  const customLook: WorldLook = {
+    ...DEFAULT_WORLD_LOOK,
+    hazeColor: [0.13, 0.048, 0.29],
+    sunHazeColor: [0.47, 0.085, 0.23],
+    shaftColor: [0.62, 0.15, 0.29],
+  };
+  effects.setAtmosphere(DEFAULT_WORLD_LOOK);
+  const daylight = colors();
+  effects.setAtmosphere(customLook);
+  colors().forEach((color, i) => assert.notDeepEqual(color, daylight[i]));
+  effects.setAtmosphere(DEFAULT_WORLD_LOOK);
+  assert.deepEqual(colors(), daylight);
+  effects.dispose();
+});
 
 test('cinematic buffers follow render resolution and cap HDR allocation while retaining aspect ratio', () => {
   const effects = new CinematicEffects();

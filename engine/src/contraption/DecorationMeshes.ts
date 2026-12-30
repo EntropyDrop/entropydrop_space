@@ -9,9 +9,9 @@ import {
 } from '../voxel/VoxelMaterials.ts';
 import { createVoxelTranslucentMaterial } from '../render/VoxelTranslucency.ts';
 import * as THREE from 'three/webgpu';
-import { attribute, mat3, mat4, vec3, vec4, dot, output } from 'three/tsl';
+import { attribute, mat3, mat4, vec3, vec4, dot } from 'three/tsl';
 import { bendPointForView, hookSceneMaterials } from '../torus/TorusWorld.ts';
-import { createVoxelEmissiveMaterial, voxelEmissionColor, voxelEmissionMask } from '../render/VoxelEmission.ts';
+import { createVoxelEmissiveMaterial } from '../render/VoxelEmission.ts';
 import { applyVoxelMetalNodes, createVoxelMetalMaterial } from '../render/VoxelMetal.ts';
 import type { DecorationDefinition } from './Decorations.ts';
 
@@ -105,7 +105,8 @@ function syncInstanceColor(handle: THREE.Mesh) {
 }
 
 function createBatch(materialId: number, capacity: number): Batch {
-  const material = materialId === 1 ? createVoxelEmissiveMaterial()
+  const tint = attribute<'vec4'>('decorationTint', 'vec4');
+  const material = materialId === 1 ? createVoxelEmissiveMaterial(tint)
     : materialId === 2 ? createVoxelTranslucentMaterial(false)
     : new THREE.MeshStandardNodeMaterial({ roughness: 0.85, metalness: 0 });
   const columns = [0, 1, 2, 3].map(column => attribute<'vec4'>(`decorationMatrix${column}`, 'vec4'));
@@ -115,13 +116,8 @@ function createBatch(materialId: number, capacity: number): Batch {
   const normalMatrix = mat3(columns[0].xyz, columns[1].xyz, columns[2].xyz);
   const scaleSq = vec3(dot(columns[0].xyz, columns[0].xyz), dot(columns[1].xyz, columns[1].xyz), dot(columns[2].xyz, columns[2].xyz));
   material.userData.flatNormalNode = normalMatrix.mul(attribute<'vec3'>('normal', 'vec3').div(scaleSq));
-  const tint = attribute<'vec4'>('decorationTint', 'vec4');
-  const color = tint.xyz;
-  // Emission takes raw sRGB tint plus relative strength in tint.w and retains the HDR mask; ordinary tint is linear.
-  if (materialId === 1) {
-    material.colorNode = voxelEmissionColor(color, tint.w);
-    material.outputNode = vec4(output.rgb, output.a.add(voxelEmissionMask.mul(tint.w)));
-  } else {
+  if (materialId !== 1) {
+    const color = tint.xyz;
     material.colorNode = color;
     if (materialId === 2) material.opacityNode = tint.w;
     else applyVoxelMetalNodes(material as THREE.MeshStandardNodeMaterial, tint.w, color, 0.85, 0);

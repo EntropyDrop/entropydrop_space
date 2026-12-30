@@ -194,6 +194,8 @@ export class EmissiveBloom {
   readonly ssrEnabled = uniform(1);
   /** Per-world grade before tone mapping; 1 leaves colours unchanged. */
   readonly saturation = uniform(1);
+  readonly bloomScale = uniform(1);
+  readonly emissionScale = uniform(1);
   private readonly bloom: BoundedBloom;
   private readonly pipeline: THREE.RenderPipeline;
   private readonly size = new THREE.Vector2();
@@ -221,8 +223,8 @@ export class EmissiveBloom {
       inverseProjection: this.inverseProjection,
       enabled: this.ssrEnabled,
     });
-    this.bloom = new BoundedBloom(vec4(emissiveBloomColor(sceneColor), 1), EMISSIVE_BLOOM_STRENGTH, 1280);
-    const graded = reflected.add(this.bloom.rgb);
+    this.bloom = new BoundedBloom(vec4(emissiveBloomColor(sceneColor).mul(this.bloomScale), 1), EMISSIVE_BLOOM_STRENGTH, 1280);
+    const graded = reflected.mul(mix(1, this.emissionScale, emissiveCoverage(sceneColor))).add(this.bloom.rgb);
     const luminance = dot(graded, vec3(.2126, .7152, .0722));
     this.pipeline = new THREE.RenderPipeline(renderer, vec4(max(mix(vec3(luminance), graded, this.saturation), vec3(0)), 1));
   }

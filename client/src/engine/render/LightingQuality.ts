@@ -37,7 +37,7 @@ const cinematicLighting = {
   sunGlow: 0.24,
 };
 
-/** Medium preserves the existing daylight look and GPU budget. */
+/** Medium pairs a warm key with cool ambient light without adding a fill pass. */
 export const LIGHTING_PRESETS: Readonly<Record<LightingQuality, LightingPreset>> = {
   low: {
     label: 'Low',
@@ -59,15 +59,15 @@ export const LIGHTING_PRESETS: Readonly<Record<LightingQuality, LightingPreset>>
     description: 'Natural daylight with local soft shadows · balanced',
     shadowMapSize: 1024,
     shadowExtent: 45,
-    sunColor: 0xfffaed,
-    sunIntensity: 1.5,
-    hemisphereIntensity: 0.8,
-    hemisphereSkyColor: 0xffffff,
-    hemisphereGroundColor: 0x556644,
+    sunColor: 0xffefd5,
+    sunIntensity: 1.72,
+    hemisphereIntensity: 0.9,
+    hemisphereSkyColor: 0xe2efff,
+    hemisphereGroundColor: 0x8995a2,
     fillIntensity: 0,
     exposure: 1.15,
     skyGradient: 0.55,
-    sunGlow: 0,
+    sunGlow: 0.12,
   },
   high: {
     label: 'High',

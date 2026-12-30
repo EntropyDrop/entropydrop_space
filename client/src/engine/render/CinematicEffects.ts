@@ -10,6 +10,8 @@ import { VoxelRayTracing } from './VoxelRayTracing.ts';
 import type { WorldLook } from './WorldLook.ts';
 
 const ATMOSPHERE_BLOOM_STRENGTH = .06;
+const DAYLIGHT_HAZE = [.78,.58,.38] as const;
+const DAYLIGHT_SHAFTS = [1,.72,.38] as const;
 const fullscreen = (node: any, name: string) => {
   const material = Object.assign(new THREE.NodeMaterial(), { name, depthTest: false, depthWrite: false, toneMapped: false });
   material.fragmentNode = node;
@@ -37,6 +39,10 @@ export class CinematicEffects {
   readonly sunUv = uniform(new THREE.Vector2());
   readonly sunVisibility = uniform(0);
   readonly hazeColor = uniform(new THREE.Vector3(.24,.40,.62));
+  readonly sunHazeColor = uniform(new THREE.Vector3(...DAYLIGHT_HAZE));
+  readonly shaftColor = uniform(new THREE.Vector3(...DAYLIGHT_SHAFTS));
+  readonly bloomScale = uniform(1);
+  readonly emissionScale = uniform(1);
   readonly hazeDensity = uniform(.00012);
   readonly hazeStrength = uniform(.32);
   readonly saturation = uniform(1.12);
@@ -221,21 +227,22 @@ export class CinematicEffects {
         }
         const mist = exp(max(elevation.mul(distance).add(12),0).mul(-.012));
         const haze = exp(distance.mul(mist.mul(.0005).add(this.hazeDensity)).negate()).oneMinus().mul(this.hazeStrength);
-        const hazeColor = mix(this.hazeColor,vec3(.78,.58,.38),pow(max(dot(ray,this.sunDirection),0),8));
+        const hazeColor = mix(this.hazeColor,this.sunHazeColor,pow(max(dot(ray,this.sunDirection),0),8));
         color.assign(mix(color,hazeColor,haze.mul(coverage.oneMinus())));
       });
+      color.mulAssign(mix(1, this.emissionScale, coverage));
       const luminance = dot(color,vec3(.2126,.7152,.0722)).toVar();
       color.assign(mix(vec3(luminance),color,this.saturation));
       color.mulAssign(mix(vec3(.91,.97,1.06),vec3(1.035,1.015,.96),smoothstep(.05,.9,luminance)));
       If(p.z.negate().greaterThan(.8).and(this.sunVisibility.greaterThan(0)), () => {
-        color.addAssign(vec3(1,.72,.38).mul(effects.w).mul(coverage.oneMinus()));
+        color.addAssign(this.shaftColor.mul(effects.w).mul(coverage.oneMinus()));
       });
       return vec4(max(color,vec3(0)),1);
     })(), 'Space.Ultra.Atmosphere');
     const scene = colorAt(uv()), atmosphere = texture(this.atmosphereTarget.texture);
     const highlights = atmosphere.rgb.mul(smoothstep(1.5,1.51,dot(atmosphere.rgb,vec3(.2126,.7152,.0722))));
     const bloomSource = highlights.mul(emissiveCoverage(scene).oneMinus())
-      .add(emissiveBloomColor(scene).mul(EMISSIVE_BLOOM_STRENGTH / ATMOSPHERE_BLOOM_STRENGTH));
+      .add(emissiveBloomColor(scene).mul(this.bloomScale).mul(EMISSIVE_BLOOM_STRENGTH / ATMOSPHERE_BLOOM_STRENGTH));
     this.bloom = new BoundedBloom(vec4(bloomSource,1),ATMOSPHERE_BLOOM_STRENGTH,1280);
     this.output = fullscreen(Fn(() => {
       const color = renderOutput(vec4(atmosphere.rgb.add(this.bloom.rgb),1),THREE.AgXToneMapping,THREE.SRGBColorSpace).rgb.toVar();
@@ -321,6 +328,10 @@ export class CinematicEffects {
 
   setAtmosphere(look: Readonly<WorldLook>) {
     this.hazeColor.value.set(...look.hazeColor);
+    this.sunHazeColor.value.fromArray(look.sunHazeColor ?? DAYLIGHT_HAZE);
+    this.shaftColor.value.fromArray(look.shaftColor ?? DAYLIGHT_SHAFTS);
+    this.bloomScale.value = look.bloomScale ?? 1;
+    this.emissionScale.value = look.emissionScale ?? 1;
     this.hazeDensity.value = look.hazeDensity;
     this.hazeStrength.value = look.hazeStrength;
     this.saturation.value = 1.12 * look.saturation;

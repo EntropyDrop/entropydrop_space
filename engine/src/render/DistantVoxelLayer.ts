@@ -5,7 +5,7 @@ import { StaticTerrainGroup } from './StaticTerrainGroup.ts';
 import { SurfaceBatch } from './SurfaceBatch.ts';
 import { alignedInstanceAttribute, terrainCoverage, terrainDither, discardWhen } from './NodeMaterials.ts';
 import { Fn, If, attribute, clamp, uniform, reference, vec2, vec3, vec4, positionGeometry, varying, float, uint, screenCoordinate, output, texture } from 'three/tsl';
-import { voxelEmissionColor, voxelEmissionMask } from './VoxelEmission.ts';
+import { voxelEmissionColor, voxelEmissionMask, voxelEmissionTransmission } from './VoxelEmission.ts';
 import { applyVoxelMetalNodes } from './VoxelMetal.ts';
 import { VOXEL_METAL_POLISH_STEPS, VoxelMaterialIds } from '../voxel/VoxelMaterials.ts';
 import { computeBentBoundsSphere, flatViewDistance, getFlatViewWindow, getWorldProjection, hookSceneMaterials,
@@ -126,7 +126,7 @@ export function createVoxelSurfaceMaterial(mask: THREE.DataTexture, coverage: TH
   );
   const emissionLevel = rawMaterial.greaterThanEqual(101.5).and(rawMaterial.lessThanEqual(201.5))
     .select(rawMaterial.sub(101), rawMaterial.greaterThan(.5).and(rawMaterial.lessThan(1.5)).select(float(50), float(0)));
-  const emissionStrength = emissionLevel.div(50);
+  const emissionStrength = emissionLevel.div(50).mul(voxelEmissionTransmission);
   result.outputNode = emissionLevel.greaterThan(.5)
     .select(vec4(voxelEmissionColor(surfaceColor, emissionStrength), voxelEmissionMask.mul(emissionStrength).add(1)), metalOutput);
   result.userData.sharedTerrainMaterial = true;
