@@ -332,6 +332,32 @@ files in `.local/space-test-accounts/localhost/`, and open
 to the same world, set `SPACE_DEV_MAX_ONLINE_PLAYERS=100` on the development
 Space API and run the updated client. [Server configuration](server/README.md)
 
+## Space usage metrics
+
+The production web client at `space.entropydrop.com` sends a small set of
+events to the same self-hosted Umami site as the main website. The production
+build reads `UMAMI_WEBSITE_ID` and `UMAMI_SCRIPT_URL` from the backend's
+production environment. It sends only the fixed route `/space/play`, an event
+name, the mode, and applicable map, failure or time categories. It never sends
+the game URL, player identity, world ID, authorization data, exception text or
+game input. Requests omit credentials and referrers.
+
+- `space_ready` records a successful game start after terrain and shader preparation.
+- `space_load_failed` distinguishes missing WebGPU, login, unavailable worlds
+  and other startup errors.
+- `space_play_5m` records five cumulative minutes of visible play.
+  `space_play_duration` records a time range when the page exits. The welcome
+  screen, modal dialogs, mobile menu, orientation prompt and hidden tabs do
+  not count toward play time.
+
+Development, standalone offline copies, tutorials, administration pages and
+automated browsers are excluded. The client respects Do Not Track, Global
+Privacy Control and the `umami.disabled` preference on the current origin.
+The hosted offline page has no analytics network access. It leaves the latest
+summary in the tab's session storage, with no identifiers. The main site
+consumes and removes it when that tab returns, ignoring summaries older than
+30 minutes. Closing the tab before returning loses the offline events.
+
 ## Offline build
 
 ```sh

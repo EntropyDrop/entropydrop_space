@@ -34,6 +34,10 @@ def main():
     google_client_id = (settings.get("GOOGLE_CLIENT_ID") or "").strip()
     if not google_client_id.endswith(".apps.googleusercontent.com"):
         raise RuntimeError("Production GOOGLE_CLIENT_ID is missing or invalid")
+    website = (settings.get("UMAMI_WEBSITE_ID") or "").strip()
+    script = (settings.get("UMAMI_SCRIPT_URL") or "").strip()
+    if not website or script != "https://analytics.entropydrop.com/script.js":
+        raise RuntimeError("Production Umami configuration is missing or invalid")
     env = {
         **os.environ,
         "VITE_API_BASE_URL": "https://api.entropydrop.com",
@@ -41,6 +45,8 @@ def main():
         "VITE_MAIN_SITE_ORIGIN": "https://entropydrop.com",
         "VITE_SPACE_URL": "https://space.entropydrop.com/",
         "VITE_GOOGLE_CLIENT_ID": google_client_id,
+        "VITE_UMAMI_WEBSITE_ID": website,
+        "VITE_UMAMI_SCRIPT_URL": script,
     }
     if target in ("all", "space"):
         print("[build] Building Space client...", flush=True)

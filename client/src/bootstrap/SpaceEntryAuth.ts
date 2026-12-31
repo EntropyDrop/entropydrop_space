@@ -1,3 +1,4 @@
+import { reportEntryFailure } from './SpaceAnalytics.ts';
 import { mainSiteUrl, spaceLoginUrl } from './SpaceSiteLinks.ts';
 import { ensureSpaceAccessToken, installSpaceAuthFetchInterceptor } from './SpaceAuthSession.ts';
 
@@ -164,6 +165,7 @@ export function renderEntryError(error: unknown) {
           { label: 'Back to Main Site', url: mainSiteUrl('/space/intro'), secondary: true }
         ]
       );
+  reportEntryFailure(entryError.code);
   const gate = document.getElementById('space-entry-gate');
   const status = document.getElementById('space-entry-status');
   const actionContainer = document.getElementById('space-entry-actions');

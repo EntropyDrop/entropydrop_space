@@ -1,3 +1,4 @@
+import { reportEntryFailure } from './SpaceAnalytics.ts';
 import {
   DEFAULT_PLAYER_SKIN_URL,
   type PlayerPositionPayload,
@@ -107,6 +108,7 @@ export async function enterOfflineSpace(startGame: (
     report(100, 'Offline world ready');
     if (gate) { gate.hidden = true; gate.style.display = 'none'; }
   } catch (error) {
+    reportEntryFailure();
     if (status) status.textContent = `Could not start the offline world: ${error instanceof Error ? error.message : String(error)}`;
     progress?.classList.add('failed');
     if (action) {

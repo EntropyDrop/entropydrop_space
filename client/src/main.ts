@@ -1,3 +1,4 @@
+import { reportGameReady } from './bootstrap/SpaceAnalytics.ts';
 import './style.css';
 import type { SpaceCompanion } from './bootstrap/SpaceCompanion.ts';
 import { SpaceEntryError, type SpaceEntryAuth } from './bootstrap/SpaceEntryAuth.ts';
@@ -836,6 +837,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
         reportProgress(99, 'Preparing character animations…');
         await game.sceneRenderer.preparePlayerPipelines();
         game.start();
+        reportGameReady(session.world.slug, spaceUiStore);
         if (appearance) {
           void import('./bootstrap/CompanionView.ts').then(async ({ CompanionView }) => {
             const pet = await CompanionView.create(game.sceneRenderer.scene, game.world, appearance);
@@ -879,6 +881,7 @@ export async function startSpaceGame(auth?: SpaceEntryAuth): Promise<void> {
       reportProgress(99, 'Preparing character animations…');
       await game.sceneRenderer.preparePlayerPipelines();
       game.start();
+      reportGameReady(session.world.slug, spaceUiStore);
       if (!game.offline && session.token && session.account_api_origin) {
         const origin = session.account_api_origin;
         // No account dependency on the startup path, in tutorials or offline worlds.
