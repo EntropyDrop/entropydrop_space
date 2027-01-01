@@ -25,6 +25,46 @@ test('optional Ultra source detail yields to the base view including after a mov
   }
 });
 
+test('Ultra keeps current detail ahead of old sources and never reloads an intermediate level for retention', () => {
+  const available = [64, 32, 16, 8, 4, 2, 1].map((sample_size, byte_length) => ({ sample_size, byte_length }));
+  const requests = [
+    { key: 'old', available, demand: { sampleSize: 8, baseSampleSize: 8, priority: 500 }, previous: { sampleSize: 1 } },
+    { key: 'view', available, demand: { sampleSize: 4, baseSampleSize: 8, priority: 600 } },
+    { key: 'distant', available, demand: { sampleSize: 8, baseSampleSize: 8, priority: 1400 }, previous: { sampleSize: 4 } },
+  ];
+  const plan = (budget: number) => {
+    const levels = selectSurfaceLevels(requests, budget, 3);
+    return requests.map(({ key }) => levels.get(key)!.sample_size);
+  };
+  assert.deepEqual(plan(9), [8, 8, 8]);
+  assert.deepEqual(plan(10), [8, 4, 8], 'the requested level beats the old source at a shorter distance');
+  assert.deepEqual(plan(11), [8, 4, 4], 'retain the larger projected cells first');
+  assert.deepEqual(plan(13), [8, 4, 4], 'spare bytes do not justify reading a 2 m file for the old source');
+  assert.deepEqual(plan(14), [1, 4, 4]);
+  requests[0].available = available.slice(0, -1);
+  assert.deepEqual(plan(14), [8, 4, 4], 'an unavailable level cannot be retained');
+});
+
+test('a four-district crossing keeps installed far sources but defers new ones under pressure', () => {
+  const near = Array.from({ length: 4 }, (_, i) => ({
+    key: String(i), demand: { sampleSize: 32, baseSampleSize: 32, priority: i },
+    available: [{ sample_size: 64, byte_length: 2 }, { sample_size: 32, byte_length: 12 }],
+  }));
+  const plan = (budget: number, sampleSize: number) => {
+    const levels = selectSurfaceLevels([...near, {
+      key: 'far', demand: { sampleSize: 32, baseSampleSize: 64, priority: 900 },
+      available: [{ sample_size: 64, byte_length: 2 }, { sample_size: 32, byte_length: 3 }],
+      previous: { sampleSize },
+    }], budget, 2);
+    for (const { key } of near) assert.equal(levels.get(key)!.sample_size, 32);
+    return levels.get('far')!.sample_size;
+  };
+  assert.equal(plan(42, 64), 64);
+  assert.equal(plan(42, 32), 32);
+  assert.equal(plan(40, 32), 64);
+  assert.equal(plan(56, 64), 32);
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(accept => { resolve = accept; });

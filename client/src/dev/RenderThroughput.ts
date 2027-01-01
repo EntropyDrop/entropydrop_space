@@ -19,6 +19,25 @@ export function throughputSummary(elapsedMs: number[], frames: number) {
   return { frames: elapsedMs.length * frames, completedPerSecond: 1000 / perFrame.mean, batchMsPerFrame: perFrame };
 }
 
+/** A WebGPU copy can include padding between rows and omit it on the
+ * last row. ImageData expects consecutive RGBA8 pixels at any viewport. */
+export function benchmarkRgba(pixels: Uint8Array, width: number, height: number) {
+  const rowBytes = width * 4, stride = Math.ceil(rowBytes / 256) * 256;
+  const length = rowBytes * height;
+  if (pixels.byteLength === length && pixels.buffer instanceof ArrayBuffer) {
+    return new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, length);
+  }
+  if (pixels.byteLength === length) return new Uint8ClampedArray(pixels);
+  if (pixels.byteLength !== stride * height && pixels.byteLength !== stride * (height - 1) + rowBytes) {
+    throw Error('Unexpected offscreen RGBA8 readback size.');
+  }
+  const output = new Uint8ClampedArray(length);
+  for (let y = 0; y < height; y++) {
+    output.set(pixels.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
+  }
+  return output;
+}
+
 /** Run only in an isolated local fixture. No display callbacks, timer readback or
  * canvas presentation in the measured submission/completion loop. */
 export async function measureRenderThroughput(game: any, surface: any, batches = 120, steps = 24, viewPitch = .2) {
@@ -115,12 +134,12 @@ export async function measureRenderThroughput(game: any, surface: any, batches =
     };
     const drain = () => device.queue.onSubmittedWorkDone();
     const capture = async () => {
-      // The two supported widths give a multiple of WebGPU's 256-byte row pitch.
-      const pixels = await renderer.readRenderTargetPixelsAsync(output, 0, 0, width, height);
-      if (!pixels.some((v: number, i: number) => i % 4 !== 3 && v > 0)) throw Error('Empty offscreen output.');
+      const bytes = await renderer.readRenderTargetPixelsAsync(output, 0, 0, width, height);
+      const pixels = benchmarkRgba(bytes, width, height);
+      if (!pixels.some((v, i) => i % 4 !== 3 && v > 0)) throw Error('Empty offscreen output.');
       const canvas = document.createElement('canvas');
       canvas.width = width; canvas.height = height;
-      const image = new ImageData(new Uint8ClampedArray(pixels), width, height);
+      const image = new ImageData(pixels, width, height);
       canvas.getContext('2d')!.putImageData(image, 0, 0);
       return canvas.toDataURL();
     };

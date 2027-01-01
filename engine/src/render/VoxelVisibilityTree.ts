@@ -26,6 +26,7 @@ type Node = { x: number; y: number; z: number; radius: number; ax: number; ay: n
  * Distance/facing caches are lazy and position-keyed, so turning reuses them. */
 export class VoxelVisibilityTree {
   private readonly nodes: Node[] = [];
+  private separatingPlane = -1;
   private readonly stamps: Float64Array;
   readonly result: Uint8Array;
   readonly selected: Uint32Array;
@@ -63,10 +64,25 @@ export class VoxelVisibilityTree {
     const count = n.end - n.start - (covered ? covered[n.end] - covered[n.start] : 0);
     if (reason === 1) this.back += count; else this.outside += count;
   }
+  /** Most terrain stays behind the same clip plane for many queries.
+   * Only reuse the plane index. Test the whole root again against the new
+   * camera, motion envelope and deformation before leaving the map empty. */
+  stillOutside(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
+    lengths: Float64Array, localOffset: number) {
+    const i = this.separatingPlane;
+    if (i < 0) return false;
+    const n = this.nodes[0], p = frustum.planes[i], normal = p.normal;
+    const x = camera.x - n.x, y = camera.y - n.y, z = camera.z - n.z;
+    const d = Math.sqrt(x * x + y * y + z * z);
+    const offset = d - n.radius > 256 + padding ? 0 : localOffset;
+    return normal.x * n.x + normal.y * n.y + normal.z * n.z + p.constant
+      + (n.radius + offset) * lengths[i] + padding + (d + n.radius) * angular < -.001;
+  }
   select(camera: THREE.Vector3, frustum: THREE.Frustum, padding: number, angular: number,
     flattening: boolean, position: number, distances: Float64Array, facing: Uint8Array, covered?: Uint32Array,
     lengths = voxelPlaneLengths(frustum, planeLengths), localOffset = Infinity) {
     this.positionTests = this.count = this.back = this.outside = 0;
+    this.separatingPlane = -1;
     if (!this.nodes.length) return this.result;
     // Thousands of trees can be queried in one frame. Reuse scratch for
     // depth-first traversal, preserving leaf order without per-tree closures.
@@ -98,6 +114,7 @@ export class VoxelVisibilityTree {
         const extent = n.radius * lengths[i];
         if (value + extent + outerMargin
           + (outside ? 0 : localOffset * lengths[i]) < -.001) {
+          if (index === 0) this.separatingPlane = i;
           this.reject(n, 2, covered); continue visit;
         }
         if (value - extent + innerMargin > .001) pending &= ~(1 << i);
@@ -172,7 +189,9 @@ function buildNodes(data: Float32Array, nodes: Node[], start: number, end: numbe
     node.deviation = Math.max(node.deviation, data[at + 7]);
   }
   const index = nodes.length; nodes.push(node);
-  if (end - start > 16) {
+  // At 24 blocks the extra boundary tests cost less than visiting
+  // another pair of nodes for most medium-sized terrain tiles.
+  if (end - start > 24) {
     const mid = (start + end) >>> 1;
     buildNodes(data, nodes, start, mid); node.right = buildNodes(data, nodes, mid, end);
   }

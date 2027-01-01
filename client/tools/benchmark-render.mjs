@@ -8,6 +8,7 @@ import { startGCTrace, summarizeCadence } from './benchmark-gc.ts';
 
 const { values: options } = parseArgs({ options: {
   help: { type: 'boolean', short: 'h' },
+  mobile: { type: 'boolean', default: false },
   'reference-maps': { type: 'boolean' }, 'screen-error': { type: 'boolean' },
   'gpu-auto': { type: 'boolean' }, hiz: { type: 'boolean' }, shadows: { type: 'string', default: 'off' },
   world: { type: 'string', default: 'aether-archipelago' }, out: { type: 'string' },
@@ -22,7 +23,8 @@ if (options.help) {
   console.log(`Usage: npm run bench:render -- [options]
   --world aether-archipelago | nature | copper-metropolis
   --channel chrome | chromium     Default chrome
-  --dpr 1 | 2                     Default 2 (2560 x 1440)
+  --dpr 1 | 2                     Default 2 (2560 x 1440 on desktop at full resolution)
+  --mobile                        Emulate a touch viewport (844 x 390 CSS px) on this GPU
   --batches N                     4-512 batches of eight frames, default 120
   --steps N                       1-64 moves of 16 m, default 24
   --pitch=RADIANS                 View angle from -1.5 to 1.5, default 0.2
@@ -70,7 +72,9 @@ let browser;
 try {
   await server.listen();
   browser = await chromium.launch({ channel: options.channel, headless: true });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: Number(options.dpr) });
+  const viewport = options.mobile ? { width: 844, height: 390 } : { width: 1280, height: 720 };
+  const page = await browser.newPage({ viewport, deviceScaleFactor: Number(options.dpr),
+    ...(options.mobile && { isMobile: true, hasTouch: true, screen: viewport }) });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') console.error(m.text().slice(0, 400)); });
@@ -102,6 +106,8 @@ try {
     layer.arena.localMapUpdates = !options['reference-maps'];
     const calibration = window.offlineGraphicsProfile ?? null;
     const preset = calibration?.preset;
+    if (options.mobile && (!navigator.maxTouchPoints || !matchMedia('(pointer: coarse)').matches
+      || (preset && preset.deviceClass !== 'mobile'))) throw Error('The mobile touch profile was not applied.');
     if (options.profile && (calibration?.profile !== options.profile || !preset
       || scene.getLightingQuality() !== preset.lightingQuality
       || scene.getShadowsEnabled() !== preset.shadowsEnabled
@@ -125,7 +131,9 @@ try {
       scene.setResolutionScale(1);
       if (scene.renderer.hasFeature('timestamp-query') && !auto.samples) throw Error('No automatic GPU samples');
     }
-    const config = { auto, calibration, world: options.world, userAgent: navigator.userAgent, vendor: info?.vendor, architecture: info?.architecture };
+    const config = { auto, calibration, world: options.world, userAgent: navigator.userAgent,
+      viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio, mobileEmulation: options.mobile },
+      vendor: info?.vendor, architecture: info?.architecture };
     if (options.motion) {
       const { sampleTurn } = await import('/space/app/src/dev/TurnPerformanceBenchmark.ts');
       const route = { kind: options.motion, frames: Number(options.frames ?? 720) };
@@ -141,6 +149,8 @@ try {
   if (result.run) result.run.cadence = summarizeCadence(result.run.samples);
   if (errors.length) throw Error(errors.join('\n'));
   const { images = [], ...data } = result;
+  if (data.viewport.width !== viewport.width || data.viewport.height !== viewport.height
+    || data.viewport.dpr !== Number(options.dpr)) throw Error('Unexpected benchmark viewport or device pixel ratio.');
   if (options.out) {
     await mkdir(dirname(options.out), { recursive: true });
     await writeFile(options.out, JSON.stringify(data) + '\n', { flag: 'wx' });
@@ -150,9 +160,10 @@ try {
   }
   if (result.run) {
     const { samples, counters, slowFrames, metrics, ...summary } = result.run;
-    console.log(JSON.stringify({ world: result.world, cpuRate: result.cpuRate, ...summary,
+    console.log(JSON.stringify({ world: result.world, viewport: result.viewport, cpuRate: result.cpuRate, ...summary,
       cpu: metrics.cpu, lod: metrics.lod, arena: metrics.arena }, null, 2));
-  } else console.log(JSON.stringify({ auto: result.auto, calibration: result.calibration, diagnostics: result.diagnostics, world: result.world, gpu: [result.vendor, result.architecture], workload: result.workload,
+  } else console.log(JSON.stringify({ auto: result.auto, calibration: result.calibration, diagnostics: result.diagnostics,
+    world: result.world, viewport: result.viewport, gpu: [result.vendor, result.architecture], workload: result.workload,
     runs: result.runs.map(({ frames, elapsedMs, gpuMs, ...summary }) => ({ ...summary, frames: frames.length })),
     updates: result.updates }, null, 2));
 } finally {

@@ -1214,6 +1214,16 @@ const TERRAIN_PRESETS = {
   },
 } as const;
 
+export function terrainRadiusForTier(tier: PerformanceTier, device: DeviceClass) {
+  return TERRAIN_PRESETS[device][tier].radius;
+}
+
+/** Mobile Ultra avoids the desktop cinematic post-processing chain. */
+export function lightingQualityForTier(tier: PerformanceTier, device: DeviceClass): LightingQuality {
+  return device === 'mobile'
+    ? ({ low: 'low', medium: 'medium', high: 'medium', ultra: 'high' } as const)[tier] : tier;
+}
+
 export function terrainSettingsForTier(tier: PerformanceTier, env: Pick<BenchmarkEnvironment, 'deviceClass' | 'deviceMemoryGiB'>) {
   const { area, data, geometry } = TERRAIN_PRESETS[env.deviceClass][tier];
   const memoryTight = env.deviceMemoryGiB !== null && env.deviceMemoryGiB <= 4;
@@ -1251,14 +1261,12 @@ export function selectGraphicsPreset(
     : tier === 'medium' && metrics.targetPixels > 3_000_000 && pixelScore < 48)) {
     resolutionScale = '0.5';
   }
-  // Mobile Ultra avoids the desktop cinematic post-processing chain.
-  const lightingQuality = mobile
-    ? ({ low: 'low', medium: 'medium', high: 'medium', ultra: 'high' } as const)[tier] : tier;
+  const lightingQuality = lightingQualityForTier(tier, env.deviceClass);
   return {
     tier, terrainTier, deviceClass: env.deviceClass, lightingQuality, resolutionScale,
     shadowsEnabled: tier === 'high' || tier === 'ultra',
     particlesEnabled: tier !== 'low',
-    renderDistance: TERRAIN_PRESETS[env.deviceClass][terrainTier].radius,
+    renderDistance: terrainRadiusForTier(terrainTier, env.deviceClass),
     distantSurfaceEnabled: true,
     distantSurfaceSettings: terrainSettingsForTier(terrainTier, env),
   };

@@ -21,11 +21,14 @@ export function voxelSubdivisionWorldArea(size: number, height: number, minimum:
   return 1.2 * size * size * stretch * stretch;
 }
 
-/** Extra projected area weight for Ultra, shared by source selection and
- * mesh selection. Keep 1/2 m refinement unchanged. The 8, 16 and 32+ m
- * transitions move out by 6%, 20% and 40% in distance, respectively. */
-export function voxelFarDetailWeight(size: number) {
-  return size >= 32 ? 1.4 ** 2 : size >= 16 ? 1.2 ** 2 : size >= 8 ? 1.06 ** 2 : 1;
+/** Source selection needs the upper bound before the finer level arrives.
+ * The planner interpolates in distance using the actual change of shape in
+ * each closed brick. Preserve the original Ultra reach on regular slabs. */
+export function voxelFarDetailWeight(size: number, detail = 1) {
+  if (size < 4) return 1;
+  const base = size >= 32 ? 1.4 : size >= 16 ? 1.2 : size >= 8 ? 1.06 : 1;
+  const limit = size >= 32 ? 2.25 : size >= 16 ? 3.8 : size >= 8 ? 4.6 : 1.3;
+  return (base + (limit - base) * detail) ** 2;
 }
 
 /** Flat, nearly uniform surfaces already accurate to half a pixel need no

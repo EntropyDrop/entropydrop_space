@@ -73,3 +73,30 @@ test('node bounds enclose every block at least as widely as exact lengths would'
     }
   }
 });
+
+test('cached rejection retests the separating plane with the new motion and deformation margins', () => {
+  const tree = new VoxelVisibilityTree(new Float32Array([0, 0, 0, 3, 0, 1, 0, .01, 0, 4, 0, 4]));
+  const camera = new THREE.Vector3(0, 0, 500);
+  const frustum = new THREE.Frustum();
+  for (const p of frustum.planes) p.setComponents(0, 1, 0, 500);
+  const edge = frustum.planes[2].setComponents(2, 0, 0, -40);
+  const lengths = voxelPlaneLengths(frustum, new Float64Array(6));
+  const outside = (padding = 2, angular = .01, offset = 0) =>
+    tree.stillOutside(camera, frustum, padding, angular, lengths, offset);
+  assert.equal(outside(), false);
+  tree.select(camera, frustum, 2, .01, true, 0, new Float64Array(1), new Uint8Array(1), undefined, lengths, 0);
+  assert.equal(tree.count, 0);
+  assert.equal(outside(), true);
+  assert.equal(outside(36), false);
+  assert.equal(outside(2, .1), false);
+  camera.z = 100;
+  assert.equal(outside(2, .01, 0), true);
+  assert.equal(outside(2, .01, 20), false);
+  edge.constant = -6;
+  assert.equal(outside(), false);
+  edge.constant = 40;
+  tree.select(camera, frustum, 2, .01, true, 1, new Float64Array(1), new Uint8Array(1), undefined, lengths, 0);
+  assert.equal(tree.count, 1);
+  edge.constant = -40;
+  assert.equal(outside(), false, 'a visible query cleared the old rejection');
+});

@@ -8,9 +8,9 @@ import { readResponseChunks, sha256Hex } from '../src/bootstrap/NetworkSafety.ts
 import { encodeVoxelLevels } from '@entropydrop/space-engine/worldgen/VoxelSurfaceGenerator.ts';
 import { DistantSurfaceLayer } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import { DistantVoxelLayer } from '@entropydrop/space-engine/render/DistantVoxelLayer.ts';
-import { TerrainHandoff } from '@entropydrop/space-engine/render/TerrainHandoff.ts';
-import { bendPoint, computeBentBoundsSphere } from '@entropydrop/space-engine/torus/TorusWorld.ts';
-import { voxelSubdivisionWorldArea } from '@entropydrop/space-engine/render/SurfaceSubdivision.ts';
+import { TerrainHandoff, TERRAIN_FADE_MS } from '@entropydrop/space-engine/render/TerrainHandoff.ts';
+import { bendPoint, computeBentBoundsSphere, getWorldProjection, setWorldProjection, setTorusViewCorrection } from '@entropydrop/space-engine/torus/TorusWorld.ts';
+import { voxelFarDetailWeight, voxelSubdivisionWorldArea } from '@entropydrop/space-engine/render/SurfaceSubdivision.ts';
 
 function fixture() {
   // At 8m source resolution, a floating bottom face at y=64 and its upper face
@@ -78,16 +78,111 @@ test('Ultra requests the matching finer source while stationary and releases hei
       return layer.getZoneDemand(16, 2).sampleSize;
     };
     assert.equal(demand(false), 16);
-    assert.equal(demand(true), 8);
+    assert.equal(demand(true), 4, 'Ultra can now request two finer levels for the occupied brick');
     assert.equal(layer.getZoneDemand(16, 2).baseSampleSize, 16, 'a second poll keeps the same optional upgrade');
     camera.rotateY(Math.PI); camera.updateMatrixWorld();
-    assert.equal(demand(true), 8, 'a turn cannot lower the requested resolution');
+    assert.equal(demand(true), 4, 'a turn cannot lower the requested resolution');
+    assert.equal(layer.getZoneDemand(16, 2), layer.getZoneDemand(16, 2), 'stationary polls reuse the same demand');
+    layer.setSettings({ dataBudgetMiB: 128 });
+    const limited = layer.getZoneDemand(16, 2);
+    assert.equal(limited.baseSampleSize, 16, 'the memory limit leaves the ordinary view intact');
+    assert.ok(limited.sampleSize > 4, 'a smaller budget scales down the extra reach at the same camera position');
+    layer.setSettings({ dataBudgetMiB: 512 });
+    assert.equal(layer.getZoneDemand(16, 2).sampleSize, 4);
+    layer.setSettings({ renderDistanceChunks: 32 });
+    assert.equal(layer.getZoneDemand(16, 2).sampleSize, 64, 'a settings change invalidates a stationary query');
+    layer.setSettings({ renderDistanceChunks: 2048 });
+    assert.equal(layer.getZoneDemand(16, 2).sampleSize, 4);
     assert.equal(demand(false), 16);
+    camera.position.x += 2350;
+    camera.updateMatrixWorld();
+    assert.equal(demand(true), 8, 'the next band still requests the intermediate source');
     layer.voxels.setFixedCellSizeForBenchmark(32);
     assert.equal(demand(true), 32);
   } finally {
     layer.removeZone(16, 2);
     layer.setEnabled(false);
+  }
+});
+
+test('optional detail follows the occupied brick across wrapped flat views, not the whole zone sphere', t => {
+  const projection = getWorldProjection();
+  setWorldProjection('flat');
+  const layer = new DistantSurfaceLayer();
+  t.after(() => {
+    layer.removeZone(16, 2);
+    layer.setEnabled(false);
+    setTorusViewCorrection(null);
+    setWorldProjection(projection);
+  });
+  layer.setSettings({ subdivisionSizePx2: 48, renderDistanceChunks: 2048 });
+  const camera = new THREE.PerspectiveCamera(75, 1.6, .1, 10000);
+  const reach = Math.sqrt(voxelSubdivisionWorldArea(8, 72, 64) * voxelFarDetailWeight(8) / 48)
+    * camera.projectionMatrix.elements[5] * 360;
+  camera.position.set(8192 + 32 - reach, 96, 1024 + 32);
+  const demand = () => {
+    setTorusViewCorrection(camera.position, true);
+    camera.updateMatrixWorld();
+    layer.updateView(camera, 720, true);
+    return layer.getZoneDemand(16, 2);
+  };
+  const zone = parseSurfaceZoneSnapshot(fixture());
+  layer.installZone(zone);
+  const near = demand();
+  assert.equal(near.sampleSize, 4);
+  assert.ok(near.baseSampleSize! >= 8);
+  camera.position.x += 16384;
+  assert.equal(demand().sampleSize, near.sampleSize);
+  layer.removeZone(16, 2);
+  const shifted = parseSurfaceZoneSnapshot(fixture());
+  for (const a of [shifted.heightsMicro, shifted.minHeightsMicro!]) {
+    a[56 * 64] = a[0];
+    a[0] = 0;
+  }
+  for (const mip of shifted.voxelMips!) {
+    const data = new DataView(mip.faces.buffer, mip.faces.byteOffset);
+    for (let at = 0; at < mip.faces.length; at += 16) data.setUint16(at, 448 * 8, true);
+  }
+  shifted.voxelSummary = undefined;
+  layer.installZone(shifted);
+  const far = demand();
+  assert.equal(far.sampleSize, 8);
+  assert.equal(far.baseSampleSize, near.baseSampleSize);
+});
+
+test('only continuous low-relief ground reduces speculative Ultra source requests', t => {
+  const projection = getWorldProjection();
+  setWorldProjection('flat');
+  const layer = new DistantSurfaceLayer();
+  t.after(() => {
+    layer.removeZone(16, 2);
+    layer.setEnabled(false);
+    setTorusViewCorrection(null);
+    setWorldProjection(projection);
+  });
+  layer.setSettings({ subdivisionSizePx2: 48, renderDistanceChunks: 2048 });
+  const camera = new THREE.PerspectiveCamera(75, 1.6, .1, 10000);
+  camera.position.set(8192 - 2000, 32, 1024 + 32);
+  setTorusViewCorrection(camera.position, true);
+  camera.updateMatrixWorld();
+  layer.updateView(camera, 720, true);
+  // Isolate source selection. Change one column in an 8 x 8 overview.
+  layer.voxels.install = () => {};
+  const demand = (top: number, bottom: number) => {
+    const heightsMicro = new Uint16Array(64).fill(20 * 8), minHeightsMicro = new Uint16Array(64);
+    heightsMicro[63] = top * 8;
+    minHeightsMicro[63] = bottom * 8;
+    layer.removeZone(16, 2);
+    layer.installZone({ ...parseSurfaceZoneSnapshot(fixture()), voxelSummary: undefined,
+      sampleSize: 64, samplesPerChunkAxis: .25, heightsMicro, minHeightsMicro,
+      colors: new Uint8Array(64 * 3), colorErrors: undefined });
+    return layer.getZoneDemand(16, 2);
+  };
+  const plain = demand(22, 0);
+  assert.equal(plain.sampleSize, 8);
+  for (const broken of [demand(38, 0), demand(0, 0), demand(22, 12)]) {
+    assert.equal(broken.sampleSize, 4);
+    assert.equal(broken.baseSampleSize, plain.baseSampleSize);
   }
 });
 
@@ -243,8 +338,17 @@ test('volumetric zones never emit legacy pillars, preserve underside and hand of
   assert.equal(material.isMeshStandardNodeMaterial,true);
   assert.ok(material.positionNode?.isNode, 'packed positions feed the world deformation node');
   assert.ok(material.outputNode?.isNode, 'emission overrides fogged lighting in the HDR output');
-  assert.ok(material.maskNode?.isNode, 'coverage and transitions remain active');
+  // Fitting the 64 m overview to the occupied bounds yields exactly the
+  // same two faces as the 8 m source. There is no LOD fade to wait for.
+  assert.equal(layer.voxels.hasPendingTransitions, false);
+  assert.equal(material.maskNode, null, 'identical fitted faces use the opaque path');
   assert.equal(face.geometry.getAttribute('color').itemSize,4,'RGBA padding satisfies WebGPU alignment');
+  layer.handoff.setReady(512, 64, true, true, 0);
+  layer.handoff.advance(TERRAIN_FADE_MS / 2);
+  layer.updateView(camera, 720, false, true);
+  assert.equal(layer.handoff.data[(64 * 1024 + 512) * 2], 128);
+  const fading = face.material as import('three/webgpu').MeshStandardNodeMaterial;
+  assert.ok(fading.maskNode?.isNode, 'coverage and transitions remain active during handoff');
   layer.setDetailChunkReady(512,64,true,true);
   assert.equal(layer.handoff.data[(64*1024+512)*2],255);
   layer.setDetailChunkReady(512,64,false,true);

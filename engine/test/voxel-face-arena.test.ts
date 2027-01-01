@@ -4,7 +4,7 @@ import * as THREE from 'three/webgpu';
 import { VoxelFaceArena, type VoxelFaceMesh } from '../src/render/VoxelFaceArena.ts';
 import { voxelBlockBackFacing } from '../src/render/VoxelFaceVisibility.ts';
 import { TerrainHandoff } from '../src/render/TerrainHandoff.ts';
-import { bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection, torusViewOffsetBound } from '../src/torus/TorusWorld.ts';
+import { applyCameraBend, bendTorusPoint, projectBentPointForView, setTorusViewCorrection, setWorldProjection, torusViewOffsetBound } from '../src/torus/TorusWorld.ts';
 
 function source(count: number, x: number): VoxelFaceMesh {
   const geometry = new THREE.InstancedBufferGeometry();
@@ -1136,7 +1136,10 @@ function ringFixture(tiles: number, blocksPerTile = 4) {
     const drawn = new Set<string>();
     for (const page of arena.pages) for (const run of page.runs) if (run.visible) {
       const base = run.userData.voxelArenaBase, blocks = Math.ceil(run.userData.voxelArenaFaces / 16);
-      for (let i = 0; i < blocks; i++) drawn.add(`${arena.pages.indexOf(page)}:${page.map.array[(base + i) * 8]}`);
+      for (let i = 0; i < blocks; i++) {
+        const start = page.map.itemSize === 1 ? page.map.array[base + i] & 0xffff0 : page.map.array[(base + i) * 8];
+        drawn.add(`${arena.pages.indexOf(page)}:${start}`);
+      }
     }
     let checked = 0;
     for (const { mesh, bounds } of required) {
@@ -1240,6 +1243,104 @@ test('predicted planes stay conservative through a reversing turn with a torus c
   } finally { setTorusViewCorrection(null); f.dispose(); }
 });
 
+test('flight with changing pitch spreads visibility work even while translation dominates the guard', () => {
+  const f = ringFixture(128, 12);
+  try {
+    // Put the synthetic block ring around the bent starting eye.
+    const center = bendTorusPoint(8200, 130, 1032);
+    for (const mesh of f.meshes) {
+      const bounds = mesh.geometry.userData.voxelVisibility as Float32Array;
+      for (let i = 0; i < bounds.length; i += 12) {
+        bounds[i] += center.x;
+        bounds[i + 1] += center.y;
+        bounds[i + 2] += center.z;
+      }
+    }
+    f.arena.setViewReuse(32, .225, .64);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena);
+    const state = f.arena as unknown as { viewEpoch: number; refreshPending: number };
+    let staged = 0, checked = 0;
+    // Settle, turn in place, then fly 384 m and climb 24 m while looking up
+    // and down. Start moving during the last turn migration.
+    const frames = 900;
+    for (let frame = -48; frame < frames; frame++) {
+      const t = Math.max(0, frame) / (frames - 1), moving = Math.max(0, t - .25);
+      f.camera.position.set(8200 + moving * 512, 129.62 + Math.min(1, moving * 10) * 24, 1032);
+      f.camera.rotation.set(-.42 + .65 * Math.sin(t * Math.PI * 8), Math.PI / 2 + t * Math.PI * 7.5, 0, 'YXZ');
+      setTorusViewCorrection(f.camera.position);
+      applyCameraBend(f.camera);
+      const epoch = state.viewEpoch;
+      f.tick(frame !== -48);
+      if (frame >= frames / 4 && state.viewEpoch !== epoch) {
+        assert.ok(state.refreshPending > 0, 'full refresh during steady flight at frame ' + frame);
+        staged++;
+      }
+      checked += f.assertConservative('curved flight ' + frame);
+    }
+    assert.ok(staged > 0 && staged < frames / 10);
+    assert.ok(checked > 0);
+  } finally { setTorusViewCorrection(null); f.dispose(); }
+});
+
+test('starting to move during a turn keeps both queries inside the short translation limit', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.arena.setViewReuse(32, .225, .64);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    for (let frame = 0; frame < 48; frame++) f.tick(true);
+    const state = f.arena as unknown as { viewEpoch: number; refreshPending: number };
+    for (let frame = 0; frame < 32 && !state.refreshPending; frame++) {
+      f.camera.rotation.y += .022;
+      f.tick(true);
+    }
+    assert.ok(state.refreshPending > 0, 'turn refresh in progress');
+    const turn = state.viewEpoch;
+    f.camera.position.x = .35;
+    f.camera.rotation.y += .022;
+    f.tick(true);
+    assert.equal(state.viewEpoch, turn, 'the short step can finish the turn across multiple frames');
+    assert.ok(state.refreshPending > 0);
+    f.assertConservative('first step while turning');
+    f.camera.position.x = 6.1;
+    f.tick(true);
+    assert.equal(state.refreshPending, 0);
+    assert.equal(f.current(), 128, 'both short queries expire before drawing outside 6 m');
+    f.assertConservative('after leaving both turn guards');
+  } finally { f.dispose(); }
+});
+
+test('straight travel narrows the next query and keeps the old angle through a reversal', () => {
+  const f = ringFixture(160, 12);
+  try {
+    f.arena.setTightIdleCullingEnabled(true);
+    f.arena.setViewReuse(32, .225, .64);
+    settle(f.arena); f.tick();
+    const state = f.arena as any;
+    let narrow = 0, ahead = 0, mixed = 0;
+    for (let frame = 0; frame < 80; frame++) {
+      f.camera.position.x += frame < 46 ? 1 : -1.5;
+      if (frame >= 46 && frame < 55) f.camera.rotateY(.016);
+      if (frame === 55) f.camera.rotateY(-.48);
+      f.tick(true);
+      if (state.viewReuse.normal < .225) {
+        narrow++;
+        if (state.camera.x > f.camera.position.x) ahead++;
+      }
+      if (state.staleEpoch >= 0 && state.staleNormal !== state.viewReuse.normal) mixed++;
+      f.assertConservative('change of direction ' + frame);
+    }
+    assert.ok(narrow > 0 && ahead > 0 && mixed > 0);
+    f.camera.position.x -= 400;
+    f.camera.rotateY(2);
+    f.tick(true);
+    assert.equal(state.viewReuse.normal, .225);
+    assert.equal(f.current(), 160);
+    f.assertConservative('teleport after a straight run');
+  } finally { f.dispose(); }
+});
+
 test('large scenes tighten across quiet frames and invalidate immediately on resumed motion', () => {
   const f = ringFixture(192, 24);
   try {
@@ -1301,6 +1402,48 @@ test('the first step can consume idle preparation without shifting the center of
       f.assertConservative(`resumed motion at ${x}`);
     }
     assert.ok(f.arena.stats.positionBlockTests > tested);
+  } finally { f.dispose(); }
+});
+
+test('packing zone lists at rest leaves live draws intact and honors changes to coverage or pose', () => {
+  const f = ringFixture(128, 12);
+  try {
+    f.meshes.forEach((mesh, i) => mesh.userData.voxelOrigin.set((i >> 2) * 512, 0, (i & 3) * 512));
+    f.arena.setZoneMapsEnabled(true);
+    f.arena.setViewReuse(32, .225, .64);
+    f.arena.setTightIdleCullingEnabled(true);
+    settle(f.arena); f.tick();
+    assert.equal(f.arena.pages[0].map.itemSize, 1);
+    const prepare = () => {
+      for (let i = 0; i < 6; i++) f.tick(true);
+      assert.ok(f.arena.stats.tightIdle);
+      const maps = f.arena.pages.map(p => p.map.array.slice()), commands = f.commands(), version = f.group.version;
+      for (let i = 0; i < 60; i++) f.tick(true);
+      assert.equal(f.current(), 0, 'all CPU lists have the stamp for the next motion');
+      assert.equal(f.commands(), commands);
+      assert.equal(f.group.version, version);
+      assert.deepEqual(f.arena.pages.map(p => p.map.array), maps);
+    };
+    prepare();
+    f.assertConservative('stationary');
+    const ready = f.arena.stats.positionBlockTests;
+    f.camera.position.x += .35; f.camera.rotation.y += .04; f.tick(true);
+    assert.equal(f.arena.stats.positionBlockTests, ready);
+    assert.equal(f.current(), 128);
+    f.assertConservative('walking from rest');
+    f.coverage.image.data![0] = 255; f.coverage.needsUpdate = true; f.tick();
+    assert.ok(f.arena.stats.coveredFaces > 0);
+    prepare();
+    f.coverage.image.data![0] = 0; f.coverage.needsUpdate = true;
+    f.camera.rotation.y -= .04; f.tick();
+    assert.equal(f.arena.stats.coveredFaces, 0);
+    f.assertConservative('ownership returned during a prepared turn');
+    prepare();
+    f.camera.rotation.y += Math.PI; f.tick(true);
+    f.assertConservative('facing the other way');
+    prepare();
+    f.camera.position.set(540, 0, 730); f.tick(true);
+    f.assertConservative('teleport');
   } finally { f.dispose(); }
 });
 

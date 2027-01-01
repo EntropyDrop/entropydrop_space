@@ -313,6 +313,14 @@ the compositor presented a frame. `run.samples` records the underlying frames,
 including LOD queries, pending work, map uploads and terrain publication.
 Omit `--motion` for offscreen queue-completion throughput and three PNGs.
 
+Use `npm run bench:render -- --mobile --profile auto` to exercise first
+entry with touch input and an 844 × 390 CSS pixel viewport. For a fixed
+comparison use `--mobile --profile medium` or `--mobile --profile ultra`.
+The host GPU still renders the scene. The JSON records the CSS viewport,
+device pixel ratio and touch emulation flag separately from the drawing
+buffer size. Offscreen capture removes WebGPU row padding before encoding
+the images. The timed batches exclude this readback.
+
 Check `run.cadence.blockMedianMs` before comparing motion runs. Each value
 is the median callback interval for a block of roughly 80 intervals.
 `longGaps` counts intervals above 1.5 times their block's median. A sustained
@@ -357,6 +365,9 @@ without this flag to check the cost of notifications. Combining it with
 The [Ultra motion report](../../docs/reports/performance-ultra-motion-2026-12-28.md)
 compares these routes on three worlds and includes an independent check
 of GPU throughput.
+The [WebGPU terrain comparison](../../docs/reports/performance-web-lod-2026-12-31.md)
+uses 128 distinct districts to check image detail, source and geometry
+budgets, offscreen throughput and frame times during movement.
 The [follow-up on hitches during terrain streaming](../../docs/reports/performance-non-gc-2026-12-29.md)
 compares the offline release and the development fixture with and without
 tracing. It separates callback work from gaps between callbacks and shows

@@ -321,9 +321,9 @@ export class DistantVoxelLayer {
       this.arena.setZoneMapsEnabled(true);
       this.arena.setTorusBackfaceCullingEnabled(this.torusBackfaceCulling);
       this.arena.setFlatBlockCullingEnabled(this.flatBlockCulling);
-      // Balanced motion guard + idle tightening: smooth progressive slicing on
-      // fast turns/flight without inflating visible faces on stationary views.
-      this.arena.setViewReuse(56, 0.22, 0.68);
+      // Leave two chunks for forward travel. A separate angular guard
+      // lets a turn reuse the same query without padding nearby faces.
+      this.arena.setViewReuse(32, .225, .64);
       this.arena.setTightIdleCullingEnabled(true);
       this.group.userData.voxelArenaStats = this.arena.stats; this.arena.sync();
     }

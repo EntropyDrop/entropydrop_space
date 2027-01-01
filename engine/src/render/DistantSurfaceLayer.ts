@@ -118,6 +118,9 @@ const SRGB_TO_LINEAR_BYTE = Uint8Array.from({ length: 256 }, (_, value) => {
 
 interface StoredSurfaceZone {
   volumetric?: boolean;
+  brickBounds?: Uint16Array;
+  detail?: { spheres: Float32Array; strength: number };
+  demandRevision?: number;
   zoneX: number;
   zoneZ: number;
   low: number;
@@ -126,6 +129,38 @@ interface StoredSurfaceZone {
   sampleSize: number;
   sourceTerrainRevision: number;
   bounds: THREE.Sphere;
+}
+
+// A district's sphere can extend hundreds of metres beyond the closest
+// island. Use the planner's 64 m brick spheres for optional source upgrades.
+// Keep just the nonempty centres and radii, indexed by brick height.
+function indexDetailBricks(zone: StoredSurfaceZone, scratch: THREE.Sphere) {
+  const boxes = zone.brickBounds!;
+  let count = 0;
+  for (let i = 4; i < boxes.length; i += 6) if (boxes[i]) count++;
+  const spheres = new Float32Array(count * 5);
+  let at = 0, grounded = 0, lowestTop = Infinity;
+  for (let id = 0; id < boxes.length / 6; id++) {
+    if (!boxes[id * 6 + 4]) continue;
+    const x = zone.zoneX * 512 + (id >> 5) * 64, z = zone.zoneZ * 512 + (id & 7) * 64;
+    const y = ((id >> 3) & 3) * 64;
+    if (y === 0 && boxes[id * 6 + 1] === 0) {
+      grounded++;
+      lowestTop = Math.min(lowestTop, boxes[id * 6 + 4] * MICRO_SIZE);
+    }
+    computeBentBoundsSphere({ minX: x, maxX: x + 64, minY: y, maxY: y + 64, minZ: z, maxZ: z + 64 }, scratch);
+    scratch.center.toArray(spheres, at);
+    spheres[at + 3] = scratch.radius;
+    spheres[at + 4] = y / 64;
+    at += 5;
+  }
+  // An overview retains the maximum height of every 64 m column. A
+  // continuous low plain needs fewer speculative downloads than a broken
+  // skyline. Keep a quarter of the extra reach for shallow steps, and full
+  // reach for a 16 m difference, holes, floating or multi-storey terrain.
+  const strength = grounded === 64 && zone.high <= 64
+    ? Math.min(1, Math.max(.25, (zone.high - lowestTop) / 16)) : 1;
+  return { spheres, strength };
 }
 
 interface ConnectedSurfaceCell {
@@ -420,6 +455,7 @@ export class DistantSurfaceLayer {
   private readonly lodPosition = new THREE.Vector3();
 
   private readonly cellBounds = new THREE.Sphere();
+  private readonly detailDistances = new Float64Array(4);
   private readonly flatBounds = new THREE.Sphere();
   private flatWindow = getFlatViewWindow();
 
@@ -427,6 +463,7 @@ export class DistantSurfaceLayer {
     return this.frustum.intersectsSphere(this.flatWindow ? projectBentSphereForView(sphere, this.flatBounds) : sphere);
   }
   private readonly zoneDemandSizes = new Map<string, SurfaceZoneDemand>();
+  private demandRevision = 0;
   // 683 bytes per touched 64m root (bounded by the 8192 roots on the torus).
   private readonly rootSplits = new Map<number, Uint8Array>();
   private readonly rootCache = new Map<string, {
@@ -542,6 +579,7 @@ export class DistantSurfaceLayer {
     if (!this.hasView) {
       // Snapshots can arrive before the far layer has received its first view.
       for (const zone of this.zones.values()) {
+        zone.detail = undefined;
         computeBentBoundsSphere({ minX: zone.zoneX * 512, maxX: (zone.zoneX + 1) * 512,
           minZ: zone.zoneZ * 512, maxZ: (zone.zoneZ + 1) * 512, minY: 0,
           maxY: zone.high }, zone.bounds);
@@ -577,10 +615,27 @@ export class DistantSurfaceLayer {
     this.lodViewKey = 'active';
     this.lodPosition.copy(camera.position);
     this.pixelScale = scale;
+    this.demandRevision++;
     // Skip legacy heightfield rebuilds when every installed zone is volumetric.
     for (const zone of this.zones.values()) {
       if (!zone.volumetric) { this.requestRebuild(); break; }
     }
+  }
+
+  private measureDetailBricks(zone: StoredSurfaceZone) {
+    const { spheres, strength } = zone.detail ??= indexDetailBricks(zone, this.cellBounds);
+    const distances = this.detailDistances.fill(Infinity);
+    for (let i = 0; i < spheres.length; i += 5) {
+      const center = this.cellBounds.center.fromArray(spheres, i), layer = spheres[i + 4];
+      // Leave a full fast-flight LOD step for the two view histories and
+      // a small margin for Float32 rounding at the wrapped world boundary.
+      const d = flatViewDistance(this.lodPosition, center) - spheres[i + 3] - 65;
+      distances[layer] = Math.min(distances[layer], d);
+    }
+    // A memory-constrained desktop can still use cinematic lighting.
+    // Scale only the extra source reach so a near 1 m replacement
+    // doesn't repeatedly displace dozens of optional far levels.
+    return strength * Math.min(1, this.settings.dataBudgetMiB / DEFAULT_DISTANT_SURFACE_SETTINGS.dataBudgetMiB);
   }
 
   getZoneDemand(zoneX: number, zoneZ: number): SurfaceZoneDemand {
@@ -588,7 +643,11 @@ export class DistantSurfaceLayer {
     const fixed = this.voxels.getFixedCellSizeForBenchmark();
     if (fixed !== undefined) return { sampleSize: fixed, priority: 0 };
     const key = `${zoneX},${zoneZ}`;
-    const sphere = this.zones.get(key)?.bounds ?? computeBentBoundsSphere({
+    const zone = this.zones.get(key), previous = this.zoneDemandSizes.get(key);
+    // Local and remote streams can poll several times per camera step.
+    // A replacement has no revision yet, even when the district key is reused.
+    if (previous && zone?.demandRevision === this.demandRevision) return previous;
+    const sphere = zone?.bounds ?? computeBentBoundsSphere({
       minX: zoneX * 512, maxX: (zoneX + 1) * 512,
       minZ: zoneZ * 512, maxZ: (zoneZ + 1) * 512, minY: 0, maxY: 256,
     }, this.cellBounds);
@@ -597,7 +656,6 @@ export class DistantSurfaceLayer {
     // Use the same hysteretic position as topology selection (not head bob).
     const distance = Math.max(0, flatViewDistance(this.lodPosition, sphere.center) - sphere.radius);
     let sampleSize = 64;
-    const zone = this.zones.get(key);
     const boost = this.farDetail && zone?.volumetric;
     let baseSampleSize: number | undefined;
     if (distance <= (this.settings.renderDistanceChunks * CHUNK_SIZE)) {
@@ -605,9 +663,9 @@ export class DistantSurfaceLayer {
       // must not force every far-away column down to 1m when its footprint is
       // already subpixel. Unknown finer levels retain conservative bounds.
       const high = zone?.high ?? 256, low = zone?.low ?? 0;
-      const previous = this.zoneDemandSizes.get(key);
       const previousSize = previous?.sampleSize ?? 64;
       const previousBase = previous?.baseSampleSize ?? previousSize;
+      let strength: number | undefined;
       for (let i = LOD_SAMPLE_SIZES.length - 1; i >= 0; i--) {
         const size = LOD_SAMPLE_SIZES[i];
         sampleSize = size;
@@ -622,12 +680,28 @@ export class DistantSurfaceLayer {
           this.pixelScale, this.settings.subdivisionSizePx2 * (size > previousBase ? SURFACE_AREA_HYSTERESIS : 1))) {
           baseSampleSize = size;
         }
-        if (distance >= surfaceSubdivisionDistance(boost ? area * voxelFarDetailWeight(size) : area, error, this.pixelScale,
-          this.settings.subdivisionSizePx2 * hysteresis)) break;
+        const threshold = this.settings.subdivisionSizePx2 * hysteresis;
+        if (distance < surfaceSubdivisionDistance(boost ? area * voxelFarDetailWeight(size, 0) : area,
+          error, this.pixelScale, threshold)) continue;
+        if (boost && size >= 4 && zone.brickBounds) {
+          strength ??= this.measureDetailBricks(zone);
+          const weight = voxelFarDetailWeight(size, strength);
+          let refine = false;
+          for (let y = 0; y < 4; y++) {
+            const brickArea = voxelSubdivisionWorldArea(size, y * 64 + size, y * 64);
+            if (this.detailDistances[y] < surfaceSubdivisionDistance(brickArea * weight, error, this.pixelScale, threshold)) {
+              refine = true;
+              break;
+            }
+          }
+          if (refine) continue;
+        }
+        break;
       }
     }
     const demand = boost ? { sampleSize, priority: distance, baseSampleSize: baseSampleSize ?? sampleSize }
       : { sampleSize, priority: distance };
+    if (zone?.volumetric) zone.demandRevision = this.demandRevision;
     this.zoneDemandSizes.set(key, demand);
     return demand;
   }
@@ -1571,7 +1645,7 @@ export class DistantSurfaceLayer {
     const mips = isVolumetric ? new Map<number, SurfaceMip>() : buildMipPyramid(zone);
     const high = (summary?.high ?? Math.max(...mips.get(64)!.heights)) * MICRO_SIZE;
     const low = (summary?.low ?? Math.min(...mips.get(64)!.minHeights)) * MICRO_SIZE;
-    const stored = { volumetric: isVolumetric, zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize, low, high,
+    const stored = { volumetric: isVolumetric, brickBounds: summary?.bounds, zoneX: zone.zoneX, zoneZ: zone.zoneZ, mips, sampleSize, low, high,
       sourceTerrainRevision: zone.sourceTerrainRevision,
       bounds: computeBentBoundsSphere({ minX: zone.zoneX * 512, maxX: (zone.zoneX + 1) * 512,
         minZ: zone.zoneZ * 512, maxZ: (zone.zoneZ + 1) * 512,
@@ -1630,6 +1704,7 @@ export class DistantSurfaceLayer {
     this.voxels.removeZone(zoneX, zoneZ);
     const key = `${zoneX},${zoneZ}`;
     if (!this.zones.delete(key)) return;
+    this.zoneDemandSizes.delete(key);
     this.loadedZones.delete(key);
     for (const root of this.rootCache.keys()) if (root.startsWith(`${key}:`)) this.rootCache.delete(root);
     this.sideCache.delete(key);
@@ -1676,6 +1751,7 @@ export class DistantSurfaceLayer {
     if (!changed) return this.getSettings();
     const geometryChanged = next.subdivisionSizePx2 !== this.settings.subdivisionSizePx2
       || next.renderDistanceChunks !== this.settings.renderDistanceChunks;
+    if (geometryChanged || next.dataBudgetMiB !== this.settings.dataBudgetMiB) this.demandRevision++;
     this.settings = next;
     this.voxels.setScreenErrorEnabled(next.adaptiveLod);
     this.voxels.setTorusBackfaceCullingEnabled(next.torusBackfaceCulling);

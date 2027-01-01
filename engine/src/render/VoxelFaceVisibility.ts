@@ -14,8 +14,8 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
   const packed = 'records' in faces ? faces.records : null;
   const attributes = 'records' in faces ? null : faces;
   const result = new Float32Array(Math.ceil(faces.count / VOXEL_FACE_BLOCK) * VOXEL_VISIBILITY_STRIDE);
-  const corners = Array.from({ length: 4 }, () => new THREE.Vector3());
-  const edge = new THREE.Vector3(), normal = new THREE.Vector3(), reference = new THREE.Vector3();
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), d = new THREE.Vector3();
+  const reference = new THREE.Vector3();
   const blockNormals = new Float32Array(VOXEL_FACE_BLOCK * 2 * 3);
   for (let first = 0; first < faces.count; first += VOXEL_FACE_BLOCK) {
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -29,36 +29,61 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
       const z = (packed ? packed[i*4+1] & 65535 : attributes!.offset[i*3+2]) / 8 + originZ;
       const w = (packed ? packed[i*4+1] >>> 16 : attributes!.span[i*2]) / 8;
       const h = (packed ? packed[i*4+2] & 65535 : attributes!.span[i*2+1]) / 8;
-      for (let c = 0; c < 4; c++) {
-        let u = c === 1 || c === 2 ? 1 : 0; const v = c >= 2 ? 1 : 0;
-        if (!(dir & 1)) u = 1 - u;
-        const px = x + (axis === 0 ? 0 : axis === 1 ? v * h : u * w);
-        const py = y + (axis === 1 ? 0 : axis === 0 ? u * w : v * h);
-        const pz = z + (axis === 2 ? 0 : axis === 0 ? v * h : u * w);
-        const p = project(px, py, pz, corners[c]);
-        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
-        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
-        minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
-        flatMinX = Math.min(flatMinX, px); flatMaxX = Math.max(flatMaxX, px);
-        flatMinZ = Math.min(flatMinZ, pz); flatMaxZ = Math.max(flatMaxZ, pz);
+      // AB follows the signed U edge. Add the V edge to get DC. Keep the
+      // diagonal and winding even for fractional, non-square rectangles.
+      const u0 = dir & 1 ? 0 : w, u1 = w - u0;
+      const x0 = axis === 2 ? x + u0 : x, x1 = axis === 2 ? x + u1 : x;
+      const y0 = axis === 0 ? y + u0 : y, y1 = axis === 0 ? y + u1 : y;
+      const z0 = axis === 1 ? z + u0 : z, z1 = axis === 1 ? z + u1 : z;
+      const dx = axis === 1 ? h : 0, dy = axis === 2 ? h : 0, dz = axis === 0 ? h : 0;
+      flatMinX = Math.min(flatMinX, x); flatMaxX = Math.max(flatMaxX, x0 + dx, x1 + dx);
+      flatMinZ = Math.min(flatMinZ, z); flatMaxZ = Math.max(flatMaxZ, z0 + dz, z1 + dz);
+      project(x0, y0, z0, a); project(x1, y1, z1, b);
+      project(x1 + dx, y1 + dy, z1 + dz, c); project(x0 + dx, y0 + dy, z0 + dz, d);
+      // Reduce in pairs. Five-argument min/max slowed this worker down
+      // in Firefox, even though the equivalent Chrome timings were close.
+      minX = Math.min(minX, Math.min(a.x, b.x), Math.min(c.x, d.x));
+      maxX = Math.max(maxX, Math.max(a.x, b.x), Math.max(c.x, d.x));
+      minY = Math.min(minY, Math.min(a.y, b.y), Math.min(c.y, d.y));
+      maxY = Math.max(maxY, Math.max(a.y, b.y), Math.max(c.y, d.y));
+      minZ = Math.min(minZ, Math.min(a.z, b.z), Math.min(c.z, d.z));
+      maxZ = Math.max(maxZ, Math.max(a.z, b.z), Math.max(c.z, d.z));
+      // The shared AC diagonal gives AB × AC and DA × AC. Keep these
+      // two products unrolled in this hot path. Accumulate the unit
+      // normals in double precision before fitting the cone.
+      const ex = c.x - a.x, ey = c.y - a.y, ez = c.z - a.z;
+      {
+        const sx = b.x - a.x, sy = b.y - a.y, sz = b.z - a.z;
+        const nx = sy * ez - sz * ey, ny = sz * ex - sx * ez, nz = sx * ey - sy * ex;
+        const sq = nx * nx + ny * ny + nz * nz;
+        if (sq < 1e-12) degenerate = true;
+        else {
+          const k = 1 / Math.sqrt(sq), atNormal = normalCount++ * 3;
+          blockNormals[atNormal] = nx * k;
+          blockNormals[atNormal + 1] = ny * k;
+          blockNormals[atNormal + 2] = nz * k;
+          sumX += nx * k; sumY += ny * k; sumZ += nz * k;
+        }
       }
-      for (let b = 1; b <= 2; b++) {
-        const c = b + 1;
-        normal.subVectors(corners[b], corners[0]).cross(edge.subVectors(corners[c], corners[0]));
-        if (normal.lengthSq() < 1e-12) { degenerate = true; continue; }
-        normal.normalize();
-        const atNormal = normalCount++ * 3;
-        blockNormals[atNormal] = normal.x;
-        blockNormals[atNormal + 1] = normal.y;
-        blockNormals[atNormal + 2] = normal.z;
-        sumX += normal.x; sumY += normal.y; sumZ += normal.z;
+      {
+        const sx = a.x - d.x, sy = a.y - d.y, sz = a.z - d.z;
+        const nx = sy * ez - sz * ey, ny = sz * ex - sx * ez, nz = sx * ey - sy * ex;
+        const sq = nx * nx + ny * ny + nz * nz;
+        if (sq < 1e-12) degenerate = true;
+        else {
+          const k = 1 / Math.sqrt(sq), atNormal = normalCount++ * 3;
+          blockNormals[atNormal] = nx * k;
+          blockNormals[atNormal + 1] = ny * k;
+          blockNormals[atNormal + 2] = nz * k;
+          sumX += nx * k; sumY += ny * k; sumZ += nz * k;
+        }
       }
     }
     if (degenerate || normalCount === 0) {
       deviation = 2;
       if (normalCount > 0) reference.set(blockNormals[0], blockNormals[1], blockNormals[2]);
     } else {
-      const meanLen = Math.hypot(sumX, sumY, sumZ);
+      const meanLen = Math.sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ);
       if (meanLen < 1e-6) {
         reference.set(blockNormals[0], blockNormals[1], blockNormals[2]);
         deviation = 2;
@@ -84,7 +109,8 @@ export function* voxelFaceVisibility(faces: Faces, originX: number, originZ: num
     result[at] = (minX + maxX) / 2;
     result[at + 1] = (minY + maxY) / 2;
     result[at + 2] = (minZ + maxZ) / 2;
-    result[at + 3] = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2 + .01;
+    const dx = maxX - minX, dy = maxY - minY, dz = maxZ - minZ;
+    result[at + 3] = Math.sqrt(dx * dx + dy * dy + dz * dz) / 2 + .01;
     result[at + 4] = reference.x; result[at + 5] = reference.y; result[at + 6] = reference.z;
     result[at + 7] = deviation + .00001;
     result[at + 8] = flatMinX; result[at + 9] = flatMaxX;

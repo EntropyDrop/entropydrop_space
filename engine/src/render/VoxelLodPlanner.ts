@@ -6,6 +6,7 @@ import type { VoxelSurfaceMip } from '../voxel/SurfaceZoneSnapshot.ts';
 import { prepareVisibilityTree } from './VoxelVisibilityTree.ts';
 import { VOXEL_FACE_BLOCK, voxelFaceVisibility } from './VoxelFaceVisibility.ts';
 import { fitVoxelPlane } from './VoxelBrickBounds.ts';
+import { voxelFaceRuns, voxelSurfaceColors, type VoxelFaceRuns } from './VoxelFaceRuns.ts';
 import { bakeVoxelTile, type BakedVoxelTile, type VoxelTextureBakeSettings } from './VoxelTextureBake.ts';
 
 export type VoxelLodSource = { key: string; x: number; z: number; token: number; mips: VoxelSurfaceMip[]; brickBounds?: Uint16Array };
@@ -19,7 +20,8 @@ function distanceToView(view: VoxelLodView, c: THREE.Vector3) {
   const window = view.flatWindow;
   const sx = window ? flatViewOffset(window.x, c.x, TORUS_SIZE_X) : 0;
   const sz = window ? flatViewOffset(window.z, c.z, TORUS_SIZE_Z) : 0;
-  return Math.hypot(view.camera[0] - c.x - sx, view.camera[1] - c.y, view.camera[2] - c.z - sz);
+  const dx = view.camera[0] - c.x - sx, dy = view.camera[1] - c.y, dz = view.camera[2] - c.z - sz;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 export type VoxelLodStats = { faces: number; budget: number; requestedAreaPx2: number; effectiveAreaPx2: number };
@@ -36,8 +38,34 @@ export type PackedVoxelPart = Pick<VoxelLodTile, 'count' | 'bounds' | 'flatBound
  * count is the delta size, while VoxelLodStats.faces counts the entire view. */
 export type VoxelLodUpdate = VoxelLodTile | (Pick<VoxelLodTile, 'key' | 'token' | 'tile' | 'count' | 'projection' | 'bakeRevision'>
   & { parts: PackedVoxelPart[]; split: boolean });
-type FaceRange = { faces: Uint8Array; data: DataView; start: number; end: number; column: number; size: number; box: number };
-type Range = { start: number; end: number; error?: number };
+type FacePlan = { runs?: VoxelFaceRuns | null; colors?: Uint8Array };
+type FaceRange = FacePlan & { faces: Uint8Array; data: DataView; start: number; end: number; column: number; size: number; box: number };
+type Range = FacePlan & { start: number; end: number; error?: number; extra?: number };
+type Ranges = (Range | undefined)[];
+
+/** VXL7 coarsening fills a parent if any child is solid. Compare the volume
+ * lost on subdivision with the amount of exposed side wall in the child.
+ * This favors gaps between islands and thin structures. A level roof that
+ * merely rounded up to the next grid plane already has a fitted height. */
+function indexFarDetail(mips: Zone['mips'], shapes: Map<number, Float64Array>) {
+  for (const [size, coarse] of shapes) {
+    const fine = shapes.get(size / 2);
+    if (!fine) continue;
+    const { ranges } = mips.get(size)!;
+    for (let id = 0; id < ranges.length; id++) {
+      const range = ranges[id];
+      const at = id * 3;
+      if (!range || !(fine[at] > 0 && coarse[at] > fine[at] && fine[at + 1] > 0)) continue;
+      const loss = 1 - fine[at] / coarse[at];
+      const relief = fine[at + 2] / fine[at + 1];
+      // Give shallow steps some reach, then reserve the last 55% for
+      // structures with almost as much interior wall area as roof area.
+      const steps = Math.min(.45, 3.5 * relief);
+      const detail = Math.min(1, 2.4 * loss, steps + 1.5 * Math.max(0, relief - .65));
+      range.extra = voxelFarDetailWeight(size, detail) - 1;
+    }
+  }
+}
 
 /** Optional, once per distinct source (including repeated zones). Bricks
  * are closed meshes, so even flat ground has side walls and a bottom.
@@ -52,7 +80,9 @@ function* indexErrors(zone: Zone) {
   let work = 0;
   for (const size of [...zone.sizes].reverse()) {
     const { faces, data, ranges } = zone.mips.get(size)!;
-    for (const [id, range] of ranges) {
+    for (let id = 0; id < ranges.length; id++) {
+      const range = ranges[id];
+      if (!range) continue;
       let bottom = Infinity, top = -Infinity, walls = 0, detail = 0, lit = false;
       peaks.fill(0);
       for (let at = range.start; at < range.end; at += 16) {
@@ -95,13 +125,14 @@ function* indexErrors(zone: Zone) {
   }
 }
 type Brick = { id: number; pixelScale: number; x: number; y: number; z: number; size: number; candidate: number; bounds: THREE.Sphere };
-type Zone = { source: VoxelLodSource; mips: Map<number, { faces: Uint8Array; data: DataView; ranges: Map<number, Range> }>;
-  sizes: number[]; levels: { size: number; area: number[]; extra: number; ranges: Map<number, Range> }[];
-  farDetail?: boolean; packedRevision?: number; bricks: Map<number, Brick>; tiles: [number, Brick][][]; signatures: Map<number, string[]> };
+type Zone = { source: VoxelLodSource; mips: Map<number, { faces: Uint8Array; data: DataView; ranges: Ranges }>;
+  sizes: number[]; levels: { size: number; area: number[]; extra: number; ranges: Ranges }[];
+  farDetail?: boolean; fitted?: boolean; packedRevision?: number; bricks: Map<number, Brick>;
+  tiles: [number, Brick][][]; signatures: Map<number, string[]> };
 function indexZone(source: VoxelLodSource, mips: Zone['mips'], bricks: Map<number, Brick>): Zone {
   const sizes = [...mips.keys()].sort((a, b) => b - a);
   const levels = sizes.map(size => ({
-    size, ranges: mips.get(size)!.ranges, extra: voxelFarDetailWeight(size) - 1,
+    size, ranges: mips.get(size)!.ranges, extra: voxelFarDetailWeight(size, 0) - 1,
     area: [0, 64, 128, 192].map(y => voxelSubdivisionWorldArea(size, y + size, y)),
   }));
   const tiles = Array.from({ length: 16 }, (): [number, Brick][] => []);
@@ -140,8 +171,9 @@ function directionOffsets(ranges: FaceRange[], count: number) {
     || ranges.some(range => range.size < 4)) return;
   // Six write cursors followed by their exclusive ends.
   const offsets = new Uint16Array(12);
-  for (const { faces, start, end } of ranges) {
+  for (const { faces, start, end, runs } of ranges) {
     for (let at = start + 10; at < end; at += 16) {
+      if (runs && !runs.spans[(at - start) >> 4]) continue;
       const direction = faces[at];
       if (direction >= 6) return;
       offsets[direction]++;
@@ -162,19 +194,24 @@ function* packFaces(zone: Zone, tx: number, tz: number, projection: WorldProject
   const attributes = packed ? undefined : { offset: new Uint16Array(count * 3), span: new Uint16Array(count * 2),
     color: new Uint8Array(count * 3), direction: new Uint8Array(count), emission: new Uint8Array(count) };
   const arenaRecords = packed ? new Uint32Array(count * 4) : undefined;
-  const offsets = packed ? directionOffsets(ranges, count) : undefined;
+  // Coalescing changes which faces fill a complete direction block. Keep
+  // coalesced attribute draws in the same order as packed draws so depth
+  // ties at distant edges resolve to the same color in either path.
+  const offsets = packed || ranges.some(r => r.runs) ? directionOffsets(ranges, count) : undefined;
   let tail = offsets?.[11] ?? 0;
-  let index = 0, minX = Infinity, minY = Infinity, minZ = Infinity;
+  let written = 0, minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   for (const range of ranges) {
     const { data, box } = range, step = range.size * 8;
     const limits = box >= 0 ? zone.source.brickBounds : undefined;
     for (let at = range.start; at < range.end; at += 16) {
+      const span = range.runs?.spans[(at - range.start) >> 4];
+      if (span === 0) continue;
       let ox = data.getUint16(at, true);
       let oy = data.getUint16(at + 2, true);
       let oz = data.getUint16(at + 4, true);
-      let su = data.getUint16(at + 6, true);
-      let sv = data.getUint16(at + 8, true);
+      let su = span ? (span >> 4) * step : data.getUint16(at + 6, true);
+      let sv = span ? (span & 15) * step : data.getUint16(at + 8, true);
       const dir = range.faces[at + 10];
       const em = range.faces[at + 11];
       const axis = dir >> 1;
@@ -195,9 +232,12 @@ function* packFaces(zone: Zone, tx: number, tz: number, projection: WorldProject
       }
       minX = Math.min(minX, ox); minY = Math.min(minY, oy); minZ = Math.min(minZ, oz);
       maxX = Math.max(maxX, ex); maxY = Math.max(maxY, ey); maxZ = Math.max(maxZ, ez);
-      const r0 = em ? range.faces[at + 12] : LINEAR[range.faces[at + 12]];
-      const r1 = em ? range.faces[at + 13] : LINEAR[range.faces[at + 13]];
-      const r2 = em ? range.faces[at + 14] : LINEAR[range.faces[at + 14]];
+      const colors = range.colors ?? range.faces;
+      const rgb = range.colors ? ((at - range.start) >> 4) * 3 : at + 12;
+      const r0 = em ? colors[rgb] : LINEAR[colors[rgb]];
+      const r1 = em ? colors[rgb + 1] : LINEAR[colors[rgb + 1]];
+      const r2 = em ? colors[rgb + 2] : LINEAR[colors[rgb + 2]];
+      const index = offsets && offsets[dir] < offsets[dir + 6] ? offsets[dir]++ : tail++;
       if (attributes) {
         const { offset, span, direction, emission, color } = attributes;
         offset[index * 3] = ox;
@@ -209,13 +249,13 @@ function* packFaces(zone: Zone, tx: number, tz: number, projection: WorldProject
         color[index * 3 + 1] = r1;
         color[index * 3 + 2] = r2;
       } else if (arenaRecords) {
-        const recAt = (offsets && offsets[dir] < offsets[dir + 6] ? offsets[dir]++ : tail++) * 4;
+        const recAt = index * 4;
         arenaRecords[recAt] = ox | (oy << 16);
         arenaRecords[recAt + 1] = oz | (su << 16);
         arenaRecords[recAt + 2] = sv | (dir << 16) | (em << 24);
         arenaRecords[recAt + 3] = r0 | (r1 << 8) | (r2 << 16) | 0xff000000;
       }
-      if ((++index & 2047) === 0) yield;
+      if ((++written & 2047) === 0) yield;
     }
   }
   if (count) {
@@ -257,24 +297,52 @@ export class VoxelLodPlanner {
       this.zones.set(source.key, indexZone(source, cached.mips, bricks));
       return;
     }
+    // One temporary triple per 64 m brick. Mixed-grid sources do not carry
+    // brick bounds and cannot use the regular closed-cell volume estimate.
+    const shapes = new Map<number, Float64Array>();
     for (const mip of source.mips) {
       const view = new DataView(mip.faces.buffer, mip.faces.byteOffset, mip.faces.byteLength);
-      const ranges = new Map<number, Range>();
+      // All 8 × 4 × 8 slots have a stable address across the mip ladder.
+      // Share this index across budget probes and repeated source zones.
+      const ranges: Ranges = new Array(256);
+      const shape = source.brickBounds && mip.cellSize >= 2 ? new Float64Array(256 * 3) : undefined;
+      if (shape) shapes.set(mip.cellSize, shape);
+      let active: Range | undefined, lastId = -1;
       for (let at = 0; at < mip.faces.length; at += 16) {
-        const direction = mip.faces[at + 10], axis = direction >> 1, adjust = direction & 1 ? -.5 : .5;
-        const x = Math.floor((view.getUint16(at, true) + (axis === 0 ? adjust : 0)) / 512);
-        const y = Math.floor((view.getUint16(at + 2, true) + (axis === 1 ? adjust : 0)) / 512);
-        const z = Math.floor((view.getUint16(at + 4, true) + (axis === 2 ? adjust : 0)) / 512);
-        const id = x * 32 + y * 8 + z, range = ranges.get(id);
-        if (range) range.end = at + 16; else ranges.set(id, { start: at, end: at + 16 });
-        if (!bricks.has(id)) bricks.set(id, { id, pixelScale: 0, x, y, z, candidate: 64, size: previous?.bricks.get(id)?.size ?? 64,
-          bounds: computeBentBoundsSphere({ minX: source.x * 512 + x * 64, maxX: source.x * 512 + (x + 1) * 64,
-            minY: y * 64, maxY: (y + 1) * 64, minZ: source.z * 512 + z * 64, maxZ: source.z * 512 + (z + 1) * 64 }, undefined, this.projection) });
+        const direction = mip.faces[at + 10], axis = direction >> 1;
+        // A positive cap belongs to the cell on the lower side. One
+        // eighth is sufficient even for the smallest integer-grid face.
+        const x = (view.getUint16(at, true) - (direction === 1 ? 1 : 0)) >> 9;
+        const y = (view.getUint16(at + 2, true) - (direction === 3 ? 1 : 0)) >> 9;
+        const z = (view.getUint16(at + 4, true) - (direction === 5 ? 1 : 0)) >> 9;
+        const id = x * 32 + y * 8 + z;
+        // VXL7 writes all of a brick's faces contiguously. Only touch
+        // the brick and range maps when crossing a brick boundary.
+        if (lastId !== id || !active) {
+          lastId = id;
+          active = { start: at, end: at + 16 };
+          ranges[id] = active;
+          if (!bricks.has(id)) bricks.set(id, { id, pixelScale: 0, x, y, z, candidate: 64, size: previous?.bricks.get(id)?.size ?? 64,
+            bounds: computeBentBoundsSphere({ minX: source.x * 512 + x * 64, maxX: source.x * 512 + (x + 1) * 64,
+              minY: y * 64, maxY: (y + 1) * 64, minZ: source.z * 512 + z * 64, maxZ: source.z * 512 + (z + 1) * 64 }, undefined, this.projection) });
+        } else active.end = at + 16;
+        if (shape) {
+          // Signed horizontal faces integrate the exact occupied volume,
+          // including caves and overhangs. Exclude artificial closure walls
+          // on brick boundaries. All measurements use local eighths.
+          const plane = view.getUint16(at + axis * 2, true);
+          const area = view.getUint16(at + 6, true) * view.getUint16(at + 8, true);
+          if (axis === 1) {
+            shape[id * 3] += (direction === 3 ? area : -area) * (plane - y * 512);
+            if (direction === 3) shape[id * 3 + 1] += area;
+          } else if (plane & 511) shape[id * 3 + 2] += area;
+        }
         if ((at & 16383) === 16368) yield;
       }
       mips.set(mip.cellSize, { faces: mip.faces, data: view, ranges });
       yield;
     }
+    indexFarDetail(mips, shapes);
     this.zones.set(source.key, indexZone(source, mips, bricks));
     this.indices.set(source.mips, { mips, bricks: [...bricks].map(([id, { x, y, z }]) => ({ id, x, y, z })) });
   }
@@ -303,6 +371,9 @@ export class VoxelLodPlanner {
         yield;
         continue;
       }
+      const merge = !view.bake?.textureProxyEnabled && zone.source.brickBounds;
+      const downgraded = zone.farDetail && !view.farDetail;
+      let work = 0;
       for (const brick of zone.bricks.values()) {
         if (initial) {
           const c = brick.bounds.center;
@@ -311,15 +382,34 @@ export class VoxelLodPlanner {
         }
         for (let i = 0; i < zone.levels.length; i++) {
           const level = zone.levels[i];
-          const indexed = view.screenError ? level.ranges.get(brick.id) : undefined;
-          const error = indexed?.error ?? 1;
+          const indexed = level.ranges[brick.id];
+          const error = view.screenError ? indexed?.error ?? 1 : 1;
+          // Other presets spend a small fraction of the saved geometry
+          // on shapes we can refine from already resident data. Only Ultra
+          // requests more source data and extends reach on uniform slabs.
+          const shape = merge ? indexed?.extra : undefined;
+          const bonus = view.farDetail ? shape ?? level.extra : (shape ?? 0) / 16;
           const threshold = level.size <= brick.size ? target
-            : level.extra && (view.farDetail || zone.farDetail) ? farHeld : held;
+            : downgraded && (bonus || level.extra) ? target : bonus ? farHeld : held;
           if (i + 1 < zone.levels.length
-            && level.area[brick.y] * error * brick.pixelScale * (1 + extra * level.extra) > threshold) continue;
+            && level.area[brick.y] * error * brick.pixelScale * (1 + extra * bonus) > threshold) continue;
           brick.candidate = level.size;
-          const range = indexed ?? level.ranges.get(brick.id);
-          if (range) count += (range.end - range.start) / 16;
+          if (indexed) {
+            const raw = (indexed.end - indexed.start) / 16;
+            if (merge && level.size >= 2 && level.size <= 32 && indexed.runs === undefined) {
+              const mip = zone.mips.get(level.size)!;
+              const child = level.size >= 8 ? zone.mips.get(level.size / 2) : undefined;
+              const fine = child?.ranges[brick.id];
+              if (child && fine) {
+                indexed.colors = voxelSurfaceColors(level.size, mip, indexed, child, fine);
+                work += (fine.end - fine.start) / 16;
+              }
+              indexed.runs = voxelFaceRuns(mip.faces, mip.data, indexed.start, indexed.end, level.size, indexed.colors);
+              work += raw;
+              if (work >= 4096) { work = 0; yield; }
+            }
+            count += merge && indexed.runs ? indexed.runs.count : raw;
+          }
           break;
         }
       }
@@ -357,7 +447,7 @@ export class VoxelLodPlanner {
     }
     // Budget probes must never mutate the hysteresis history.
     const farDetail = !!view.farDetail && view.fixedCellSize === undefined;
-    let scale = farDetail ? 0 : 1, lower = scale, faces = yield* this.measure(view, scale, true);
+    let scale = 0, lower = 0, faces = yield* this.measure(view, scale, true);
     if (view.fixedCellSize !== undefined && faces > view.faceBudget) throw Error(`Fixed LOD reference exceeds face budget: ${faces} > ${view.faceBudget}`);
     while (faces > view.faceBudget && scale < 65536) {
       lower = scale; scale = Math.max(1, scale * 2); faces = yield* this.measure(view, scale);
@@ -381,10 +471,11 @@ export class VoxelLodPlanner {
       // Packed tiles without texture proxies depend only on the committed
       // brick sizes. Avoid constructing signatures for every unchanged tile.
       const revision = view.bakeRevision ?? 0;
+      const limits = view.fixedCellSize === undefined && !view.bake?.textureProxyEnabled ? zone.source.brickBounds : undefined;
       let changedTiles = packed && zone.packedRevision === revision && zone.signatures.size === 16
-        && zone.farDetail === farDetail ? 0 : 0xffff;
-      const limits = farDetail && !view.bake?.textureProxyEnabled ? zone.source.brickBounds : undefined;
+        && zone.farDetail === farDetail && zone.fitted === !!limits ? 0 : 0xffff;
       zone.farDetail = farDetail;
+      zone.fitted = !!limits;
       zone.packedRevision = undefined; // an interrupted generator cannot reuse the fast path
       for (const brick of zone.bricks.values()) if (brick.size !== brick.candidate) {
         changedTiles |= 1 << ((brick.x >> 1) * 4 + (brick.z >> 1));
@@ -403,26 +494,32 @@ export class VoxelLodPlanner {
         const previous = zone.signatures.get(tile);
         const prefix = `${view.bakeRevision ?? 0}:${Number(bakeAllowed)}:${Number(packed)}`;
         const columns = ['', '', '', ''];
-        let count = 0;
+        let count = 0, near = false;
         for (const [id, brick] of zone.tiles[tile]) {
+          near ||= brick.pixelScale >= 1;
           const column = (brick.x & 1) * 2 + (brick.z & 1);
           columns[column] += `/${id}:${brick.size}`;
-          const mip = zone.mips.get(brick.size)!, range = mip.ranges.get(id);
+          const mip = zone.mips.get(brick.size)!, range = mip.ranges[id];
           if (!range) continue;
           const b = id * 6;
           // Aligned limits already match the grid, including most solid terrain.
           const fit = limits && brick.size >= 4 && limits[b + 4]
             && ((limits[b] | limits[b + 1] | limits[b + 2] | limits[b + 3] | limits[b + 4] | limits[b + 5]) & (brick.size * 8 - 1));
           if (fit) columns[column] += 'f';
-          count += (range.end - range.start) / 16;
+          const runs = limits ? range.runs : undefined;
+          const colors = limits ? range.colors : undefined;
+          if (runs) columns[column] += 'm';
+          if (colors) columns[column] += 'c';
+          count += runs?.count ?? (range.end - range.start) / 16;
           ranges.push({ faces: mip.faces, data: mip.data, start: range.start, end: range.end, size: brick.size,
-            box: fit ? b : -1, column });
+            box: fit ? b : -1, column, runs, colors });
         }
         // Keep tiny distant tiles together. Hysteresis limits layout changes
         // as a tile enters/leaves the detailed part of the working set.
-        // Ultra changes more intermediate bricks on a walk. Split at 32 KiB
-        // to avoid uploading all four columns when just one level changed.
-        const splitAt = farDetail ? SPLIT_FACES / 2 : SPLIT_FACES;
+        // Nearby columns change often, so split at 32 KiB. Below one
+        // projected CSS pixel per metre, keep medium tiles together to
+        // share a visibility tree and pack longer runs of like normals.
+        const splitAt = farDetail && near ? SPLIT_FACES / 2 : SPLIT_FACES;
         const split = packed && count >= (previous?.length === 4 ? splitAt / 2 : splitAt);
         const signatures = split ? columns.map(s => prefix + s) : [prefix + columns.join('')];
         if (previous?.length === signatures.length && signatures.every((v, i) => previous[i] === v)) continue;
@@ -433,7 +530,7 @@ export class VoxelLodPlanner {
           for (let column = 0; column < signatures.length; column++) {
             if (previous?.length === signatures.length && previous[column] === signatures[column]) continue;
             const subset = split ? ranges.filter(r => r.column === column) : ranges;
-            const n = split ? subset.reduce((sum, r) => sum + (r.end - r.start) / 16, 0) : count;
+            const n = split ? subset.reduce((sum, r) => sum + (r.runs?.count ?? (r.end - r.start) / 16), 0) : count;
             const part = yield* packFaces(zone, tx, tz, projection, subset, n, true, column);
             if (!('arenaRecords' in part)) throw Error('Expected packed geometry');
             parts.push(part); updated += n;
@@ -456,7 +553,7 @@ export class VoxelLodPlanner {
               const fineSize = brick.size;
               const size = zone.sizes.find(size => size <= Math.max(fineSize, Math.min(32, fineSize * 2 ** view.bake!.textureProxyLodBias)))!;
               projectionDepth = Math.max(projectionDepth, size);
-              const mip = zone.mips.get(size)!, range = mip.ranges.get(id);
+              const mip = zone.mips.get(size)!, range = mip.ranges[id];
               if (range) { coarse.push({ faces: mip.faces, data: mip.data, start: range.start, end: range.end }); coarseCount += (range.end - range.start) / 16; }
             }
             proxy = { ...result, count: coarseCount, offset: new Uint16Array(coarseCount * 3), span: new Uint16Array(coarseCount * 2),

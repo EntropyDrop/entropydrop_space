@@ -20,6 +20,30 @@ test('flat projection comparisons use flat bounds and normals for culling', () =
   assert.equal(voxelBlockBackFacing(data, 0, 8200, -984, 1028), true);
 });
 
+test('packed and attribute bounds preserve fractional rectangles on all six sides', () => {
+  const flat = (x: number, y: number, z: number, out = new THREE.Vector3()) => out.set(x, y, z);
+  const run = (faces: Parameters<typeof voxelFaceVisibility>[0]) => {
+    const it = voxelFaceVisibility(faces, 15872, 1536, flat);
+    let output = it.next();
+    while (!output.done) output = it.next();
+    return output.value;
+  };
+  for (let dir = 0; dir < 6; dir++) {
+    const offset = new Uint16Array([13, 71, 103]), span = new Uint16Array([505, 37]);
+    const direction = new Uint8Array([dir]);
+    const records = new Uint32Array([offset[0] | (offset[1] << 16), offset[2] | (span[0] << 16), span[1] | (dir << 16), 0]);
+    const bounds = run({ count: 1, records });
+    assert.deepEqual(bounds, run({ count: 1, offset, span, direction }));
+    const axis = dir >> 1, lo = [15872 + 13 / 8, 71 / 8, 1536 + 103 / 8], hi = lo.slice();
+    hi[(axis + 1) % 3] += 505 / 8;
+    hi[(axis + 2) % 3] += 37 / 8;
+    assert.deepEqual([...bounds.slice(0, 3)], lo.map((v, i) => (v + hi[i]) / 2));
+    assert.deepEqual([...bounds.slice(8)], [lo[0], hi[0], lo[2], hi[2]]);
+    assert.equal(bounds[4 + axis], dir & 1 ? 1 : -1);
+    assert.ok(bounds[7] < .001);
+  }
+});
+
 test('normal cones never reject a front-facing bent triangle, including coarse faces at seams', () => {
   let rejected = 0;
   for (const origin of [[0, 0], [15872, 1536], [7168, 512]]) for (let dir = 0; dir < 6; dir++) {

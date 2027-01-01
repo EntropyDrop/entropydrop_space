@@ -221,6 +221,7 @@ export class VoxelFaceArena {
   private staleOffset = Infinity;
   private staleEpoch = -1;
   private staleUse = 0;
+  private staleNormal = 0;
   private guardUsed = 0;
   private refreshSlices = 0;
   private refreshBudget = Infinity;
@@ -241,7 +242,8 @@ export class VoxelFaceArena {
   private tightIdleCulling = false;
   private idleFrames = 0;
   private warmIndex = 0;
-  private preparedEpoch = -1;
+  // The newest query still limited to the turn guard after starting to move.
+  private shortEpoch = -1;
   private guardMode: GuardMode = 'motion';
   private readonly lastViewCamera = new THREE.Vector3(Infinity, Infinity, Infinity);
   private readonly lastViewFrustum = new THREE.Frustum();
@@ -328,18 +330,25 @@ export class VoxelFaceArena {
   private turnStamp(epoch: number) { return -epoch - 2; }
   private setViewGuard(mode: GuardMode, force = false) {
     if (this.guardMode === mode && !force) return;
+    // A turn already allows a short step. It can still be migrating from
+    // a previous turn when the eye starts moving. Both lists must retain
+    // their 6 m limit until the first full motion query replaces them.
+    const resume = !force && this.guardMode === 'turn' && mode === 'motion'
+      && this.progressiveRefresh && this.residentFaces >= ARENA_COPY_FACES
+      && !this.occlusion && this.visibilityEnabled && !this.resetView;
     this.guardMode = mode;
     this.stats.tightIdle = mode === 'idle';
     Object.assign(this.viewReuse, mode === 'idle' ? { translation: .001, normal: .000001, padding: .01, angular: .000002 }
       : this.motionViewReuse);
     // Keep the full angular guard so a turn doesn't refresh maps more often.
-    // The first actual translation invalidates this query before drawing.
     if (mode === 'turn') {
       this.viewReuse.translation = this.turnTranslation;
       this.viewReuse.padding = this.viewReuse.translation + 2;
     }
     // Facing and local-flattening exemptions both depend on padding.
-    this.positionEpoch++; this.resetView = true;
+    this.positionEpoch++;
+    if (resume) this.shortEpoch = this.viewEpoch;
+    else this.resetView = true;
   }
 
   /** Flat geometry needs no camera-local bending exemption. Reference switch for benchmarks. */
@@ -498,7 +507,6 @@ export class VoxelFaceArena {
         && this.residentFaces >= 4 * ARENA_COPY_FACES && this.entries.size >= 3 * REFRESH_MIN_ENTRIES
         && enabled && this.visibilityEnabled && !this.visibilityDirty && !this.resetView && !projectionChanged && !this.occlusion;
       this.setViewGuard(this.idleFrames >= 6 ? 'idle' : turning ? 'turn' : 'motion');
-      this.lastViewCamera.copy(camera); this.lastViewFrustum.copy(frustum);
     }
     if (projectionChanged) {
       this.flatWindow = getFlatViewWindow();
@@ -530,17 +538,19 @@ export class VoxelFaceArena {
       const usePrepared = prepared && this.guardMode !== 'idle'
         && enabled && this.visibilityEnabled && !empty && offset <= preparedOffset
         && !this.outsideGuard(camera, frustum, this.camera, this.frustum, this.turnTranslation);
+      // Leave a narrow straight-travel query immediately on a missed guard.
+      if (this.guardMode === 'motion') Object.assign(this.viewReuse, this.motionViewReuse);
       this.resetView = false;
       if (usePrepared) {
         this.localOffset = preparedOffset;
       } else {
         if (!this.camera.equals(camera)) this.positionEpoch++;
-        this.localOffset = offset + (this.guardMode === 'motion' ? MOTION_OFFSET_GUARD : 0);
+        this.localOffset = offset + (this.guardMode === 'idle' ? 0 : MOTION_OFFSET_GUARD);
         this.camera.copy(camera);
         this.frustum.copy(frustum);
       }
       this.viewEpoch++;
-      this.preparedEpoch = usePrepared ? this.viewEpoch : -1;
+      this.shortEpoch = usePrepared ? this.viewEpoch : -1;
       this.emptyFrustum = empty;
       this.visibilityEnabled = enabled; this.visibilityDirty = true;
       // A crossed guard, teleport or reset: nothing older may be drawn.
@@ -549,17 +559,19 @@ export class VoxelFaceArena {
         this.staleEpoch = oldEpoch;
         this.staleOffset = oldOffset;
         this.staleCamera.copy(camera); this.staleFrustum.copy(frustum);
+        this.staleNormal = this.viewReuse.normal;
         this.staleUse = 0; this.refreshSlices = 3;
       }
     } else if (this.staleEpoch >= 0) {
       // Entries still on the previous query are conservative only inside its guard.
       const translation = this.translationLimit(this.staleEpoch);
       if (offset > this.staleOffset
-        || this.outsideGuard(camera, frustum, this.staleCamera, this.staleFrustum, translation)) this.staleEpoch = -1;
+        || this.outsideGuard(camera, frustum, this.staleCamera, this.staleFrustum, translation, this.staleNormal)) this.staleEpoch = -1;
       else {
         // Include the current slice. A remaining distance of 1.2 frames permits
         // this frame and the next. Crossing the guard still forces all work.
-        const use = this.guardUse(camera, frustum, this.staleCamera, this.staleFrustum, translation), rate = use - this.staleUse;
+        const use = this.guardUse(camera, frustum, this.staleCamera, this.staleFrustum, translation, this.staleNormal);
+        const rate = use - this.staleUse;
         this.staleUse = use;
         if (rate > 0) this.refreshSlices = Math.max(1, Math.min(this.refreshSlices, Math.ceil((1 - use) / rate)));
         this.guardUsed = this.guardUse(camera, frustum, this.camera, this.frustum);
@@ -567,29 +579,47 @@ export class VoxelFaceArena {
     } else if (this.progressiveRefresh && enabled && this.idleFrames === 0 && this.refreshPending === 0) {
       const use = this.guardUse(camera, frustum, this.camera, this.frustum), rate = use - this.guardUsed;
       this.guardUsed = use;
-      // A sustained turn can consume the last third of the guard in just
-      // one or two frames. Start earlier for large scenes when waiting for
-      // the normal threshold would put the entire query on a single frame.
-      const remaining = rate > 0 ? (1 - use) / rate : Infinity;
+      // Translation can dominate guard use and hide a fast turn until the
+      // last frame. Measure rotation from the last actual camera pose, even
+      // when the current query was centered ahead of that pose.
+      const canPredict = !this.occlusion && offset < Infinity && this.residentFaces >= ARENA_COPY_FACES;
+      const widening = this.shortEpoch === this.viewEpoch && this.guardMode === 'motion';
+      let angularStep = 0;
+      if (canPredict && this.tightIdleCulling && (rate > 0 || widening)) {
+        for (let i = 0; i < 6; i++) {
+          const d = frustum.planes[i].normal.distanceToSquared(this.lastViewFrustum.planes[i].normal);
+          angularStep = Math.max(angularStep, d);
+        }
+        angularStep = Math.sqrt(angularStep) / this.viewReuse.normal;
+      }
+      const speed = Math.max(rate, angularStep);
+      const remaining = speed > 0 ? (1 - use) / speed : Infinity;
       const approaching = this.residentFaces >= ARENA_COPY_FACES && this.entries.size >= REFRESH_MIN_ENTRIES * 2
         && use >= .45 && remaining < 3;
-      const predict = approaching && !this.occlusion && offset < Infinity;
-      const rapid = predict && rate > .25;
-      // A prepared step has only the turn's short translation allowance.
+      const rapid = canPredict && approaching && rate > .25;
+      // The first step has only the turn's short translation allowance.
       // Start widening early so there are enough frames to share the work.
-      const ahead = this.preparedEpoch === this.viewEpoch && this.guardMode === 'motion' ? .25 : this.refreshAhead;
+      const ahead = widening ? .25 : this.refreshAhead;
       if ((use >= ahead && remaining >= 3) || (approaching && rate <= .25 && remaining > 1) || rapid) {
-        // Even a one-frame warning lets us stage half a query now and
-        // publish the remainder before drawing the frame across the guard.
-        // For a flick, aim one angular step ahead, or two when both fit.
-        const lead = !predict ? 0 : rapid ? (use < .5 ? 2 : 1) : Math.min(.8, (1 - use) / use);
+        // Extrapolate a steady turn by at most 16 frames or 90% of the
+        // angular guard. For sudden or tiny steps keep the shorter lead
+        // based on the displacement from the previous query.
+        const useLastStep = angularStep > .018 && angularStep < .25;
+        const advance = canPredict && (approaching || (rate > .018 && rate < .25));
+        let lead = 0;
+        if (useLastStep) lead = Math.min(16, .9 / angularStep);
+        else if (rapid) lead = use < .5 ? 2 : 1;
+        else if (advance) lead = Math.min(1.2, .78 / use);
         // Renew the deformation margin with each motion query. Otherwise a
         // smooth flight eventually exhausts the original margin and forces
         // every tile to refresh at once. Old blocks keep their own bound.
         this.staleOffset = oldOffset;
         if (this.guardMode === 'motion') this.localOffset = offset + MOTION_OFFSET_GUARD;
-        this.beginViewRefresh(camera, frustum, use, remaining, lead);
+        this.beginViewRefresh(camera, frustum, use, remaining, lead, useLastStep);
       }
+    }
+    if (this.tightIdleCulling) {
+      this.lastViewCamera.copy(camera); this.lastViewFrustum.copy(frustum);
     }
     if (oldEpoch !== this.viewEpoch) {
       this.warmIndex = 0;
@@ -614,21 +644,43 @@ export class VoxelFaceArena {
     return oldEpoch !== this.viewEpoch || this.refreshPending > 0;
   }
 
-  private beginViewRefresh(camera: THREE.Vector3, frustum: THREE.Frustum, use: number, remaining: number, lead: number) {
+  private beginViewRefresh(camera: THREE.Vector3, frustum: THREE.Frustum, use: number,
+    remaining: number, lead: number, useLastStep: boolean) {
     this.staleCamera.copy(this.camera); this.staleFrustum.copy(this.frustum); this.staleEpoch = this.viewEpoch;
     this.staleUse = use; this.refreshSlices = Math.max(2, Math.min(REFRESH_SLICES, Math.ceil(remaining)));
     this.frustum.copy(frustum); this.viewEpoch++; this.guardUsed = 0;
-    // Small translations during a turn can share the previous eye's
-    // distances and facing tests. Reserve most of the translation guard
-    // for the remaining slices and preserve camera-relative plane offsets.
-    if (!lead || this.camera.distanceToSquared(camera) > (.4 * this.viewReuse.translation) ** 2) this.camera.copy(camera);
-    if (lead) {
+    this.staleNormal = this.viewReuse.normal;
+    // During a sustained turn start leading the eye a little earlier.
+    // This leaves room for the next angular update without exhausting
+    // the translation guard, while keeping position tests shareable.
+    const turning = useLastStep && this.guardMode === 'motion';
+    const radius = (turning ? .4 : .5) * this.viewReuse.translation;
+    const moved = this.camera.distanceToSquared(camera) > radius * radius;
+    // A long translation with little change in orientation can use a
+    // narrower angular margin. Keep the old margin on unmigrated tiles.
+    // Only change the margin during a query we already have to perform.
+    let straight = false;
+    if (this.guardMode === 'motion' && this.tightIdleCulling && !this.occlusion && this.residentFaces >= ARENA_COPY_FACES) {
+      const normal = this.motionViewReuse.normal;
+      straight = moved;
+      for (let i = 0; straight && i < 6; i++) {
+        straight = frustum.planes[i].normal.distanceToSquared(this.staleFrustum.planes[i].normal) < (.375 * normal) ** 2;
+      }
+      this.viewReuse.normal = straight ? normal * .5 : normal;
+      this.viewReuse.angular = this.viewReuse.normal + .002;
+    }
+    // Lead a walk by half its last displacement. On a turn with a small
+    // translation, share the previous eye's distances and facing tests.
+    if (straight || (moved && turning)) this.camera.lerp(camera, 1.5);
+    else if (!lead || moved) this.camera.copy(camera);
+    if (lead || straight) {
       // Predict only the center of the next query, never its safety margin.
       // Both queries must contain this frame. Check them again on every
       // subsequent frame, including abrupt reversals and teleports.
+      const origin = useLastStep ? this.lastViewFrustum : this.staleFrustum;
       for (let i = 0; i < 6; i++) {
         const plane = this.frustum.planes[i];
-        plane.normal.lerp(this.staleFrustum.planes[i].normal, -lead).normalize();
+        if (lead) plane.normal.lerp(origin.planes[i].normal, -lead).normalize();
         plane.constant += frustum.planes[i].normal.dot(camera) - plane.normal.dot(this.camera);
       }
       if (this.outsideGuard(camera, frustum, this.camera, this.frustum)) {
@@ -639,19 +691,21 @@ export class VoxelFaceArena {
     this.visibilityDirty = true;
   }
 
+  // The current and retiring lists may both have been built while turning.
+  // Only a newer query can safely use the larger translation allowance.
   private translationLimit(epoch: number) {
-    return epoch === this.preparedEpoch ? this.turnTranslation : this.viewReuse.translation;
+    return epoch <= this.shortEpoch ? this.turnTranslation : this.viewReuse.translation;
   }
 
   /** Whether a view left the reuse guard of a query: its block lists no longer
    * cover every translation, rotation and clip-plane offset since then. */
   private outsideGuard(camera: THREE.Vector3, frustum: THREE.Frustum, queryCamera: THREE.Vector3, queryFrustum: THREE.Frustum,
-    translation = this.translationLimit(this.viewEpoch)) {
+    translation = this.translationLimit(this.viewEpoch), normal = this.viewReuse.normal) {
     if (camera.distanceToSquared(queryCamera) >= translation ** 2) return true;
     const offset = this.guardMode === 'idle' ? .0001 : 1;
     for (let i = 0; i < 6; i++) {
       const p = frustum.planes[i], old = queryFrustum.planes[i];
-      if (p.normal.distanceToSquared(old.normal) >= this.viewReuse.normal ** 2
+      if (p.normal.distanceToSquared(old.normal) >= normal ** 2
         || Math.abs(p.constant + p.normal.dot(camera) - old.constant - old.normal.dot(queryCamera)) >= offset) return true;
     }
     return false;
@@ -659,12 +713,12 @@ export class VoxelFaceArena {
 
   /** The largest share of a query's reuse guard that a view has used (>= 1 is outside). */
   private guardUse(camera: THREE.Vector3, frustum: THREE.Frustum, queryCamera: THREE.Vector3, queryFrustum: THREE.Frustum,
-    translation = this.translationLimit(this.viewEpoch)) {
+    translation = this.translationLimit(this.viewEpoch), normal = this.viewReuse.normal) {
     let use = camera.distanceTo(queryCamera) / translation;
     const offset = this.guardMode === 'idle' ? .0001 : 1;
     for (let i = 0; i < 6; i++) {
       const p = frustum.planes[i], old = queryFrustum.planes[i];
-      use = Math.max(use, p.normal.distanceTo(old.normal) / this.viewReuse.normal,
+      use = Math.max(use, p.normal.distanceTo(old.normal) / normal,
         Math.abs(p.constant + p.normal.dot(camera) - old.constant - old.normal.dot(queryCamera)) / offset);
     }
     return use;
@@ -790,7 +844,7 @@ export class VoxelFaceArena {
     }
     if (cache.tree) {
       if (cache.preparedView) {
-        cache.treeView = this.preparedEpoch === this.viewEpoch && cache.treeView === this.viewEpoch - 1 ? this.viewEpoch : -1;
+        cache.treeView = this.shortEpoch === this.viewEpoch && cache.treeView === this.viewEpoch - 1 ? this.viewEpoch : -1;
         cache.preparedView = false;
       }
       if (cache.treeView !== this.viewEpoch || cache.treeMasked !== masked || (masked && cache.treeCoverage !== mask)) {
@@ -868,6 +922,16 @@ export class VoxelFaceArena {
     const mask = masked ? this.coverageTiles?.[entry.mesh.userData.voxelTile] ?? this.coverageEpoch : -1;
     const reusable = cached && cached.masked === masked && cached.mask === mask;
     if (reusable && cached.view === this.viewEpoch) return cached;
+    // The negative stamp belongs to exactly one idle pose. Consume it only
+    // if setView accepted the wider guard and the ownership mask still matches.
+    if (reusable && this.shortEpoch === this.viewEpoch && cached.view === this.turnStamp(this.viewEpoch - 1)) {
+      const tests = entry.blockTests;
+      if (tests?.preparedView && tests.treeView === this.viewEpoch - 1) {
+        tests.preparedView = false;
+        tests.treeView = cached.view = this.viewEpoch;
+        return cached;
+      }
+    }
     const cost = REFRESH_TILE_COST + entry.allocated / BLOCK + REFRESH_VISIBLE_COST * (cached?.blocks ?? 0);
     // Still conservative inside the previous query's guard: wait for a later slice.
     if (reusable && cached.view === this.staleEpoch && this.refreshBudget <= 0) {
@@ -875,6 +939,24 @@ export class VoxelFaceArena {
       return cached;
     }
     this.refreshBudget -= cost;
+    // Most resident tiles are offscreen. An unchanged empty map needs no
+    // per-block scratch updates when the previous plane still separates it.
+    const previousTests = entry.blockTests;
+    if (reusable && !masked && cached.outside === entry.count && previousTests?.tree
+      && this.visibilityEnabled && this.cachedBlockTests && this.hierarchicalVisibility
+      && !this.visibilityClusterSize && !this.torusBackfaceCulling && previousTests.data === this.visibilityData(entry)
+      && previousTests.tree.stillOutside(this.camera, this.frustum, this.viewReuse.padding, this.viewReuse.angular,
+        this.planeLengths, this.localOffset)) {
+      previousTests.treeView = this.viewEpoch;
+      previousTests.preparedView = previousTests.treeMasked = false;
+      cached.view = this.viewEpoch;
+      return cached;
+    }
+    return this.packSelection(entry, masked, mask, this.prepareBlockTests(entry, masked, mask), this.viewEpoch);
+  }
+
+  private packSelection(entry: Entry, masked: boolean, mask: number, tests: BlockTests | undefined, view: number) {
+    const cached = entry.visibility;
     const zoned = entry.page.map.itemSize === 1;
     const zone = zoned ? (entry.origin.x / 512 << ZONE_X_SHIFT) | (entry.origin.z / 512 << ZONE_Z_SHIFT) : 0;
     const result = cached ?? { map: zoned ? new Uint32Array(entry.allocated / BLOCK)
@@ -883,8 +965,7 @@ export class VoxelFaceArena {
     const previousBlocks = result.blocks;
     let changed = !cached;
     result.blocks = result.faces = result.back = result.outside = result.covered = result.occluded = 0;
-    result.view = this.viewEpoch; result.mask = mask; result.masked = masked;
-    const tests = this.prepareBlockTests(entry, masked, mask);
+    result.view = view; result.mask = mask; result.masked = masked;
     if (tests && this.emptyFrustum) {
       result.outside = entry.count;
       if (!cached || previousBlocks !== 0) result.revision++;
@@ -1294,6 +1375,13 @@ export class VoxelFaceArena {
           cache.treeMasked ? cache.coveredPrefix : undefined, this.planeLengths, this.localOffset + MOTION_OFFSET_GUARD);
         this.stats.positionBlockTests += cache.tree.positionTests;
         cache.preparedView = true;
+        if ('page' in item && item.page.map.itemSize === 1 && item.visibility?.view === this.viewEpoch
+          && !this.emptyFrustum && !this.torusBackfaceCulling) {
+          const { masked, mask } = item.visibility;
+          // Only the CPU scratch list changes. The published tight map lives
+          // in page.map until the next sync checks the guard and mask.
+          this.packSelection(item, masked, mask, cache, this.turnStamp(this.viewEpoch));
+        }
       }
       if (this.warmIndex % 16 === 0 && performance.now() >= deadline) break;
     }
@@ -1448,6 +1536,10 @@ export class VoxelFaceArena {
     const slices = this.refreshSlices - (stage ? .25 : 0);
     this.refreshBudget = this.staleEpoch >= 0 && this.refreshSlices > 1
       ? Math.max(REFRESH_MIN_ENTRIES * (REFRESH_TILE_COST + 1), work / slices) : Infinity;
+    // A near handoff or publication also rebuilds the live map. If there
+    // is time for another slice before the final upload, halve the first
+    // slice only. Changed entries cannot reuse the retiring selection.
+    if (!stage && !this.pendingCost && this.staleEpoch >= 0 && this.refreshSlices >= 3) this.refreshBudget *= .5;
     if (this.staleEpoch >= 0) this.refreshSlices = Math.max(1, this.refreshSlices - 1);
     // During camera-only migration, prepare CPU selections without moving
     // the live GPU map. The old commands cover *this* view until setView

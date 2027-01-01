@@ -159,28 +159,44 @@ timing frames. Run these from the workspace root with no browser or GPU required
 npm run inspect:ultra
 npm run inspect:ultra -- --1m
 npm run inspect:ultra -- --ring
+npm run inspect:ultra -- --ring --world copper-metropolis --1m
+npm run inspect:ultra -- --ring --world copper-metropolis --1m --tier medium
+npm run inspect:ultra -- --ring --world aether-archipelago --tier low --mobile
+npm run inspect:ultra -- --ring --world nature --1m
 ```
 
 The default fixture repeats one generated district at all 128 positions for
 each of six generators with all source levels down to 2 m (ordinary offline)
-or 1 m. The slower `--ring` run generates 128 distinct Aether districts and
-applies the client's source selection for three cameras. It uses a 512 MiB
-source budget. Both fixtures use the Ultra desktop 48 px² target and 256 MiB
-geometry budget.
+or 1 m. The slower `--ring` run generates 128 distinct districts and applies
+the client's source selection for three cameras. Choose `--world`
+`aether-archipelago` (default), `copper-metropolis` or `nature`.
+Both fixtures accept `--tier low|medium|high|ultra` and use desktop presets
+by default. Add `--mobile` to measure work with mobile budgets, near radius
+and adaptive LOD. The inspector uses matching graphics and terrain tiers.
+Mobile Ultra uses High lighting, so it skips the cinematic extension to
+the far detail range. Device memory is unspecified in both cases. Desktop Ultra
+uses 48 px², 512 MiB of refinements and 256 MiB of geometry. The harness always
+uses packed WebGPU geometry and a 720 CSS pixel viewport height.
 
 To avoid regenerating terrain during comparisons, record once to a new
 directory, then replay the same inputs using the same Node version.
-Use the same `--1m` or `--ring` options on both runs. The full ring can
-use several hundred MiB of local disk space.
+Use the same `--1m`, `--ring` and `--world` options on both runs. You can
+replay one recording at different tiers. A full ring can use several hundred
+MiB of local disk space.
 
 ```sh
 npm run --silent inspect:ultra -- --record .local/ultra-input
 npm run --silent inspect:ultra -- --replay .local/ultra-input
 ```
 
-Compare JSON lines with matching `pose`, `minimum` and `inputHash`.
+Compare JSON lines with matching `pose`, `minimum`, `tier`, `deviceClass` and `inputHash`.
+In ring mode, `sourceBytes` includes mandatory 64 m coverage (`overviewBytes`)
+plus the extra bytes selected under the data budget (`refinementBytes`).
 `bricks` counts nonempty selected bricks in
-1, 2, 4, 8, 16, 32 and 64 m order. `resident` is the mesh face count.
+1, 2, 4, 8, 16, 32 and 64 m order. `unmergedFaces` counts selected source
+faces and `resident` counts faces after coalescing. `facePlanBytes` measures
+the worker's cached span and surface color arrays, counting shared buffers
+once. This excludes the original source bytes and JS object overhead.
 `arenaBytes` covers allocated face, map and index buffers.
 `still`, `turn` and `motion` count faces submitted including padding. The
 96-frame turn and moving turn freeze the mesh and near-terrain mask to isolate
@@ -189,6 +205,9 @@ walk reports repacked faces and worker payload bytes. These counts exclude
 asset loading, simulation, presentation and post-processing. They do not
 predict a frame rate. See the
 [Ultra measurements and limitations](client/docs/reports/performance-ultra-terrain-2026-12-26.md).
+The [WebGPU terrain comparison](client/docs/reports/performance-web-lod-2026-12-31.md)
+measures image error against a fixed 2 m mesh, GPU throughput and live
+frame times across three worlds.
 
 ### Offscreen WebGPU and terrain benchmark
 
@@ -249,12 +268,21 @@ Compare runs on the same adapter, browser, resolution, fixture and quality.
 Alternate builds and repeat runs to check noise. Compare the resident counts
 and images alongside the timing and draw counts.
 
-The Web LOD worker caches whole-metre torus angles in double precision. It
-keeps the analytic projection for fractional corners. After the camera settles,
-turning in place retains the angular visibility margin and reduces translation
-slack to 6 m. The first translated frame restores the motion margin before
-drawing. This changes off-screen submissions without changing LOD thresholds,
-streaming distance or resident geometry.
+On regular volumetric terrain, the Web LOD worker compares adjacent levels
+of each 64 m brick. A change in volume and exposed wall area helps identify
+gaps, steps and thin structures. Ultra and Ultra RT can request additional
+source detail for these shapes. Other presets use only levels already
+available. The worker fits the surfaces to known extents and coalesces
+similar flat faces before checking the geometry budget. It caches whole-metre
+torus angles in double precision and uses the analytic projection for
+fractional corners. Fixed-cell reference draws retain the original faces.
+
+After the camera settles, the renderer tightens the visible set and prepares
+a wider CPU list in short slices. The first turn or step can use that list
+within 6 m of the original eye. Sustained travel uses a 32 m guard. A change
+in direction, projection or near coverage can force fresh visibility tests
+before drawing. These view guards govern submissions independently of the
+worker's choice of detail.
 
 ### First-entry graphics calibration
 

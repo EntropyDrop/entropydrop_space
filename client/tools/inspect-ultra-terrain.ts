@@ -1,8 +1,9 @@
 /**
  * Deterministic WebGPU terrain work counts. No frame timings or GPU required.
- * npm run inspect:ultra -- [--1m] [--ring] [--record DIR | --replay DIR]
+ * npm run inspect:ultra -- [--1m] [--ring] [--tier medium] [--mobile] [--record DIR | --replay DIR]
  * Default: one generated district repeated at all positions per generator.
- * --ring: 128 distinct Aether districts with actual client source selection.
+ * --ring: 128 distinct districts with actual client source selection.
+ * Add --world copper-metropolis or --world nature to change the default Aether ring.
  */
 import assert from 'node:assert/strict';
 import { createHash, type Hash } from 'node:crypto';
@@ -23,14 +24,27 @@ import { getTerrainKernels } from '@entropydrop/space-engine/wasm/TerrainKernels
 import { DistantSurfaceLayer, type SurfaceZoneDemand } from '@entropydrop/space-engine/render/DistantSurfaceLayer.ts';
 import type { VoxelSurfaceMip } from '@entropydrop/space-engine/voxel/SurfaceZoneSnapshot.ts';
 import { selectSurfaceLevels } from '../src/bootstrap/SurfaceRefinement.ts';
+import { isCinematicQuality } from '../src/engine/render/LightingQuality.ts';
+import { lightingQualityForTier, terrainRadiusForTier, terrainSettingsForTier } from '../src/engine/render/PerformanceBenchmark.ts';
 
 const { values: options } = parseArgs({ options: {
   '1m': { type: 'boolean' }, ring: { type: 'boolean' }, record: { type: 'string' }, replay: { type: 'string' },
+  world: { type: 'string' }, tier: { type: 'string', default: 'ultra' }, mobile: { type: 'boolean' },
 } });
+const ringWorlds = new Map([['aether-archipelago', 3], ['copper-metropolis', 2], ['nature', 1]]);
+if (options.world !== undefined) assert.ok(options.ring && ringWorlds.has(options.world),
+  'Use --ring with --world aether-archipelago, copper-metropolis or nature');
 assert.ok(!options.record || !options.replay, 'Choose either --record or --replay');
 if (options.record) assert.ok(mkdirSync(options.record, { recursive: true }), 'Record into a new directory');
 const minimum = options['1m'] ? 1 : 2;
-const area = 48, sourceMiB = 512, geometryMiB = 256;
+const tier = options.tier;
+assert.ok(tier === 'ultra' || tier === 'high' || tier === 'medium' || tier === 'low', 'Unknown terrain tier');
+const deviceClass = options.mobile ? 'mobile' : 'desktop';
+const settings = terrainSettingsForTier(tier, { deviceClass, deviceMemoryGiB: null });
+const { subdivisionSizePx2: area, dataBudgetMiB: sourceMiB, geometryBudgetMiB: geometryMiB } = settings;
+const radius = terrainRadiusForTier(tier, deviceClass);
+const lightingQuality = lightingQualityForTier(tier, deviceClass);
+const farDetail = isCinematicQuality(lightingQuality);
 type Pose = [x: number, y: number, z: number, pitch: number, yaw: number];
 type Level = { sample_size: number; byte_length: number; brickBounds?: Uint16Array };
 type District = { mips: VoxelSurfaceMip[]; available: Level[] };
@@ -106,10 +120,11 @@ function inspect(generator: TerrainGenerator, pose: Pose, districts: District[],
   const { seed, version } = generator;
   const { camera, aim, frustum } = cameraFor(pose);
   const view: VoxelLodView = { camera: camera.position.toArray(), focal: 360 * camera.projectionMatrix.elements[5],
-    area, faceBudget: voxelFaceBudget(geometryMiB), distance: 32768, projection: 'torus', hasView: true, farDetail: true };
+    area, faceBudget: voxelFaceBudget(geometryMiB), distance: settings.renderDistanceChunks * 16, projection: 'torus',
+    hasView: true, farDetail, screenError: settings.adaptiveLod };
   const handoff = new TerrainHandoff();
-  for (let x = -12; x <= 12; x++) for (let z = -12; z <= 12; z++) {
-    if (x*x + z*z <= 144) handoff.setReady(Math.floor(pose[0] / 16) + x, Math.floor(pose[2] / 16) + z, true, false);
+  for (let x = -radius; x <= radius; x++) for (let z = -radius; z <= radius; z++) {
+    if (x*x + z*z <= radius * radius) handoff.setReady(Math.floor(pose[0] / 16) + x, Math.floor(pose[2] / 16) + z, true, false);
   }
   // Feed the real worker planner's deltas directly into the renderer. This
   // deliberately bypasses wall-clock packet slicing, fades and network I/O.
@@ -117,6 +132,7 @@ function inspect(generator: TerrainGenerator, pose: Pose, districts: District[],
   const layer = new DistantVoxelLayer(handoff.texture, {
     workerFactory: () => ({ onmessage: null, onerror: null, terminate() {}, postMessage() {} }),
   });
+  layer.setTextureBatching(settings.textureProxyBatching);
   layer.setMergedBuffersEnabled(true);
   const arena = layer['arena']!;
   try {
@@ -137,8 +153,22 @@ function inspect(generator: TerrainGenerator, pose: Pose, districts: District[],
       step = build.next();
     }
     const bricks = [0, 0, 0, 0, 0, 0, 0];
-    for (const zone of planner['zones'].values()) for (const brick of zone.bricks.values()) {
-      if (zone.mips.get(brick.size)!.ranges.has(brick.id)) bricks[Math.log2(brick.size)]++;
+    const sources = new Set<object>();
+    let unmergedFaces = 0, facePlanBytes = 0;
+    for (const zone of planner['zones'].values()) {
+      for (const brick of zone.bricks.values()) {
+        const range = zone.mips.get(brick.size)!.ranges[brick.id];
+        if (!range) continue;
+        bricks[Math.log2(brick.size)]++;
+        unmergedFaces += (range.end - range.start) / 16;
+      }
+      // The repeated fixture shares plans across districts. Count their
+      // typed array payload once, including levels visited by budget probes.
+      if (sources.has(zone.mips)) continue;
+      sources.add(zone.mips);
+      for (const mip of zone.mips.values()) for (const range of mip.ranges) {
+        if (range) facePlanBytes += (range.runs?.spans.byteLength ?? 0) + (range.colors?.byteLength ?? 0);
+      }
     }
     const tick = (initial = false) => {
       if (arena.setView(camera.position, frustum, handoff.texture, true) || initial) {
@@ -174,23 +204,29 @@ function inspect(generator: TerrainGenerator, pose: Pose, districts: District[],
         transferBytes += voxelTileBytes(delta);
       }
     }
-    return { version, minimum, bricks, arenaBytes, resident: step.value.faces, still, turn, motion, repacked, transferBytes };
+    return { version, minimum, tier, deviceClass, lightingQuality, farDetail, radius, area,
+      sourceBudgetMiB: sourceMiB, geometryBudgetMiB: geometryMiB,
+      bricks, unmergedFaces, facePlanBytes, arenaBytes,
+      resident: step.value.faces, still, turn, motion, repacked, transferBytes };
   } finally {
     layer.dispose(); handoff.texture.dispose(); setTorusViewCorrection(null);
   }
 }
 
 function inspectRing() {
-  const generator = new TerrainGenerator(42, 3);
+  const version = ringWorlds.get(options.world ?? 'aether-archipelago')!;
+  const generator = new TerrainGenerator(version === 2 ? 20260922 : 42, version);
   const input = createHash('sha256');
-  const poses: Pose[] = [[8192.5, 181.62, 1024.5, .2, Math.PI / 2], [16380, 248, 2044, -.3, 1.9], [7369, 196, 788, .08, 2.9]];
+  const start: Pose = version === 2 ? [8200, 129.62, 1032, -.45, Math.PI / 2]
+    : version === 1 ? [5377.6, 19.62, 821.3, .2, Math.PI / 2] : [8192.5, 181.62, 1024.5, .2, Math.PI / 2];
+  const poses: Pose[] = [start, [16380, 248, 2044, -.3, 1.9], [7369, 196, 788, .08, 2.9]];
   const eyes = poses.map(pose => {
     const surface = new DistantSurfaceLayer();
-    surface.setSettings({ subdivisionSizePx2: area, renderDistanceChunks: 2048, dataBudgetMiB: sourceMiB, geometryBudgetMiB: geometryMiB });
+    surface.setSettings(settings);
     // This pass only measures source demand. In Node, install would also
     // synchronously remesh every overview received so far on each insertion.
     surface.voxels.install = () => {};
-    surface.updateView(cameraFor(pose).camera, 720, true);
+    surface.updateView(cameraFor(pose).camera, 720, farDetail);
     return { pose, surface, requests: [] as Request[] };
   });
   const districts: District[] = [];
@@ -207,11 +243,17 @@ function inspectRing() {
     districts.push({ mips: mips.filter(m => m.cellSize >= finest), available });
   }
   const inputHash = input.digest('hex');
+  // Every district retains its overview. The streaming budget pays only
+  // the additional bytes to replace that level with a finer snapshot.
+  const overviewBytes = districts.reduce((n, district) => n + district.available[0].byte_length, 0);
   for (const { pose, surface, requests } of eyes) {
     surface.voxels.dispose();
     const selection = selectSurfaceLevels(requests, sourceMiB * 1024 ** 2, generator.version);
     const sourceBytes = [...selection.values()].reduce((n, level) => n + level.byte_length, 0);
-    console.log(JSON.stringify({ pose, inputHash, sourceBytes, ...inspect(generator, pose, districts, selection) }));
+    const refinementBytes = sourceBytes - overviewBytes;
+    assert.ok(refinementBytes >= 0 && refinementBytes <= sourceMiB * 1024 ** 2);
+    console.log(JSON.stringify({ pose, inputHash, sourceBytes, overviewBytes, refinementBytes,
+      ...inspect(generator, pose, districts, selection) }));
   }
 }
 
